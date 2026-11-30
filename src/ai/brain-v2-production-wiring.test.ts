@@ -38,7 +38,9 @@ const ATTESTED = { ...KEY, ...ROUTING_ON, ODINLINK_SEMANTIC_ROUTING_MONEY_STAGE:
 
 test('default environment: nothing installed (no classifier, no Reference binding, no request cap, no carriage)', () => {
   const w = brainV2ProductionWiring({ ...KEY }, deps([], []).d);
-  assert.deepEqual(w.status, { routing: 'off', reference: 'off', interpretationCarriage: false, routingRequestCapNanoUsd: 0, canonicalSpendTenant: null });
+  assert.deepEqual(w.status, { routing: 'off', reference: 'off', interpretationCarriage: false, routingRequestCapNanoUsd: 0, canonicalSpendTenant: null,
+    routingMode: 'off', referenceMode: 'off', tenantAuthority: null, canonicalSpendAllTenantsFrom: null });
+  assert.equal(w.canonicalSpend, null, 'OFF deployment: no canonical policy');
   assert.equal(w.canonicalSpendTenant, null, 'OFF deployment: baseline spend keys');
   assert.equal(w.routingClassifier, null); assert.equal(w.referenceBinding, undefined); assert.equal(w.routingAllowanceNanoUsd, 0);
 });

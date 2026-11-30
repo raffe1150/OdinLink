@@ -91,22 +91,56 @@ export function configureRoutingTurnAllowance(nanoUsd: number): void {
   routingRequestCapNanoUsd = nanoUsd;
 }
 export function routingTurnAllowance(): number { return routingRequestCapNanoUsd; }
-/** The ONE tenant whose paid phases use the canonical inbound message identity. Bound to the DATABASE fact (the routing money stage
- * attestation) and the pilot tenant, NOT to the routing mode or the Reference flag, so an already admitted or partially processed message
- * keeps the same bucket when feature flags are disabled, across restarts and during durable recovery. null = baseline keys everywhere. */
-let canonicalSpendTenant: number | null = null;
-export function configureCanonicalMessageSpend(tenant: number | null): void {
-  check(tenant === null || (integer(tenant) && tenant > 0), 'canonical_spend_tenant');
-  canonicalSpendTenant = tenant;
+/** Which messages' paid phases use the canonical inbound message identity. Bound ONLY to immutable facts — the DATABASE fact (the routing
+ * money stage attestation), the legacy pilot tenant, the one-time all-tenant cutover instant and each message's own durable acceptance time
+ * — NEVER to a routing mode, the Reference flag or a tenant's (mutable) activation or entitlement. So an admitted or partially processed
+ * message keeps the same bucket when feature flags or tenant authorization change, across restarts, duplicate deliveries and durable
+ * recovery. null = baseline keys everywhere (OFF deployment, no attestation).
+ *  - legacyTenant: the single pilot tenant of the owner pilot; canonical for every one of its messages (unchanged pilot rule).
+ *  - allTenantsFromMs: one-time cutover. Every tenant's message whose DURABLE acceptance time (intake identity / task.acceptedAt, the same
+ *    database row for foreground and recovery) is at or after this instant is canonical. A message accepted before it, or with no durable
+ *    acceptance time, keeps its baseline keys forever — so a task admitted before the cutover can never acquire a second bucket. */
+export type CanonicalSpendPolicy = Readonly<{ legacyTenant: number | null; allTenantsFromMs: number | null }>;
+let canonicalSpend: CanonicalSpendPolicy | null = null;
+export function configureCanonicalMessageSpend(policy: number | null | CanonicalSpendPolicy): void {
+  const p: CanonicalSpendPolicy | null = policy === null ? null : typeof policy === 'number' ? { legacyTenant: policy, allTenantsFromMs: null } : policy;
+  check(p === null || ((p.legacyTenant === null || (integer(p.legacyTenant) && p.legacyTenant > 0)) &&
+    (p.allTenantsFromMs === null || (integer(p.allTenantsFromMs) && p.allTenantsFromMs > 0))), 'canonical_spend_tenant');
+  canonicalSpend = p && (p.legacyTenant !== null || p.allTenantsFromMs !== null) ? Object.freeze({ ...p }) : null;
 }
-/** True when this tenant's paid phases must use the canonical inbound message identity (stable across flag changes, see above). */
-export function canonicalMessageSpendActive(businessId: number): boolean { return canonicalSpendTenant !== null && businessId === canonicalSpendTenant; }
-/** requestKey of one paid Knowledge phase: the canonical inbound identity for the canonical tenant when the authenticated event is
- * known, otherwise the caller's baseline key (unchanged). Pure: the same message always maps to the same key under the same database fact. */
-export function knowledgeMessageRequestKey(i: Readonly<{ businessId: number; spend: Readonly<{ channel: string; account: string; eventId: string }> | null;
-  baselineKey: string }>): string {
-  return Number.isSafeInteger(i.businessId) && canonicalMessageSpendActive(i.businessId) && i.spend
-    ? inboundMessageSpendKey({ businessId: i.businessId, ...i.spend }) : i.baselineKey;
+/** The configured canonical spend policy (status and tests). */
+export function canonicalMessageSpendPolicy(): CanonicalSpendPolicy | null { return canonicalSpend; }
+/** True when this message's paid phases must use the canonical inbound message identity. acceptedAtMs is the message's durable acceptance
+ * time (database clock, identical for the foreground turn and every recovery of its task); omitted/unknown → only the legacy pilot rule. */
+export function canonicalMessageSpendActive(businessId: number, acceptedAtMs?: number | null): boolean {
+  const p = canonicalSpend;
+  if (!p || !Number.isSafeInteger(businessId) || businessId <= 0) return false;
+  if (p.legacyTenant !== null && businessId === p.legacyTenant) return true;
+  return p.allTenantsFromMs !== null && typeof acceptedAtMs === 'number' && Number.isFinite(acceptedAtMs) && acceptedAtMs >= p.allTenantsFromMs;
+}
+/** True when SOME message of this tenant could be canonical now (eligibility pre-check only; never selects a key). */
+export function canonicalMessageSpendPossible(businessId: number, nowMs: number = Date.now()): boolean {
+  return canonicalMessageSpendActive(businessId, nowMs);
+}
+/** requestKey of one paid Knowledge phase: the canonical inbound identity when the message is canonical (see above) and the authenticated
+ * event is known, otherwise the caller's baseline key (unchanged). Pure: the same message always maps to the same key under the same facts. */
+export function knowledgeMessageRequestKey(i: Readonly<{ businessId: number;
+  spend: Readonly<{ channel: string; account: string; eventId: string; acceptedAt?: number | null }> | null; baselineKey: string }>): string {
+  return Number.isSafeInteger(i.businessId) && i.spend && canonicalMessageSpendActive(i.businessId, i.spend.acceptedAt)
+    ? inboundMessageSpendKey({ businessId: i.businessId, channel: i.spend.channel, account: i.spend.account, eventId: i.spend.eventId }) : i.baselineKey;
+}
+/** The canonical inbound key of an authenticated message, or undefined when the message is not canonical (its paid phases would use
+ * baseline keys, so no stage may be accounted in the shared per-message bucket — e.g. routing refuses before any hold). */
+export function canonicalInboundSpendKey(i: Readonly<{ businessId: number; channel: string; account: string; eventId: string; acceptedAt?: number | null }>): string | undefined {
+  if (!canonicalMessageSpendActive(i.businessId, i.acceptedAt)) return undefined;
+  try { return inboundMessageSpendKey(i); } catch { return undefined; }
+}
+/** ODINLINK_CANONICAL_SPEND_ALL_TENANTS_FROM: one exact UTC instant `YYYY-MM-DDTHH:MM:SSZ`. Anything else (absent, malformed, invalid
+ * date) → null (no all-tenant cutover: only the legacy pilot rule applies, so no other tenant can be accounted in a shared bucket). */
+export function canonicalSpendCutoverMs(value: string | undefined): number | null {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(value)) return null;
+  const ms = Date.parse(value);
+  return Number.isSafeInteger(ms) && ms > 0 && new Date(ms).toISOString().replace('.000Z', 'Z') === value ? ms : null;
 }
 /** Canonical spend identity of one authenticated inbound provider event (deterministic across duplicates, recovery and restarts). */
 export function inboundMessageSpendKey(i: Readonly<{ businessId: number; channel: string; account: string; eventId: string }>): string {
@@ -263,7 +297,8 @@ export function solProductionEligible(input: { provider: string; nativeForegroun
  * selected a later failure fails closed. */
 function captureSolProduction(input: Parameters<typeof captureKnowledgeModelProfile>[0]): KnowledgeModelProfile {
   const fallback = (reason: string): KnowledgeModelProfile => Object.freeze({ id: 'default', managedFallback: reason });
-  const durableEligible = input.durablePublicationV2 && input.durable && input.businessId === 3 &&
+  // durablePublicationV2 is derived from the persisted publication-v2 task (DurableKnowledgeBudget); tenant coverage is the owner check below.
+  const durableEligible = input.durablePublicationV2 && input.durable &&
     input.provider === 'openai' && !input.natural && !input.operational && input.extractionProtocol === 'v2' &&
     (input.verificationProtocol === 'v2' || isSourceExhaustiveProtocol(input.verificationProtocol));
   if (!durableEligible && !solProductionEligible(input)) return fallback('scope_ineligible');

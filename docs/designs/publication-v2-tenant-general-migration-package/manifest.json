@@ -1,0 +1,55 @@
+{
+  "package": "publication-v2-tenant-general-v1",
+  "applied": false,
+  "base": {
+    "requires": "durable-knowledge-publication-migration-package (applied: odin_native_intake_v2 / odin_accept_knowledge_turn_v2 'after' bodies)",
+    "moneyCoreMd5Unchanged": "0a3fdc69c18452b1795ac68b80393141"
+  },
+  "functions": {
+    "intake": {
+      "signature": "public.odin_native_intake_v2(bigint,uuid,text,text,text,text,jsonb,text,uuid,text,jsonb,integer,integer)",
+      "before": {
+        "bytes": 5973,
+        "md5": "41194f86753afce529e01b468f77acaa",
+        "sha256": "712115014b13ec79b78063a5632edfbbc24085205a5332a03dcfafc88625cc26"
+      },
+      "after": {
+        "bytes": 5940,
+        "md5": "7feed52592bd96403321cb9e4917a08c",
+        "sha256": "f8833cd0060504a78ea3fbb9e87c8060791b7802b82cd6933feead394c00fb0f"
+      }
+    },
+    "accept": {
+      "signature": "public.odin_accept_knowledge_turn_v2(bigint,uuid,text,text,text,text,jsonb,jsonb,integer,integer,integer)",
+      "before": {
+        "bytes": 8899,
+        "md5": "c3e324692116dd0016569028f8cdda56",
+        "sha256": "6d5f24dcf146ece0c4cb54f1f4aeb11d13ebcccdea20a2e765adb51c721b7ebb"
+      },
+      "after": {
+        "bytes": 8858,
+        "md5": "a11237305a351eb4218910b2258f0656",
+        "sha256": "bdda8121ba5c420f05549a325e675c87d2afb39e7d8abf37683c5bd98d9c7054"
+      }
+    },
+    "identity": {
+      "securityDefiner": false,
+      "config": "{\"search_path=pg_catalog, public\"}",
+      "owner": "unchanged (CREATE OR REPLACE)",
+      "execute": "service_role only (anon/authenticated/PUBLIC none)"
+    }
+  },
+  "constraints": {
+    "names": [
+      "odin_inbox_check",
+      "odin_tasks_check"
+    ],
+    "before": "CHECK (((NOT knowledge_publication_v2) OR ((business_id = 3) AND (knowledge_turn_id IS NOT NULL) AND (knowledge_max_models = ANY (ARRAY[4, 5])))))",
+    "after": "CHECK (((NOT knowledge_publication_v2) OR ((knowledge_turn_id IS NOT NULL) AND (knowledge_max_models = ANY (ARRAY[4, 5])))))"
+  },
+  "files": {
+    "preflight-readonly.sql": "204f2af5daf83e0c4ffb33fe735cf60f923ba573dc68533f66ac88e29c5f4c3d",
+    "publication-v2-tenant-general-v1.sql": "e1bdb9f30487079277e2522e67b60afea3d39e3b87d0214f50712e2c81069775",
+    "rollback-publication-v2-tenant-general-v1.sql": "56b58504f04ce92829a7e3235e58b77c35d49f297f33ae3b81acf2e57cdfaf7a"
+  }
+}

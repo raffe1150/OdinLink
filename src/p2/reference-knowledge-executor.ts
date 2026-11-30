@@ -28,18 +28,33 @@ import { runReferenceAnswer, responsesBody, REFERENCE_MAX_OUTPUT, type ProviderR
 
 // ---------------------------------------------------------------- configuration (server-side, default OFF)
 export type ReferenceEngineMode = 'off' | 'owner' | 'active';
-export type ReferenceEngineConfig = Readonly<{ mode: ReferenceEngineMode; tenants: ReadonlySet<number>; ownerConversations: ReadonlySet<string> }>;
+export type ReferenceEngineConfig = Readonly<{ mode: ReferenceEngineMode; tenants: ReadonlySet<number>; ownerConversations: ReadonlySet<string>;
+  /** ACTIVE with no tenant list and the explicit server-side tenant authority (ODINLINK_BRAIN_V2_TENANT_AUTHORITY=ai-money-entitlements):
+   * a task's tenant is selected only if the live money authority covers it AND the task's message is canonical (selection below). */
+  dynamic?: true }>;
 const OFF: ReferenceEngineConfig = Object.freeze({ mode: 'off', tenants: new Set<number>(), ownerConversations: new Set<string>() });
+/** Must equal BRAIN_V2_TENANT_AUTHORITY (src/ai/understanding/routing/runtime.ts); duplicated to keep this adapter's import surface. */
+const DYNAMIC_TENANT_AUTHORITY = 'ai-money-entitlements';
 
-/** ODINLINK_KNOWLEDGE_REFERENCE_ENGINE=off|owner|active, ODINLINK_KNOWLEDGE_REFERENCE_TENANTS=<exactly one pilot tenant>,
+/** Multi-tenant ACTIVE: ODINLINK_KNOWLEDGE_REFERENCE_ENGINE=active with NO tenant list and NO owner list, plus
+ * ODINLINK_BRAIN_V2_TENANT_AUTHORITY=ai-money-entitlements → `dynamic` (tenants from the live money authority, see referenceEngineSelected).
+ * Pilot: ODINLINK_KNOWLEDGE_REFERENCE_ENGINE=off|owner|active, ODINLINK_KNOWLEDGE_REFERENCE_TENANTS=<exactly one pilot tenant>,
  * ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS=<businessId>:<channel>:<durableConversationUuid>[,…]. The identity is the AUTHENTICATED
  * DURABLE CONVERSATION UUID (odin_conversations.id, task.scope.conversationId) — NOT the raw provider recipient id used by the routing
  * allowlist. Entries for another tenant are ignored. Anything missing or malformed → OFF. */
 export function referenceEngineConfig(env: Readonly<Record<string, string | undefined>> = process.env): ReferenceEngineConfig {
   const mode = env.ODINLINK_KNOWLEDGE_REFERENCE_ENGINE;
   if (mode !== 'owner' && mode !== 'active') return OFF;
-  // Pilot scope: exactly one approved tenant.
   const tenantText = (env.ODINLINK_KNOWLEDGE_REFERENCE_TENANTS ?? '').trim();
+  const authority = env.ODINLINK_BRAIN_V2_TENANT_AUTHORITY;
+  // Multi-tenant ACTIVE: no list at all, the explicit authority, and no owner allowlist. A list together with the authority is ambiguous
+  // and fails closed (OFF). A missing list WITHOUT the authority is OFF (never global).
+  if (mode === 'active' && authority !== undefined && authority !== '') {
+    const owners = (env.ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS ?? '').trim();
+    return authority === DYNAMIC_TENANT_AUTHORITY && !tenantText && !owners
+      ? Object.freeze({ mode, tenants: new Set<number>(), ownerConversations: new Set<string>(), dynamic: true as const }) : OFF;
+  }
+  // Pilot scope (owner mode, or active for the single pilot tenant): exactly one approved tenant.
   if (!/^[1-9]\d{0,9}$/u.test(tenantText)) return OFF;
   const tenant = Number(tenantText);
   const owners = (env.ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS ?? '').split(',').map(t => t.trim()).filter(Boolean);
@@ -50,7 +65,17 @@ export function referenceEngineConfig(env: Readonly<Record<string, string | unde
 }
 
 /** Server-side selection for one task. Owner mode needs the exact conversation on the allowlist, not only the tenant. */
-export function referenceEngineSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
+export function referenceEngineSelected(task: KnowledgeTask, config: ReferenceEngineConfig,
+  /** Dynamic ACTIVE only: live server-side authorization of the task's tenant (the money authority covers it). Missing → not selected. */
+  authorized?: (businessId: number) => boolean): boolean {
+  if (config.mode === 'active' && config.dynamic) {
+    // Canonical identity is REQUIRED: Reference then shares the message's single bucket with routing and legacy (stage uniqueness makes
+    // them mutually exclusive). A task accepted before the all-tenant cutover keeps baseline keys and therefore the existing engine.
+    // A durable publication-v2 task is REQUIRED too: it is the audited contract under which a Reference null result becomes the fixed
+    // safe-unavailable reply and recovery is final-only. (The database currently admits publication v2 for business 3 only.)
+    if (!authorized || task.publicationV2 !== true || !canonicalMessageSpendActive(task.scope.businessId, task.acceptedAt)) return false;
+    try { return authorized(task.scope.businessId) === true; } catch { return false; }
+  }
   if (config.mode === 'off' || !config.tenants.has(task.scope.businessId)) return false;
   return config.mode === 'active' || config.ownerConversations.has(`${task.scope.businessId}:${task.scope.channel}:${task.scope.conversationId}`);
 }
@@ -141,10 +166,11 @@ const sha = (s: string) => createHash('sha256').update(s).digest('hex');
  * requestSha256). requestKey is per TASK and namespaced; reservationKey uses production's own formula
  * digest(JSON.stringify([businessId, requestKey, stage])) (knowledge-model-policy.ts). Deterministic across recovery, so the
  * database's unique(request_key, stage) refuses a second reservation of the same stage. */
-export function referenceMoneyKeys(task: Pick<KnowledgeTask, 'id' | 'scope' | 'eventId'>, stage: 'extraction' | 'verification') {
-  // While routing is accounted, the message's canonical inbound identity (shared bucket with routing; Reference and legacy then cannot
-  // both reserve a stage for the message). Otherwise the per-task namespace (unchanged).
-  const requestKey = canonicalMessageSpendActive(task.scope.businessId)
+export function referenceMoneyKeys(task: Pick<KnowledgeTask, 'id' | 'scope' | 'eventId'> & Partial<Pick<KnowledgeTask, 'acceptedAt'>>, stage: 'extraction' | 'verification') {
+  // A canonical message (legacy pilot tenant, or durable acceptance at/after the all-tenant cutover) uses its canonical inbound identity
+  // (shared bucket with routing; Reference and legacy then cannot both reserve a stage for the message). Otherwise the per-task namespace
+  // (unchanged). task.acceptedAt is immutable, so recovery and restarts derive the same key.
+  const requestKey = canonicalMessageSpendActive(task.scope.businessId, task.acceptedAt)
     ? inboundMessageSpendKey({ businessId: task.scope.businessId, channel: task.scope.channel, account: task.scope.providerAccount, eventId: task.eventId })
     : sha(JSON.stringify(['odinlink-reference-knowledge-v1', task.scope.businessId, task.id]));
   return { requestKey, reservationKey: sha(JSON.stringify([task.scope.businessId, requestKey, stage])) };

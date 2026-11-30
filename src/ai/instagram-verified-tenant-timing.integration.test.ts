@@ -304,12 +304,14 @@ for (const status of ['disconnected', 'reconnect_required'] as const) {
         'Inactive self-service identity must block legacy business lookup');
 
       const connectionReads = reads.filter(r => r.table === 'channel_connections');
-      assert.equal(connectionReads.length,3,
-        'Two active identity lookups followed by inactive registration lookup');
-      assert.ok(connectionReads[2].filters.some(([key,value]) =>
-        key === 'provider_account_id' && value === account));
-      assert.ok(connectionReads[2].filters.every(([key]) => key !== 'status'),
-        'Registration check must include inactive statuses');
+      assert.equal(connectionReads.length,4,
+        'Replay ownership lookup precedes the existing active and inactive connection checks');
+      for (const index of [0,3]) {
+        assert.ok(connectionReads[index].filters.some(([key,value]) =>
+          key === 'provider_account_id' && value === account));
+        assert.ok(connectionReads[index].filters.every(([key]) => key !== 'status'),
+          'Ownership and registration checks include inactive statuses');
+      }
     } finally {
       boundary.configure({} as any);
     }

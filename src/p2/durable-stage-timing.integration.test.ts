@@ -154,7 +154,10 @@ test('policy: async-only constants; foreground caps unchanged', () => {
     scope: { businessId }, maxModelAttempts: 4, modelAttempts: 0 }) as any;
   const signal = new AbortController().signal, reserve = async () => {};
   assert.equal(new DurableKnowledgeBudget(task(75_000, true), signal, reserve).stageTiming, DURABLE_EXTENDED_STAGE_TIMING);
-  for (const t of [task(40_000, true), task(75_000, false), task(75_000, true, 77), task(74_999, true)])
+  // Multi-tenant publication v2 (publication-v2-tenant-general-v1): the persisted database flag is authoritative for every tenant. Before
+  // that migration the database cannot hold a non-pilot publication-v2 row (odin_tasks_check), so the pilot result is unchanged.
+  assert.equal(new DurableKnowledgeBudget(task(75_000, true, 77), signal, reserve).stageTiming, DURABLE_EXTENDED_STAGE_TIMING);
+  for (const t of [task(40_000, true), task(75_000, false), task(74_999, true)])
     assert.equal(new DurableKnowledgeBudget(t, signal, reserve).stageTiming, undefined);
 });
 

@@ -21,7 +21,9 @@ export class DurableKnowledgeBudget extends InformationBudget {
     boundedInteger(task.expiresAt - task.acceptedAt, 1000, 120000);
     this.startedAt = task.acceptedAt; this.deadlineAt = task.expiresAt;
     this.executionDeadlineAt=knowledgeExecutionDeadline(task);
-    this.publicationV2 = task.publicationV2 === true && task.scope.businessId === 3;
+    // The persisted database flag is authoritative (odin_tasks CHECK: turn id + 4..5 attempts; admission is decided once, at intake, by
+    // durable-publication-scope.ts). Never re-judged per tenant here, so recovery keeps the contract the task was admitted with.
+    this.publicationV2 = task.publicationV2 === true;
     this.maxAttempts = this.publicationV2 ? boundedInteger(task.maxModelAttempts, 4, 5) : Math.min(task.maxModelAttempts, 4);
     this.attempts = boundedInteger(task.modelAttempts, 0, 8);
     if (this.publicationV2 && task.expiresAt - task.acceptedAt === DURABLE_EXTENDED_STAGE_TIMING.windowMs) this.stageTiming = DURABLE_EXTENDED_STAGE_TIMING;

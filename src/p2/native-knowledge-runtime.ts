@@ -12,13 +12,17 @@ import { SupabaseOrderedKnowledgeRepository } from './supabase-ordered-knowledge
 import { createDatabaseKnowledgeAuthority, createKnowledgeAuthority, knowledgeTurnCurrent } from './knowledge-authority';
 import { KnowledgeRunner, type KnowledgeExecutor, type GuardedKnowledgeTransport, type TrustedDeliveryTarget } from './knowledge-runner';
 import { KnowledgeWorkerCycle, type KnowledgeCycleReport } from './knowledge-worker-cycle';
+import { durablePublicationAdmissible } from './durable-publication-scope';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
 import type { KnowledgeService } from '../../knowledge';
 
 export type NativeAsyncControls = Readonly<{admission:boolean;processing:boolean;delivery:boolean;executionMs:number;publicationV2?:boolean;fiveAttempts?:boolean;admissionTenants?:ReadonlySet<number>;
   /** Tenant-scoped extended window (default absent). Only the listed businesses are admitted with it. */
-  extended?:Readonly<{executionMs:number;tenants:ReadonlySet<number>}>}>;
+  extended?:Readonly<{executionMs:number;tenants:ReadonlySet<number>}>;
+  /** The configured extended window value itself (ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS), independent of the tenant list, so a
+   * dynamically authorized AI Brain V2 tenant can be admitted with it without a per-tenant edit. Absent = not configured. */
+  extendedExecutionMs?:number}>;
 export function nativeAsyncControls(env:NodeJS.ProcessEnv=process.env):NativeAsyncControls {
   const ms=env.ODINLINK_ASYNC_KNOWLEDGE_EXECUTION_MS;
   if(ms!==undefined && !['20000','30000','35000','40000'].includes(ms))throw new Error('knowledge_invalid_execution_limit');
@@ -32,14 +36,22 @@ export function nativeAsyncControls(env:NodeJS.ProcessEnv=process.env):NativeAsy
     ...(admissionTenants ? {admissionTenants:new Set(admissionTenants.map(Number))} : {}),
     ...(env.ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2==='true' ? {publicationV2:true,
       fiveAttempts:env.ODINLINK_ASYNC_KNOWLEDGE_FIVE_ATTEMPTS==='true'} : {}),
-    ...(extendedMs&&tenants.size?{extended:Object.freeze({executionMs:Number(extendedMs),tenants:Object.freeze(tenants)})}:{})});
+    ...(extendedMs&&tenants.size?{extended:Object.freeze({executionMs:Number(extendedMs),tenants:Object.freeze(tenants)})}:{}),
+    ...(extendedMs?{extendedExecutionMs:Number(extendedMs)}:{})});
 }
 /** Window admitted for one business: the extended window only for an allowlisted tenant, otherwise the global one. */
 export function nativeExecutionMsFor(controls:NativeAsyncControls,businessId:number):number {
   return controls.extended?.tenants.has(businessId)?controls.extended.executionMs:controls.executionMs;
 }
+/** As nativeExecutionMsFor, plus a dynamically authorized AI Brain V2 tenant (beginIntake of a publication-v2 intake only). Pure. */
+function intakeExecutionMs(controls:NativeAsyncControls,businessId:number,brainV2:boolean):number {
+  if(controls.extended?.tenants.has(businessId))return controls.extended.executionMs;
+  return brainV2&&controls.extendedExecutionMs?controls.extendedExecutionMs:controls.executionMs;
+}
 /** Longest window any task of this host can carry (bounds the host tick). */
-export function nativeMaxExecutionMs(controls:NativeAsyncControls):number { return Math.max(controls.executionMs,controls.extended?.executionMs??0); }
+export function nativeMaxExecutionMs(controls:NativeAsyncControls):number {
+  return Math.max(controls.executionMs,controls.extended?.executionMs??0,controls.extendedExecutionMs??0);
+}
 export type NativeKnowledgeIngress = Readonly<{businessId:number;channel:KnowledgeScope['channel'];account:string;recipient:string;eventId:string;order:NativeKnowledgeOrder|null}>;
 export type NativeKnowledgeAdmission = Readonly<{scope:KnowledgeScope;eventId:string;order:NativeKnowledgeOrder|null;result:OrderedAdmission;intakeOwner?:string}>;
 export class NativeKnowledgeRuntime {
@@ -54,6 +66,10 @@ export class NativeKnowledgeRuntime {
   constructor(private readonly options:{db:KnowledgeDatabase;secret:string;controls:()=>NativeAsyncControls;
     execute:(task:KnowledgeTask,context:Parameters<KnowledgeExecutor>[1],current:()=>Promise<boolean>)=>ReturnType<KnowledgeExecutor>;
     connections?:NativeConnectionResolver;sources?:Pick<KnowledgeService,'list'>;fetcher?:typeof fetch;
+    /** AI Brain V2 multi-tenant: live server-side authorization of one tenant (money authority + canonical cutover), evaluated per
+     * admission (no restart). Lets an authorized tenant past ODINLINK_ASYNC_KNOWLEDGE_ADMISSION_TENANTS and, for a durable
+     * publication-v2 intake, into the configured extended window. Missing, throwing or non-true → the env lists alone decide. */
+    brainV2Tenant?:(businessId:number)=>boolean;
     waiting?:()=>WaitingControls;waitingSchedule?:WaitingSchedule;
     diagnostic?:(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>)=>unknown}) {
     const db=options.db;const fetcher=options.fetcher||fetch;
@@ -130,9 +146,12 @@ export class NativeKnowledgeRuntime {
   }
   admissionEnabledFor(businessId: number): boolean {
     const controls = this.options.controls();
-    return !this.stopped && controls.admission && (!controls.admissionTenants || controls.admissionTenants.has(businessId));
+    return !this.stopped && controls.admission && (!controls.admissionTenants || controls.admissionTenants.has(businessId) || this.brainV2Tenant(businessId));
   }
   get admissionEnabled():boolean { return !this.stopped && this.options.controls().admission; }
+  private brainV2Tenant(businessId:number):boolean {
+    try { return Number.isSafeInteger(businessId) && businessId>0 && this.options.brainV2Tenant?.(businessId)===true; } catch { return false; }
+  }
   async beginIntake(ingress:NativeKnowledgeIngress, context:string) {
     if(!this.admissionEnabledFor(ingress.businessId))return null;
     const started = Date.now();
@@ -140,9 +159,12 @@ export class NativeKnowledgeRuntime {
     if (this.stopped) return null;
     const owner=randomUUID();
     const controls=this.options.controls();
-    const maxModels=scope.businessId===3 && controls.publicationV2 ? controls.fiveAttempts ? 5 : 4 : undefined;
+    // Publication-v2 admission: the global switch plus the shared scope decision (durable-publication-scope.ts: the pre-migration database
+    // rule, or — once publication-v2-tenant-general-v1 is attested — the live durable money authority). The extended window for a
+    // dynamically authorized Brain V2 tenant is tied to the same publication-v2 intake (the audited Reference deadline contract).
+    const maxModels=controls.publicationV2 && durablePublicationAdmissible(scope.businessId) ? controls.fiveAttempts ? 5 : 4 : undefined;
     const accepted=await this.repository.intake(scope,ingress.eventId,ingress.order,'begin',owner,context.slice(0,4000),undefined,
-      nativeExecutionMsFor(controls,scope.businessId),maxModels);
+      intakeExecutionMs(controls,scope.businessId,maxModels!==undefined&&this.brainV2Tenant(scope.businessId)),maxModels);
     const admission:NativeKnowledgeAdmission=snapshot({scope,eventId:ingress.eventId,order:ingress.order,result:accepted.result,intakeOwner:accepted.owner});
     const run=accepted.result.acceptance?.inserted===true && accepted.state==='ROUTING' && accepted.owner===owner;
     const identity = accepted.result.acceptance?.identity;

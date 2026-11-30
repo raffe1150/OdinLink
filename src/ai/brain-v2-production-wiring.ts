@@ -15,10 +15,18 @@
  *  - ODINLINK_SEMANTIC_ROUTING_MONEY_STAGE=sol-routing-v1   (docs/designs/sol-understanding-ai-money-migration-package applied)
  *  - ODINLINK_KNOWLEDGE_INTERPRETATION_CARRIAGE=true        (the durable knowledge input allowlist accepts `interpretation`; keep OFF until a
  *                                                            reviewed migration exists for the verified live contract)
- * Rollback = set the mode flag to off (or drop the attestation) and restart; no deploy needed.
+ * Rollback = set the mode flag to off and restart; no deploy needed. Never remove the attestation, the pilot list or the all-tenant cutover
+ * while non-terminal durable Knowledge tasks exist (they are the inputs of the canonical spend identity, see knowledge-model-policy.ts).
+ *
+ * Multi-tenant activation (no per-tenant configuration, no restart): ODINLINK_SEMANTIC_ROUTING_MODE=active and/or
+ * ODINLINK_KNOWLEDGE_REFERENCE_ENGINE=active (without a tenant list) together with ODINLINK_BRAIN_V2_TENANT_AUTHORITY=ai-money-entitlements.
+ * The authorized tenants are then exactly those the installed durable money owner covers (ai_money.entitlements: active, within validity),
+ * re-read periodically by refreshConfiguredKnowledgeBudgetOwner and re-checked atomically by every reservation. Messages of a non-pilot
+ * tenant are accounted in the shared per-message bucket only when durably accepted at or after ODINLINK_CANONICAL_SPEND_ALL_TENANTS_FROM.
  */
 import { createAccountedRoutingClassifier, ROUTING_MONEY, type RoutingMoneyAuthority, type RoutingTransport } from './understanding/routing/money';
-import { readSemanticRoutingConfig, type AccountedRoutingClassifier } from './understanding/routing/runtime';
+import { readSemanticRoutingConfig, BRAIN_V2_TENANT_AUTHORITY, type AccountedRoutingClassifier } from './understanding/routing/runtime';
+import { canonicalSpendCutoverMs, type CanonicalSpendPolicy } from './knowledge-model-policy';
 import { referenceEngineConfig, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
 import { knowledgeExecutionDeadline } from '../p2/knowledge-operation';
 
@@ -40,13 +48,24 @@ export type BrainV2WiringDeps = Readonly<{
   now?: () => number;
 }>;
 export type BrainV2Status = Readonly<{ routing: 'off' | 'not_attested' | 'no_credential' | 'endpoint_refused' | 'installed';
-  reference: 'off' | 'no_credential' | 'endpoint_refused' | 'installed'; interpretationCarriage: boolean; routingRequestCapNanoUsd: number; canonicalSpendTenant: number | null }>;
+  reference: 'off' | 'no_credential' | 'endpoint_refused' | 'installed'; interpretationCarriage: boolean; routingRequestCapNanoUsd: number; canonicalSpendTenant: number | null;
+  /** Routing / Reference mode actually configured (content-free) and the tenant authority used by ACTIVE (null = pilot lists only). */
+  routingMode: 'off' | 'shadow' | 'owner' | 'active'; referenceMode: 'off' | 'owner' | 'active'; tenantAuthority: typeof BRAIN_V2_TENANT_AUTHORITY | null;
+  /** All-tenant canonical spend cutover (ISO, or null = legacy pilot rule only). */
+  canonicalSpendAllTenantsFrom: string | null }>;
 export type BrainV2Wiring = Readonly<{
   routingClassifier: AccountedRoutingClassifier | null;
   /** Per-request routing bound (0 when routing is not installed). */
   routingAllowanceNanoUsd: number;
-  /** The single tenant using the canonical per-message spend identity (attested money stage + pilot tenant; independent of mode flags). */
+  /** The legacy pilot tenant using the canonical per-message spend identity (attested money stage + pilot tenant; independent of mode flags). */
   canonicalSpendTenant: number | null;
+  /** Full canonical spend policy for configureCanonicalMessageSpend (null without the attestation). Never depends on a mode flag or on
+   * tenant authorization: only the database fact, the legacy pilot tenant and the one-time all-tenant cutover instant. */
+  canonicalSpend: CanonicalSpendPolicy | null;
+  /** True when ACTIVE Reference selects tenants dynamically from the money authority (no tenant list). */
+  referenceDynamicTenants: boolean;
+  /** Raw ODINLINK_DURABLE_PUBLICATION_SCOPE (database attestation of publication-v2-tenant-general-v1; see durable-publication-scope.ts). */
+  durablePublicationAttestation: string | undefined;
   referenceBinding: Pick<ReferenceExecutorDeps, 'owner' | 'transport' | 'remainingMs'> | undefined;
   interpretationCarriage: boolean;
   /** Content-free status for the boot log and deployed-commit verification. */
@@ -117,8 +136,18 @@ export function brainV2ProductionWiring(env: Env, deps: BrainV2WiringDeps): Brai
   // Canonical per-message spend identity: bound to the database fact (money stage attested) and the single pilot tenant, independent of
   // the routing MODE and the Reference flag, so disabling feature flags, restarting or recovering never gives an admitted message a
   // second bucket. Without the attestation (OFF deployment) every key is the baseline key.
-  const canonicalSpendTenant = env.ODINLINK_SEMANTIC_ROUTING_MONEY_STAGE === BRAIN_V2_ATTESTATIONS.routingMoneyStage && routingConfig.businessIds.size === 1
-    ? [...routingConfig.businessIds][0] : null;
-  return Object.freeze({ routingClassifier, routingAllowanceNanoUsd, referenceBinding, interpretationCarriage, canonicalSpendTenant,
-    status: Object.freeze({ routing, reference, interpretationCarriage, routingRequestCapNanoUsd: routingAllowanceNanoUsd, canonicalSpendTenant }) });
+  // The legacy pilot tenant is read from the pilot list directly (NOT through the mode-dependent config), so switching the routing mode
+  // (e.g. owner → active, or → off) never changes the pilot's keys while its list is kept.
+  const attested = env.ODINLINK_SEMANTIC_ROUTING_MONEY_STAGE === BRAIN_V2_ATTESTATIONS.routingMoneyStage;
+  const pilotText = String(env.ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS || '').trim();
+  const canonicalSpendTenant = attested && /^[1-9]\d{0,9}$/u.test(pilotText) ? Number(pilotText) : null;
+  const allTenantsFromMs = attested ? canonicalSpendCutoverMs(env.ODINLINK_CANONICAL_SPEND_ALL_TENANTS_FROM) : null;
+  const canonicalSpend: CanonicalSpendPolicy | null = canonicalSpendTenant !== null || allTenantsFromMs !== null
+    ? Object.freeze({ legacyTenant: canonicalSpendTenant, allTenantsFromMs }) : null;
+  const tenantAuthority = routingConfig.mode === 'active' || referenceConfig.dynamic ? BRAIN_V2_TENANT_AUTHORITY : null;
+  return Object.freeze({ routingClassifier, routingAllowanceNanoUsd, referenceBinding, interpretationCarriage, canonicalSpendTenant, canonicalSpend,
+    referenceDynamicTenants: referenceConfig.dynamic === true, durablePublicationAttestation: env.ODINLINK_DURABLE_PUBLICATION_SCOPE,
+    status: Object.freeze({ routing, reference, interpretationCarriage, routingRequestCapNanoUsd: routingAllowanceNanoUsd, canonicalSpendTenant,
+      routingMode: routingConfig.mode, referenceMode: referenceConfig.mode, tenantAuthority,
+      canonicalSpendAllTenantsFrom: allTenantsFromMs === null ? null : new Date(allTenantsFromMs).toISOString().replace('.000Z', 'Z') }) });
 }

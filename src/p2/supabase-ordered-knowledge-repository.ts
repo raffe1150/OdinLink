@@ -1,5 +1,6 @@
 import { boundedInteger, captureInput, requireProviderId, snapshot,
   type Acceptance, type KnowledgeInput, type KnowledgeScope } from './knowledge-lifecycle';
+import { durablePublicationAdmissible } from './durable-publication-scope';
 import { captureNativeOrder, type NativeKnowledgeOrder, type OrderedAdmission } from './native-knowledge-order';
 import { SupabaseKnowledgeLifecycleRepository } from './supabase-knowledge-lifecycle-repository';
 
@@ -30,7 +31,8 @@ export class SupabaseOrderedKnowledgeRepository extends SupabaseKnowledgeLifecyc
     command: 'begin' | 'prepare' | 'reconcile' | 'finish' | 'legacy', owner: string, context = '', input?: KnowledgeInput, executionMs = 20000, publicationMaxModels?: 4 | 5) {
     scope = snapshot(scope); requireProviderId(eventId); order = captureNativeOrder(scope.channel, order);
     if (!await this.scope(scope)) throw new Error('knowledge_conversation_scope_mismatch');
-    if (publicationMaxModels !== undefined && (scope.businessId !== 3 || command !== 'begin')) throw new Error('knowledge_publication_scope');
+    if (publicationMaxModels !== undefined && (!durablePublicationAdmissible(scope.businessId) || command !== 'begin' || ![4, 5].includes(publicationMaxModels)))
+      throw new Error('knowledge_publication_scope');
     const data = await this.result(this.db.rpc(publicationMaxModels === undefined ? 'odin_native_intake_v1' : 'odin_native_intake_v2', {
       p_business: scope.businessId, p_conversation: scope.conversationId, p_channel: scope.channel,
       p_account: scope.providerAccount, p_event: eventId, p_key: await this.canonicalKey(scope), p_order: order,

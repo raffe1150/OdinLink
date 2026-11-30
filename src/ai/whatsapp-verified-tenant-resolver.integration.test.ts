@@ -501,8 +501,8 @@ test('WhatsApp rejected inbound reuses tenant resolution once', async (t) => {
     assert.equal(externalCalls,0);
     assert.equal(reads.filter(r => r.table === 'businesses').length,0);
     const connectionReads = reads.filter(r => r.table === 'channel_connections');
-    assert.equal(connectionReads.length, 3,
-      'Two active identity checks, followed by one matching inactive registration check');
+    assert.equal(connectionReads.length, 4,
+      'Replay ownership lookup precedes the existing active and inactive connection checks');
     assert.deepEqual(
       connectionReads.map(r => [
         r.filters.some(([key]) => key === 'status'),
@@ -510,11 +510,12 @@ test('WhatsApp rejected inbound reuses tenant resolution once', async (t) => {
           key === 'provider_account_id' || key === 'provider_connection_id')?.[0],
       ]),
       [
+        [false, 'provider_account_id'],
         [true, 'provider_account_id'],
         [true, 'provider_connection_id'],
         [false, 'provider_account_id'],
       ],
-      'Rejected inbound must resolve once and stop at the inactive registration'
+      'Replay check uses the exact account and existing authorization still stops at the inactive registration'
     );
   } finally {
     boundary.configure({} as any);

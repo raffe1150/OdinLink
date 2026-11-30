@@ -39,7 +39,8 @@ import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './s
 import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
 import { brainV2ProductionWiring } from './src/ai/brain-v2-production-wiring';
-import { configureCanonicalMessageSpend, configureRoutingTurnAllowance, inboundMessageSpendKey, knowledgeMessageRequestKey, knowledgeReferenceMoneyAuthority, knowledgeRoutingMoneyAuthority } from './src/ai/knowledge-model-policy';
+import { configureDurablePublicationScope, durablePublicationTenantGeneral } from './src/p2/durable-publication-scope';
+import { canonicalInboundSpendKey, canonicalMessageSpendPossible, configureCanonicalMessageSpend, configureRoutingTurnAllowance, inboundMessageSpendKey, knowledgeMessageRequestKey, knowledgeReferenceMoneyAuthority, knowledgeRoutingMoneyAuthority } from './src/ai/knowledge-model-policy';
 /** AI Brain V2 production bindings (src/ai/brain-v2-production-wiring.ts): every binding defaults OFF and needs its mode flag plus, where a
  * database change is involved, an explicit attestation. Read once at boot (Render env changes restart the service). */
 const brainV2 = brainV2ProductionWiring(process.env, {
@@ -51,8 +52,12 @@ const brainV2 = brainV2ProductionWiring(process.env, {
 });
 // Set the routing request cap and canonical spend identity before installing the durable owner.
 configureRoutingTurnAllowance(brainV2.routingAllowanceNanoUsd);
-configureCanonicalMessageSpend(brainV2.canonicalSpendTenant);
-console.info('[BrainV2Wiring]', JSON.stringify(brainV2.status));
+configureCanonicalMessageSpend(brainV2.canonicalSpend);
+// Durable publication-v2 admission scope: the pre-migration database rule unless the tenant-general migration is attested; then the live
+// durable money authority (entitled tenants, refreshed without restart). Persisted tasks always keep their database contract.
+configureDurablePublicationScope({ attestation: brainV2.durablePublicationAttestation,
+  entitled: businessId => knowledgeReferenceMoneyAuthority(businessId) !== undefined });
+console.info('[BrainV2Wiring]', JSON.stringify({ ...brainV2.status, durablePublicationScope: durablePublicationTenantGeneral() ? 'tenant-general-v1' : 'pre-migration' }));
 const referenceKnowledgeBinding: Pick<ReferenceExecutorDeps, 'owner' | 'transport' | 'remainingMs'> | undefined = brainV2.referenceBinding;
 import type { KnowledgeExecutor } from './src/p2/knowledge-runner';
 import { prepareLiteralTurn, type SharedTurnExecutionResult, hasConversationReference, hasExternalConversationReference, continuesReferenceClarification, referenceClarificationReply, mixedActionClarificationReply } from './src/ai/conversation-intent-continuity';
@@ -5523,7 +5528,7 @@ const businessInformationTurns: Record<string, BusinessInformationTurn> = {};
 // Opt-in shared rollout. No per-channel overrides; no persistent answer/unit cache.
 type NativeKnowledgeEvent = {eventId:string;account:string;recipient:string;order:NativeKnowledgeOrder|null};
 type KnowledgeTurnState = { /** Authenticated inbound event of a durable task (canonical per-message spend identity). */
-  spendIdentity?: { channel: string; account: string; eventId: string }; readonly modelProfile?: KnowledgeModelProfile; readonly extractionProtocol?: KnowledgeExtractionProtocol; readonly verificationProtocol?: KnowledgeVerificationProtocol; nativeEvent?: NativeKnowledgeEvent; nativeAsync?: {runtime:NativeKnowledgeRuntime|null;admission:NativeKnowledgeAdmission|null;failed:boolean}; durableCheckpoint?: (stage: 'extraction') => Promise<void>; durableProgress?: Parameters<KnowledgeExecutor>[1]['progress']; durableCurrent?: () => Promise<boolean>; mixedRequest?: boolean; requiresReferenceResolution?: boolean; unresolvedReference?: boolean; referenceClarificationText?: string; migrated?: boolean; budget?: InformationBudget; facets?: Facet[]; oversized?: boolean; evidence?: Evidence[];
+  spendIdentity?: { channel: string; account: string; eventId: string; acceptedAt?: number | null }; readonly modelProfile?: KnowledgeModelProfile; readonly extractionProtocol?: KnowledgeExtractionProtocol; readonly verificationProtocol?: KnowledgeVerificationProtocol; nativeEvent?: NativeKnowledgeEvent; nativeAsync?: {runtime:NativeKnowledgeRuntime|null;admission:NativeKnowledgeAdmission|null;failed:boolean}; durableCheckpoint?: (stage: 'extraction') => Promise<void>; durableProgress?: Parameters<KnowledgeExecutor>[1]['progress']; durableCurrent?: () => Promise<boolean>; mixedRequest?: boolean; requiresReferenceResolution?: boolean; unresolvedReference?: boolean; referenceClarificationText?: string; migrated?: boolean; budget?: InformationBudget; facets?: Facet[]; oversized?: boolean; evidence?: Evidence[];
   ownsDurableLease?: () => Promise<boolean>;
   repairedDurableOversizedEmpty?: boolean;
   ownerAnswerSelection?: OwnerAnswerSelection;
@@ -5645,8 +5650,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
   try { pending = await loadPendingBooking(sessionId, channel, config, { throwOnReadFailure: true }); } catch { return null; }
   const phase = pending ? getBookingPhase(pending) : null;
   const active = phase && !['idle', 'completed'].includes(phase) ? { phase, awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null;
-  const spendKey = (() => { try { return inboundMessageSpendKey({ businessId, channel, account: String(event.account || ''), eventId: String(event.eventId || '') }); }
-    catch { return undefined; } })();
+  const spendKey = routingSpendKey({ businessId, channel, account: String(event.account || ''), eventId: String(event.eventId || '') });
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
     message: routedText, context: { activeBooking: active }, conversation: semanticRoutingConversation(sessionId, pending, chatSessions[sessionId]),
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
@@ -5663,13 +5667,14 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
   if (!controls.admission && !controls.processing && !controls.delivery) return null;
   if (!supabase) throw new Error('knowledge_database_required');
   if (!hostedNativeKnowledge) hostedNativeKnowledge=new NativeKnowledgeRuntime({db:supabase,secret:process.env.P2_CONVERSATION_KEY_SECRET||'',controls:nativeAsyncControls,
+    brainV2Tenant:brainV2DynamicTenant,
     diagnostic:event=>console.log('[AsyncKnowledge]',event),
     execute:async(task,context,current)=>{
       const {data,error}=await knowledgeDatabaseRead(supabase!.from('businesses').select('*').eq('id',task.scope.businessId).maybeSingle());
       if(error || !data || Number(data.id)!==task.scope.businessId) throw new Error('knowledge_business_scope_unavailable');
       // Reference Knowledge Engine: default OFF (src/p2/reference-knowledge-executor.ts). Inert until a money owner accessor and a
       // provider transport are separately approved and installed; any pre-execution refusal keeps the existing engine.
-      if(referenceEngineSelected(task,referenceEngineConfig()) && referenceKnowledgeBinding){
+      if(referenceKnowledgeBinding && referenceEngineSelected(task,referenceEngineConfig(),businessId=>!!referenceKnowledgeBinding.owner(businessId))){
         const tenantConfig=normalizeBusinessConfig(data);
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
@@ -5684,7 +5689,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
 /** Called only by authenticated native adapters, before their legacy action claim.
  * Duplicates reconcile stored Knowledge only; never enter the foreground action handler. */
 async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instagram', event:any, config:any,
-  account:string, recipient:string, eventId:string, text:string, handler:()=>Promise<boolean>):Promise<boolean> {
+  account:string, recipient:string, eventId:string, text:string,
+  handler:(checkNativeInbox?:()=>Promise<boolean>)=>Promise<boolean>):Promise<boolean> {
   if(trialModeOn()) {
     if(isExplicitBusinessActionRequest(text))return true;
     const connection=async()=>{
@@ -5703,14 +5709,36 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
     return true; // Denied traffic is acknowledged without any legacy handler/action/send.
   }
   const runtime=getNativeKnowledgeRuntime();
-  if(!runtime?.admissionEnabled)return handler();
+  const db=supabase;
   let businessId=Number(getBusinessIdFromConfig(config));
-  if(supabase && channel!=='telegram') {
-    const connected=await findBusinessByChannelConnection(channel,account);
-    if(!connected)throw new Error('knowledge_intake_connection_unavailable');
-    businessId=Number(connected.business.id);
+  if(db && channel!=='telegram') {
+    if(runtime?.admissionEnabled) {
+      const connected=await findBusinessByChannelConnection(channel,account);
+      if(!connected)throw new Error('knowledge_intake_connection_unavailable');
+      businessId=Number(connected.business.id);
+    } else {
+      // Meta webhook config can be a global default. Resolve ownership only for the replay check.
+      const {data,error}=await knowledgeDatabaseRead(db.from('channel_connections').select('business_id')
+        .eq('provider',channel).eq('provider_account_id',account).maybeSingle());
+      if(error)throw new Error('knowledge_replay_scope_unavailable');
+      if(!data)return handler();
+      businessId=Number(data.business_id);
+    }
   }
-  if (!runtime.admissionEnabledFor(businessId)) return handler();
+  if (!runtime?.admissionEnabled || !runtime.admissionEnabledFor(businessId)) {
+    if(!Number.isSafeInteger(businessId) || businessId<=0 ||
+      (channel==='telegram' && (!config?.telegramBusinessResolved ||
+        normalizeTelegramBotToken(config.telegramToken).split(':')[0]!==account)))return handler();
+    const checkNativeInbox=db ? async () => {
+      const {data,error}=await knowledgeDatabaseRead(db.from('odin_inbox').select('id')
+        .eq('business_id',businessId).eq('channel',channel).eq('provider_scope',account)
+        .eq('provider_event_id',eventId).not('knowledge_turn_id','is',null).maybeSingle());
+      if(error)throw new Error('knowledge_replay_inbox_unavailable');
+      return Boolean(data);
+    } : undefined;
+    if(await checkNativeInbox?.() || await inboundClaimExists(nativeInboundClaimScope(businessId,channel,account),channel,eventId))return true;
+    return handler(checkNativeInbox);
+  }
   const intake=await runtime.beginIntake({businessId,channel,account,recipient,eventId,order:nativeKnowledgeOrder(channel,event)},text);
   if(!intake)throw new Error('knowledge_intake_unavailable');
   if(!intake.run)return true;
@@ -5799,7 +5827,32 @@ function fragmentMutationForbidden(): boolean {
 // No accounted classifier is installed (the 'routing' money stage is prepared but NOT applied), so
 // SHADOW/OWNER never dispatch in production (outcome not_accounted -> legacy).
 const hostedSemanticRouting = new SemanticRoutingRuntime({ config: readSemanticRoutingConfig(process.env), classifier: brainV2.routingClassifier,
-  observe: o => runOptionalDiagnostic(() => console.info('[SemanticRouting]', JSON.stringify(o))) });
+  observe: o => runOptionalDiagnostic(() => console.info('[SemanticRouting]', JSON.stringify(o))),
+  // ACTIVE: the installed durable money owner's live entitled set (refreshed without restart) plus the canonical cutover. Never a list.
+  tenantAuthorized: businessId => knowledgeRoutingMoneyAuthority(businessId) !== undefined && canonicalMessageSpendPossible(businessId) });
+/** AI Brain V2 multi-tenant authorization of ONE tenant for durable admission (no restart, no per-tenant configuration): a dynamic ACTIVE
+ * mode is configured, the installed money owner currently covers the tenant (ai_money.entitlements, re-read periodically; every reservation
+ * re-checks atomically), and the canonical all-tenant cutover has passed. Anything missing → false (the env lists alone decide). */
+function brainV2DynamicTenant(businessId: number): boolean {
+  if (!Number.isSafeInteger(businessId) || businessId <= 0) return false;
+  const dynamic = hostedSemanticRouting.mode === 'active' || referenceEngineConfig().dynamic === true;
+  return dynamic && knowledgeReferenceMoneyAuthority(businessId) !== undefined && canonicalMessageSpendPossible(businessId);
+}
+/** Durable acceptance time (database clock) of the authenticated inbound message being processed, from its own intake/admission row —
+ * the same value the durable task carries as acceptedAt. null when this turn has no durable acceptance for exactly this event. */
+function inboundAcceptedAt(businessId: number, channel: string, account: string, eventId: string): number | null {
+  const admission = knowledgeTurnScope.getStore()?.nativeAsync?.admission ?? nativeIntakeScope.getStore()?.admission;
+  if (!admission || admission.scope.businessId !== businessId || admission.scope.channel !== channel || admission.scope.providerAccount !== account ||
+    admission.eventId !== eventId) return null;
+  const at = admission.result.acceptance?.identity.acceptedAt;
+  return typeof at === 'number' && Number.isFinite(at) ? at : null;
+}
+/** Routing spend key. SHADOW/OWNER (single pilot tenant): unchanged. ACTIVE: only a canonical message (by its own durable acceptance time)
+ * has one; otherwise undefined, so the runtime refuses before any hold and the turn keeps legacy routing. */
+function routingSpendKey(i: Readonly<{ businessId: number; channel: string; account: string; eventId: string }>): string | undefined {
+  if (semanticRoutingRuntime().mode === 'active') return canonicalInboundSpendKey({ ...i, acceptedAt: inboundAcceptedAt(i.businessId, i.channel, i.account, i.eventId) });
+  try { return inboundMessageSpendKey(i); } catch { return undefined; }
+}
 function semanticRoutingRuntime(): SemanticRoutingRuntime {
   return priority1hTestDependencies?.semanticRoutingRuntime || hostedSemanticRouting;
 }
@@ -6239,7 +6292,8 @@ async function generateNativeKnowledgeContent(sessionId:string,options:any,suppo
     // While routing is accounted, every paid phase of the inbound message shares its canonical spend identity (one database bucket under
     // the effective plan-aware ceiling). Without an authenticated native event, or with routing not accounted, the baseline keys apply.
     const spend = state.spendIdentity ?? (state.nativeChannel && state.nativeEvent?.eventId && state.nativeEvent.account
-      ? { channel: state.nativeChannel, account: state.nativeEvent.account, eventId: state.nativeEvent.eventId } : null);
+      ? { channel: state.nativeChannel, account: state.nativeEvent.account, eventId: state.nativeEvent.eventId,
+        acceptedAt: inboundAcceptedAt(Number(state.businessId), state.nativeChannel, state.nativeEvent.account, state.nativeEvent.eventId) } : null);
     const modelBinding = controlledTrialBinding() ?? Object.freeze({ businessId: state.businessId,
       turnId: durablePublication ? state.naturalTurnId! : nativeKnowledgeTiming()?.turnId ?? '',
       requestKey: knowledgeMessageRequestKey({ businessId: Number(state.businessId), spend,
@@ -6478,7 +6532,7 @@ export async function executeDurableKnowledgeTask(task: KnowledgeTask,
   const naturalBypassed = naturalRequested && !groundedNaturalProtocolCompatible();
   const naturalEnabled = naturalRequested && !naturalBypassed;
   const state: KnowledgeTurnState = { nativeChannel: task.scope.channel, sessionId, ...(naturalBypassed ? { naturalBypassed: true } : {}),
-    spendIdentity: { channel: task.scope.channel, account: task.scope.providerAccount, eventId: task.eventId },
+    spendIdentity: { channel: task.scope.channel, account: task.scope.providerAccount, eventId: task.eventId, acceptedAt: task.acceptedAt },
     budget, businessId: task.scope.businessId, question: question, history: structuredClone([...task.input.history]),
     durableCheckpoint: context.checkpoint, durableProgress: context.progress, ownsDurableLease: context.ownsLease,
     durableCurrent: async () => !context.signal.aborted && budget.remaining() > 0 && await current() &&
@@ -17227,38 +17281,41 @@ async function completeBookingOutboxDelivery(operationId: string, deliveryToken:
   return !storageError && data === true;
 }
 
+function nativeInboundClaimScope(businessId:number, channel:string, account:string):string {
+  return JSON.stringify(['native-intake-v1',businessId,channel,account]);
+}
+
+async function inboundClaimExists(tenantScope:string, channel:string, eventId:string):Promise<boolean> {
+  const platform=normalizePlatformName(channel);
+  const key=crypto.createHash('sha256').update(
+    `inbound_message_claim|${tenantScope.trim()}|${platform}|${eventId.trim()}`
+  ).digest('hex');
+  if(atomicClaims.has(key))return true;
+  if(!supabase)return false;
+  const {data,error}=await knowledgeDatabaseRead(supabase.from('appointments_leads').select('user_id')
+    .eq('user_id',`idem_${key.slice(0,48)}`).eq('platform',`idempotency:${platform}`).maybeSingle());
+  if(error)throw new Error('knowledge_intake_claim_lookup_unavailable');
+  return Boolean(data);
+}
+
 async function runWithInboundMessageClaim(params: {
   tenantScope: string;
   businessId?: string;
   platform: string;
   messageId: string;
+  checkNativeInbox?: () => Promise<boolean>;
   handler: () => Promise<void>;
 }): Promise<boolean> {
   const intake = nativeIntakeScope.getStore();
-  if (intake) {
-    // A pre-Phase-1 claim has no trusted provider-account binding. Never replay
-    // its foreground actions under the new key, even if that claim is expired
-    // or failed. Ambiguous historical collisions require operator review.
-    const legacyKey = crypto.createHash('sha256').update(
-      `inbound_message_claim|${params.tenantScope.trim()}|${normalizePlatformName(params.platform)}|${params.messageId.trim()}`
-    ).digest('hex');
-    let legacyPresent = atomicClaims.has(legacyKey);
-    if (supabase && !legacyPresent) {
-      const {data,error} = await supabase.from('appointments_leads').select('user_id')
-        .eq('user_id',`idem_${legacyKey.slice(0,48)}`)
-        .eq('platform',`idempotency:${normalizePlatformName(params.platform)}`).maybeSingle();
-      if(error)throw new Error('knowledge_intake_legacy_claim_unavailable');
-      legacyPresent=Boolean(data);
-    }
-    if(legacyPresent) {
-      await intake.runtime.finishIntake(intake.admission,'legacy');
-      return true;
-    }
+  // Historical claims veto native foreground work regardless of their status.
+  if (intake && await inboundClaimExists(params.tenantScope,params.platform,params.messageId)) {
+    await intake.runtime.finishIntake(intake.admission,'legacy');
+    return true;
   }
   const claim = await claimAtomicOperation({
     type: "inbound_message_claim",
-    tenantScope: intake ? JSON.stringify(['native-intake-v1',intake.admission.scope.businessId,
-      intake.admission.scope.channel,intake.admission.scope.providerAccount]) : params.tenantScope,
+    tenantScope: intake ? nativeInboundClaimScope(intake.admission.scope.businessId,
+      intake.admission.scope.channel,intake.admission.scope.providerAccount) : params.tenantScope,
     businessId: intake ? String(intake.admission.scope.businessId) : params.businessId,
     platform: params.platform,
     exactId: params.messageId
@@ -17282,6 +17339,9 @@ async function runWithInboundMessageClaim(params: {
     return claim.duplicateStatus === "completed";
   }
   try {
+    // Native intake writes its inbox before reading the legacy claim. Recheck after
+    // claiming legacy to close the race between instances using different modes.
+    if(await params.checkNativeInbox?.())return await settleAtomicOperation(claim,"completed");
     await params.handler();
     // Channel error handlers may catch an attachment error. Such a return is
     // never completion authority: an attempted handoff must reconcile from
@@ -18993,8 +19053,7 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
   // callers) the runtime refuses before any hold and the turn keeps legacy routing.
   const inbound = knowledgeTurnScope.getStore()?.nativeEvent ?? (process.env.NODE_ENV === 'test' ? testInboundEventScope.getStore() : undefined);
   const businessIdForSpend = Number(getBusinessIdFromConfig(params.businessConfig));
-  const spendKey = inbound ? (() => { try { return inboundMessageSpendKey({ businessId: businessIdForSpend, channel: params.platformName,
-    account: inbound.account, eventId: inbound.eventId }); } catch { return undefined; } })() : undefined;
+  const spendKey = inbound ? routingSpendKey({ businessId: businessIdForSpend, channel: params.platformName, account: inbound.account, eventId: inbound.eventId }) : undefined;
   const routed = await routing.route({ businessId: Number(getBusinessIdFromConfig(params.businessConfig)), channel: params.platformName, ...(spendKey ? { spendKey } : {}),
     conversationId: String(params.recipientUserId || ''), turnKey: `${params.customerMessageAt || ''}|${crypto.createHash('sha256').update(routedText).digest('hex')}`,
     message: routedText, context: { activeBooking: active }, conversation: semanticRoutingConversation(params.sessionId, pending, params.history),
@@ -27160,7 +27219,8 @@ async function processTelegramUpdate(
     businessId &&
     normalizeTelegramBotToken(resolvedConfig?.telegramToken) === telegramToken
   );
-  return runNativeIntake('telegram',update,resolvedConfig,telegramToken.split(':')[0],String(update.message.chat?.id||''),updateId,String(update.message.text||''),()=>runWithInboundMessageClaim({
+  return runNativeIntake('telegram',update,resolvedConfig,telegramToken.split(':')[0],String(update.message.chat?.id||''),updateId,String(update.message.text||''),checkNativeInbox=>runWithInboundMessageClaim({
+    checkNativeInbox,
     tenantScope: businessResolved
       ? businessId
       : `unresolved:${telegramTokenFingerprint(telegramToken)}`,
@@ -30883,7 +30943,8 @@ async function processWhatsAppMessage(message: any, metadata: any, config: any, 
     console.warn("[Idempotency] WhatsApp message refused: exact message id or tenant scope is missing.");
     return;
   }
-  return runNativeIntake('whatsapp',message,config,tenantScope,canonicalWhatsAppProviderCustomerId(message.from),messageId,String(message.text?.body||''),()=>runWithInboundMessageClaim({
+  return runNativeIntake('whatsapp',message,config,tenantScope,canonicalWhatsAppProviderCustomerId(message.from),messageId,String(message.text?.body||''),checkNativeInbox=>runWithInboundMessageClaim({
+    checkNativeInbox,
     tenantScope,
     businessId: String(getBusinessIdFromConfig(config) || ""),
     platform: "whatsapp",
@@ -32460,7 +32521,8 @@ async function processMessengerUpdate(webhookEvent: any, config: any, platform: 
     console.warn("[Idempotency] Messenger message refused: exact message id or tenant scope is missing.");
     return;
   }
-  return runNativeIntake('messenger',webhookEvent,config,tenantScope,String(webhookEvent.sender?.id||''),messageId,String(webhookEvent.message?.text||''),()=>runWithInboundMessageClaim({
+  return runNativeIntake('messenger',webhookEvent,config,tenantScope,String(webhookEvent.sender?.id||''),messageId,String(webhookEvent.message?.text||''),checkNativeInbox=>runWithInboundMessageClaim({
+    checkNativeInbox,
     tenantScope,
     businessId: String(getBusinessIdFromConfig(config) || ""),
     platform: "messenger",
@@ -33173,7 +33235,8 @@ async function processInstagramUpdate(webhook_event: any, config: any, platform:
     console.warn("[Idempotency] Instagram message refused: exact message id or tenant scope is missing.");
     return;
   }
-  return runNativeIntake('instagram',webhook_event,config,tenantScope,String(webhook_event.sender?.id||''),messageId,String(webhook_event.message?.text||''),()=>runWithInboundMessageClaim({
+  return runNativeIntake('instagram',webhook_event,config,tenantScope,String(webhook_event.sender?.id||''),messageId,String(webhook_event.message?.text||''),checkNativeInbox=>runWithInboundMessageClaim({
+    checkNativeInbox,
     tenantScope,
     businessId: String(getBusinessIdFromConfig(config) || ""),
     platform: "instagram",

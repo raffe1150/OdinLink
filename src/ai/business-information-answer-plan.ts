@@ -820,7 +820,7 @@ export async function buildEvidenceFirstAnswer(input: {
       raw = { ...raw, units: [...raw.units, ownerApproval] };
     }
     const durableOversizedEmpty = input.reExtraction?.durableOversizedEmpty === true && input.durablePartialPublication === true &&
-      input.businessId === 3 && result?.text.trimStart().startsWith('{') && result.text.trimEnd().endsWith('}') &&
+      Number.isSafeInteger(input.businessId) && input.businessId! > 0 && result?.text.trimStart().startsWith('{') && result.text.trimEnd().endsWith('}') &&
       raw.oversized === true && Array.isArray(raw.units) && raw.units.length === 0 &&
       Object.keys(raw).length === 2 && extractionEvidence.length === input.evidence.length;
     const reExtractionScope = !!input.reExtraction && !ownerFirst && !ownerApproval && !catalogProposal && !cancellationProposals.length &&

@@ -2,11 +2,16 @@ import { createHash } from 'node:crypto';
 import { decodeRoutingUnderstanding } from './contract';
 import { decideRoute, type ClassifierOutcome, type LegacySignals, type RouteDecision, type RoutingContext } from './policy';
 
-export type SemanticRoutingMode = 'off' | 'shadow' | 'owner';
+export type SemanticRoutingMode = 'off' | 'shadow' | 'owner' | 'active';
+/** The only server-side tenant authority ACTIVE mode accepts: the installed durable money owner's entitled businesses
+ * (ai_money.entitlements active and within validity, re-read without restart; every reservation re-checks it atomically). */
+export const BRAIN_V2_TENANT_AUTHORITY = 'ai-money-entitlements' as const;
 export type SemanticRoutingConfig = Readonly<{
   mode: SemanticRoutingMode;
-  /** Exactly one approved pilot tenant (empty set = OFF). */
+  /** SHADOW/OWNER: exactly one approved pilot tenant (empty set = OFF). ACTIVE: unused (empty) — tenants come from tenantAuthority. */
   businessIds: ReadonlySet<number>;
+  /** ACTIVE only: the explicit server-side authority naming the authorized tenants. Never inferred: without it ACTIVE is OFF. */
+  tenantAuthority?: typeof BRAIN_V2_TENANT_AUTHORITY;
   /** OWNER allowlist bound to tenant AND channel AND conversation: `<businessId>:<channel>:<providerRecipientId>`. The identity is the RAW
    * PROVIDER RECIPIENT id the native adapter receives (Telegram chat id, WhatsApp wa_id, Instagram/Messenger PSID) — NOT the durable
    * conversation UUID used by the Reference Engine allowlist. Entries for any other tenant are ignored (no cross-tenant authorization). */
@@ -20,14 +25,24 @@ export type SemanticRoutingConfig = Readonly<{
 const DEFAULT_TIMEOUT_MS = 6_000, MAX_TIMEOUT_MS = 8_000;
 export function readSemanticRoutingConfig(env: Record<string, string | undefined> = process.env): SemanticRoutingConfig {
   const raw = String(env.ODINLINK_SEMANTIC_ROUTING_MODE || '').trim().toLowerCase();
+  const t = Number(env.ODINLINK_SEMANTIC_ROUTING_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(t) && t > 0 ? Math.min(t, MAX_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;
+  // ACTIVE: authorized tenants come ONLY from the explicitly named server-side authority (never from a missing list, never global).
+  // An owner conversation allowlist is meaningless in ACTIVE and is refused (fail closed) rather than silently ignored. The pilot tenant
+  // list (ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS) is NOT an ACTIVE input; it remains only the legacy canonical-spend pilot (wiring).
+  if (raw === 'active') {
+    const authorityOk = env.ODINLINK_BRAIN_V2_TENANT_AUTHORITY === BRAIN_V2_TENANT_AUTHORITY;
+    const pilotListed = String(env.ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS || '').trim() !== '';
+    return Object.freeze({ mode: authorityOk && !pilotListed ? 'active' as const : 'off' as const, businessIds: new Set<number>(),
+      ownerConversations: new Set<string>(), timeoutMs, ...(authorityOk && !pilotListed ? { tenantAuthority: BRAIN_V2_TENANT_AUTHORITY } : {}) });
+  }
   const mode: SemanticRoutingMode = raw === 'shadow' || raw === 'owner' ? raw : 'off';
   // Pilot scope: exactly one tenant, or OFF (a list, a malformed value or zero means no tenant is eligible).
   const tenantText = String(env.ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS || '').trim();
   const businessIds = new Set(/^[1-9]\d{0,9}$/u.test(tenantText) ? [Number(tenantText)] : []);
   const ownerConversations = new Set(String(env.ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS || '').split(',').map(s => s.trim())
     .filter(s => { const m = /^([1-9]\d{0,9}):(telegram|whatsapp|messenger|instagram):([A-Za-z0-9_.-]{1,128})$/u.exec(s); return !!m && businessIds.has(Number(m[1])); }));
-  const t = Number(env.ODINLINK_SEMANTIC_ROUTING_TIMEOUT_MS);
-  return Object.freeze({ mode, businessIds, ownerConversations, timeoutMs: Number.isFinite(t) && t > 0 ? Math.min(t, MAX_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS });
+  return Object.freeze({ mode, businessIds, ownerConversations, timeoutMs });
 }
 
 /** Conversation context for understanding. Untrusted conversational DATA (never instructions), tenant-scoped by the caller's session. */
@@ -72,12 +87,20 @@ const SKIP: RoutingResult = Object.freeze({ applied: null, decision: null, outco
 export class SemanticRoutingRuntime {
   private readonly memo = new Map<string, Promise<RoutingResult>>();
   constructor(private readonly deps: Readonly<{ config: SemanticRoutingConfig; classifier: AccountedRoutingClassifier | null;
-    observe?: (o: RoutingObservation) => void; now?: () => number }>) {}
+    observe?: (o: RoutingObservation) => void; now?: () => number;
+    /** ACTIVE only: live server-side authorization of ONE tenant, evaluated per turn (so newly authorized or revoked tenants take effect
+     * without a restart). Missing, throwing or non-true → not eligible. The database re-checks entitlement atomically at reservation. */
+    tenantAuthorized?: (businessId: number) => boolean }>) {}
   get mode() { return this.deps.config.mode; }
 
   eligible(turn: Pick<RoutingTurn, 'businessId' | 'channel' | 'conversationId'>): boolean {
     const c = this.deps.config;
-    if (c.mode === 'off' || !c.businessIds.has(turn.businessId)) return false;
+    if (c.mode === 'off' || !Number.isSafeInteger(turn.businessId) || turn.businessId <= 0) return false;
+    if (c.mode === 'active') {
+      if (c.tenantAuthority !== BRAIN_V2_TENANT_AUTHORITY || !this.deps.tenantAuthorized) return false;
+      try { return this.deps.tenantAuthorized(turn.businessId) === true; } catch { return false; }
+    }
+    if (!c.businessIds.has(turn.businessId)) return false;
     return c.mode === 'shadow' || c.ownerConversations.has(`${turn.businessId}:${turn.channel}:${turn.conversationId}`);
   }
 
@@ -97,7 +120,8 @@ export class SemanticRoutingRuntime {
     const now = this.deps.now || Date.now, started = now();
     const outcome = await this.classify(turn);
     const decision = decideRoute(outcome, turn.context, turn.legacy);
-    const applied = this.deps.config.mode === 'owner' && decision.lane !== 'legacy' ? decision : null;
+    // OWNER (allowlisted conversation) and ACTIVE (authorized tenant) apply the decision; SHADOW only observes.
+    const applied = (this.deps.config.mode === 'owner' || this.deps.config.mode === 'active') && decision.lane !== 'legacy' ? decision : null;
     try {
       this.deps.observe?.(Object.freeze({ mode: this.deps.config.mode, outcome: outcome.kind === 'ok' ? 'ok' : outcome.reason, lane: decision.lane, reason: decision.reason,
         legacyKnowledge: turn.legacy.knowledgeAdmitted, semanticKnowledge: decision.knowledge,
