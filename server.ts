@@ -19,7 +19,7 @@ import { SOURCE_LANGUAGE_QUERY_INSTRUCTION, SOURCE_LANGUAGE_QUERY_SCHEMA, parseS
 import { configuredServiceEvidence } from './src/ai/configured-service-evidence';
 import { serviceSelectionClarification } from './src/ai/knowledge-answer-presentation';
 import { createCancellationEvidenceBridge } from './src/ai/configured-cancellation-evidence';
-import { cancellationRecoveryEligible, readOnlyCancellationProposalRequest } from './src/ai/cancellation-answer-recovery';
+import { cancellationRecoveryEligible, isDocumentaryLatenessPolicyQuestion, readOnlyCancellationProposalRequest } from './src/ai/cancellation-answer-recovery';
 import { selectCanonicalConfigurationProducer } from './src/ai/canonical-configuration-propositions';
 import { isArrivalInformationQuestion,isConditionalArrivalInformationQuestion,isPassiveCancellationPolicyQuestion } from './src/ai/information-request-contract';
 import { compactKnowledgeVerifierInput } from './src/ai/knowledge-verifier-input';
@@ -5936,14 +5936,14 @@ function semanticEvidenceFirstEligible(question: string, businessConfig?: any): 
     return process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE === 'true' && !isServiceCatalogQuestion(question);
   return evidenceFirstEligible(question, businessConfig);
 }
-/** Configured business policy domains whose authority is the tenant's CONFIGURATION, not uploaded documents: cancellation policy,
- * the configured service catalog (services, durations, prices) and opening hours. The Reference Engine (Knowledge Library only) never
- * answers these: they stay on the existing engine, which binds the configured policy as authoritative evidence, so an uploaded
- * document can never override a current configured policy. Deterministic predicates are used only to EXCLUDE (fail-safe direction). */
+/** Keep configured chat cancellation, fees, catalog and opening hours with the engine that carries their authoritative evidence.
+ * The configured cancellation settings do not govern what happens when a customer arrives late. */
 function configuredPolicyQuestion(question: string, businessConfig: any): boolean {
   const q = String(question || '');
   if (!q.trim()) return false;
-  return hasCancellationInformationTopic(q) || cancellationInformationRequested(q) || isServiceCatalogQuestion(q, true) || isServiceDurationQuestion(q) ||
+  const configuredCancellation = cancellationInformationRequested(q) &&
+    !(isDocumentaryLatenessPolicyQuestion(q) && !isExistingAppointmentLookupIntent(q));
+  return configuredCancellation || isServiceCatalogQuestion(q, true) || isServiceDurationQuestion(q) ||
     Boolean(directConfiguredServicePlan(q, businessConfig) || directConfiguredMixedPlan(q, businessConfig)) ||
     businessInformationTopics(q).some(topic => topic === 'hours' || topic === 'prices');
 }

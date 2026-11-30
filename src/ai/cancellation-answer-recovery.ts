@@ -1,7 +1,8 @@
 import type { AnswerUnit, Evidence, Facet } from './business-information-answer-plan';
 import { cancellationPolicyNoticePlan } from './knowledge-planning';
 import { isBusinessInformationQuestion, isExplicitBusinessActionRequest, reportedCancellationPolicyPremise } from './business-information';
-import { hasCancellationInformationTopic } from './cancellation-information';
+import { hasCancellationInformationTopic, hasSingleCancellationInformationTopic } from './cancellation-information';
+import { hasAppointmentReference, isArrivalInformationQuestion, isConditionalArrivalInformationQuestion, isPassiveCancellationPolicyQuestion } from './information-request-contract';
 import { isCancellationInformationRequested } from './cancellation-policy';
 import { detectNormalizedIntent } from './booking-intelligence';
 import { isDirectAppointmentLookupPhrase } from '../../booking-security';
@@ -17,6 +18,8 @@ const wording: Record<string, readonly [string, string]> = {
 const statements = ['Automatic appointment cancellation through chat is enabled in the business configuration.',
   'The optional late cancellation fee is disabled in the business configuration.'];
 
+const cancellationClauseBoundary = /(?<=[.!?؟؛;])\s+|\n+|\s+(?:and|och|und|y|و)\s+/iu;
+
 /** Proposal admission only. The native host still owns reference resolution,
  * appointment-status routing and current evidence; this grants no action or
  * publication authority. Inspect each clause so a policy question cannot carry
@@ -30,7 +33,7 @@ export function readOnlyCancellationProposalRequest(question: string): boolean {
     // Sentence punctuation is not part of an action's final token. Preserve
     // question marks so permission questions retain their read-only meaning.
     ['booking_lookup', 'reschedule'].includes(detectNormalizedIntent(value.replace(/[.!؛;]+$/u, '')));
-  const clauses = text.split(/(?<=[.!?؟؛;])\s+|\n+|\s+(?:and|och|und|y|و)\s+/giu).filter(Boolean);
+  const clauses = text.split(cancellationClauseBoundary).filter(Boolean);
   return !!text && hasCancellationInformationTopic(text) && isCancellationInformationRequested(text) &&
     isBusinessInformationQuestion(text) && !operational(text) && clauses.length <= 6 && clauses.every(value => !operational(value));
 }
@@ -51,6 +54,18 @@ const chatAspect = /(?<![\p{L}\p{M}])(?:chat\p{L}*|chatt\p{L}*|دردشة|الد
 const feeAspect = /\b(?:fees?|free|charges?|costs?|avgift\p{L}*|gratis|gebühr\p{L}*|kosten\p{L}*|gebührenfrei|kostenlos|gratuit\p{L}*|cargos?|cobro\p{L}*|tarifas?)\b|هزینه|جریمه|رایگان|رسوم|مجانا|مجانية|مجاني/iu;
 const broadPolicy = (value: string) => hasCancellationInformationTopic(value) &&
   /\b(?:polic\p{L}*|rules|terms|avboknings(?:policy|villkor)|stornierungs(?:richtlinie|bedingungen)|bedingungen|política|condiciones)\b|سیاست|شرایط|سياسة|شروط/iu.test(value);
+/** A standalone lateness consequence belongs to visit documentation. Keep
+ * ambiguous and compound cancellation requests with the configured policy path. */
+export function isDocumentaryLatenessPolicyQuestion(question: string): boolean {
+  const text = question.trim().replace(/^¿\s*/u, '');
+  const asksAboutLateness = isConditionalArrivalInformationQuestion(text) ||
+    (isArrivalInformationQuestion(text) && isPassiveCancellationPolicyQuestion(text));
+  return asksAboutLateness && hasAppointmentReference(text) &&
+    hasSingleCancellationInformationTopic(text) && !isExplicitBusinessActionRequest(text) &&
+    !chatAspect.test(text) && !feeAspect.test(text) && !broadPolicy(text) &&
+    text.split(cancellationClauseBoundary).length === 1;
+}
+
 function requestedConfigurationFacets(question: string, facets: readonly Facet[], aspect: RegExp): string[] {
   if (!aspect.test(question) && !broadPolicy(question)) return [];
   return facets.filter(f => (f.questionType === 'description' || f.questionType === 'permission') &&

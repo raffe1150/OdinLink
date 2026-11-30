@@ -60,8 +60,14 @@ export function cancellationInformationEvidence(config: any) {
   };
 }
 
+const cancellationTopic = /cancel|avbok|stornier|absag|لغو|کنسل|إلغاء|الغاء/iu;
 export function hasCancellationInformationTopic(text: string): boolean {
-  return /cancel|avbok|stornier|absag|لغو|کنسل|إلغاء|الغاء/iu.test(text);
+  return cancellationTopic.test(text);
+}
+
+export function hasSingleCancellationInformationTopic(text: string): boolean {
+  const match = cancellationTopic.exec(text);
+  return !!match && !cancellationTopic.test(text.slice(match.index + match[0].length));
 }
 const subjects: Record<string, string> = { en: 'cancellation policy', sv: 'avbokningspolicy', de: 'Stornierungsrichtlinie',
   es: 'política de cancelación', fa: 'سیاست لغو', ar: 'سياسة الإلغاء' };
