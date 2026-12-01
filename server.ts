@@ -19080,9 +19080,12 @@ async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<S
       ? { kind: 'single' as const, clauses: [{ kind: 'information' as const, text: semanticParts.informationSpan }], executionOrder: [0] }
       : { kind: 'mixed' as const, clauses: [{ kind: 'information' as const, text: semanticParts.informationSpan }, { kind: 'action' as const, text: semanticParts.bookingSpan }],
           executionOrder: [1, 0] }
-    : prepareLiteralTurn(text, clause =>
-      isExplicitBusinessActionRequest(clause) ||
-      (!isBusinessInformationQuestion(clause) && (isRescheduleIntent(clause) || isCancellationIntent(clause))));
+    : routeState?.decision?.lane === 'knowledge'
+      // The applied information decision covers the entire turn.
+      ? { kind: 'single' as const, clauses: [{ kind: 'information' as const, text: params.text }], executionOrder: [0] }
+      : prepareLiteralTurn(text, clause =>
+        isExplicitBusinessActionRequest(clause) ||
+        (!isBusinessInformationQuestion(clause) && (isRescheduleIntent(clause) || isCancellationIntent(clause))));
   const knowledgeState=knowledgeTurnScope.getStore();
   if(knowledgeState && preparation.kind==='mixed')knowledgeState.mixedRequest=true;
   let history = preparation.kind === 'mixed' ? immutable(params.history || []) : params.history;
@@ -19450,7 +19453,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         try {
           const intake=nativeIntakeScope.getStore();if(intake)intake.handoffAttempted=true;
           const interpretation=brainV2.interpretationCarriage?semanticInterpretation(informationQuestion):undefined;
-          await nativeAsync.runtime.attach(nativeAsync.admission,{question:informationQuestion,language:informationLanguage,
+          // Keep the whole customer wording for verification, including punctuation normalized for routing.
+          const route = semanticRouteScope.getStore();
+          const question = route?.decision?.lane === 'knowledge' && route.text === normalizeConversationText(inboundText) && route.text === informationQuestion
+            ? inboundText.trim() : informationQuestion;
+          await nativeAsync.runtime.attach(nativeAsync.admission,{question,language:informationLanguage,
             history:(knowledgeState?.history || []).filter(h=>['user','assistant'].includes(h.role)),...(interpretation?{interpretation}:{})});
         } catch {
           runOptionalDiagnostic(()=>console.error('[AsyncKnowledge]',{stage:'attachment_outcome_unknown'}));

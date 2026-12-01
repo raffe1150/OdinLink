@@ -420,5 +420,8 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
     return finish('not_in_sources', uncovered.length ? `${body}\n\n${NOT_IN_SOURCES[language]}` : body, published, limitations);
   if (limitations.length) return verbatim && !uncovered.length ? finish('partial_draft', body, published, limitations)
     : finish('partial_units', uncovered.length ? `${body}\n\n${REMAINING[language]}` : body, published, limitations);
+  // A narrower independent reading leaves some requested coverage unverified.
+  if (verdicts.obligations.length < answererObligations)
+    return finish('partial_verified_recovery', `${body}\n\n${VERIFICATION_REMAINING[language]}`, published);
   return finish(verbatim ? 'complete_draft' : 'complete_units', body, published);
 }

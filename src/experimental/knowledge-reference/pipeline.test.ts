@@ -253,11 +253,21 @@ test('unprovable conflict (no verbatim conflicting excerpts) → SOURCE_CONFLICT
   assert.deepEqual(fatal(result), ['SOURCE_CONFLICT']);
 });
 
-test('interpretation divergence is measured but does not block', async () => {
+test('a broader verifier obligation list can establish complete coverage', async () => {
   const answer = { ...sv01Answer(), obligations: [{ id: 'a1', description: 'allt', status: 'answered' as const }] };
   const { result } = await run('sv-01', { answer, verifier: approvingVerifier(sv01Obligations) });
   assert.equal(result.publication, 'complete_draft');
   assert.ok(result.reasons.some(x => x.code === 'OBLIGATION_INTERPRETATION_DIVERGED' && !x.fatal));
+});
+
+test('a narrower verifier obligation list cannot establish complete coverage', async () => {
+  const { result } = await run('sv-01', {
+    answer: sv01Answer(),
+    verifier: approvingVerifier(sent => sv01Obligations(sent).filter(o => o.id !== 'v3')),
+  });
+  assert.equal(result.publication, 'partial_verified_recovery');
+  assert.ok(result.reasons.some(r => r.code === 'OBLIGATION_INTERPRETATION_DIVERGED'));
+  assert.ok(!result.publishedUnitIds.includes('u4'));
 });
 
 test('approved but irrelevant unit is not published and has a reason; draft is not used', async () => {
