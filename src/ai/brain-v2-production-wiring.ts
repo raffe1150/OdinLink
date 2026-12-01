@@ -27,14 +27,12 @@
 import { createAccountedRoutingClassifier, ROUTING_MONEY, type RoutingMoneyAuthority, type RoutingTransport } from './understanding/routing/money';
 import { readSemanticRoutingConfig, BRAIN_V2_TENANT_AUTHORITY, type AccountedRoutingClassifier } from './understanding/routing/runtime';
 import { canonicalSpendCutoverMs, type CanonicalSpendPolicy } from './knowledge-model-policy';
-import { referenceEngineConfig, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
+import { referenceEngineConfig, referenceTransportTimeout, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
 import { knowledgeExecutionDeadline } from '../p2/knowledge-operation';
 
 export const BRAIN_V2_ATTESTATIONS = Object.freeze({ routingMoneyStage: 'sol-routing-v1' as const });
 /** The only endpoint a Brain V2 credential may reach (identical to the managed Knowledge Sol contract). */
 export const MANAGED_OPENAI_BASE_URL = 'https://api.openai.com/v1';
-/** Transport cap for one Reference stage; the executor's deadline-derived stage budget (≤ 20 s) aborts earlier. */
-export const BRAIN_V2_TIMEOUTS = Object.freeze({ referenceTransportMs: 20_000 });
 
 type Env = Readonly<Record<string, string | undefined>>;
 export type ClientOptions = Readonly<{ apiKey: string; baseURL: string; maxRetries: 0 }>;
@@ -79,16 +77,17 @@ export function managedEndpointConfigured(env: Env): boolean {
 }
 
 /** One credential-bearing dispatch under the managed contract. Every check precedes client construction. */
-function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference', timeoutMs: number) {
-  return async (body: unknown, signal: AbortSignal, projectId: string): Promise<Readonly<{ status: number; json: any }>> => {
+function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference', routingTimeoutMs?: number) {
+  return async (body: unknown, signal: AbortSignal, projectId: string, deadlineAt?: number): Promise<Readonly<{ status: number; json: any }>> => {
     if (deps.trialEnforced()) throw new Error(`${name}_controlled_trial_refused`);
     if (!managedEndpointConfigured(env)) throw new Error(`${name}_endpoint_mismatch`);
     if (typeof projectId !== 'string' || !/^proj_[A-Za-z0-9_-]+$/u.test(projectId)) throw new Error(`${name}_provider_project_missing`);
     const apiKey = env.OPENAI_API_KEY;
     if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error(`${name}_credential_missing`);
     signal.throwIfAborted();
+    const timeout = name === 'reference' ? referenceTransportTimeout(deadlineAt, deps.now ?? Date.now) : routingTimeoutMs!;
     const client = deps.createClient(Object.freeze({ apiKey, baseURL: MANAGED_OPENAI_BASE_URL, maxRetries: 0 as const }));
-    const { data, response } = await client.responses.create(body, { signal, timeout: timeoutMs, maxRetries: 0,
+    const { data, response } = await client.responses.create(body, { signal, timeout, maxRetries: 0,
       headers: { 'OpenAI-Project': projectId } }).withResponse();
     // The provider must answer for the reserving owner's project; a mismatch is an uncertain outcome (exposure retained by the caller).
     if (response.headers.get('openai-project') !== projectId) throw new Error(`${name}_project_mismatch`);
@@ -125,7 +124,7 @@ export function brainV2ProductionWiring(env: Env, deps: BrainV2WiringDeps): Brai
       reference = 'installed';
       referenceBinding = Object.freeze({
         owner: deps.referenceOwner,
-        transport: managedDispatch(env, deps, 'reference', BRAIN_V2_TIMEOUTS.referenceTransportMs) as ReferenceTransport,
+        transport: managedDispatch(env, deps, 'reference') as ReferenceTransport,
         // The worker's real compute deadline (finalization/delivery reserve excluded), never task expiry.
         remainingMs: task => Math.max(0, knowledgeExecutionDeadline(task) - now()),
       });

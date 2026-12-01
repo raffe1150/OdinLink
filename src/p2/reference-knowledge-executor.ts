@@ -22,6 +22,7 @@ import { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-sn
 export { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
 import type { KnowledgeExecutor } from './knowledge-runner';
 import { knowledgeExecutionDeadline } from './knowledge-operation';
+import { trackDurableProviderWork } from './durable-knowledge-trace';
 import { canonicalMessageSpendActive, inboundMessageSpendKey, KNOWLEDGE_SOL_RATES, type KnowledgeBudgetOwner, type KnowledgeCostQuote, type KnowledgeUsage } from '../ai/knowledge-model-policy';
 import { runReferenceAnswer, responsesBody, REFERENCE_MAX_OUTPUT, type ProviderRequest, type ProviderResult, type ReferenceProvider,
   type ReferenceResult, type SourceRecord } from '../experimental/knowledge-reference/index';
@@ -158,7 +159,7 @@ export function admit(task: KnowledgeTask, listed: readonly KnowledgeSource[], l
 
 // ---------------------------------------------------------------- money-bound provider (existing durable authority)
 /** projectId: the provider project of the SAME money authority that holds the reservation for this dispatch. */
-export type ReferenceTransport = (body: unknown, signal: AbortSignal, projectId: string) => Promise<Readonly<{ status: number; json: any }>>;
+export type ReferenceTransport = (body: unknown, signal: AbortSignal, projectId: string, deadlineAt: number) => Promise<Readonly<{ status: number; json: any }>>;
 type MoneyOwner = Pick<KnowledgeBudgetOwner, 'id' | 'approvalReference' | 'providerProjectId' | 'businessIds' | 'maximumRequestNanoUsd' | 'maximumTurnNanoUsd' |
   'reserve' | 'settle' | 'retainUnknown'>;
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -191,18 +192,30 @@ export function referenceStageBudgetMs(role: 'answer' | 'verifier', remainingMs:
   const ms = Math.min(role === 'answer' ? REFERENCE_ADMISSION.answerMs : REFERENCE_ADMISSION.verifierMs, left - reserveAfter);
   return ms >= floor ? Math.floor(ms) : null;
 }
+/** Convert the authoritative absolute deadline to the SDK's remaining timeout at dispatch. */
+export function referenceTransportTimeout(deadlineAt: number | undefined, now: () => number): number {
+  const ms = Math.floor((deadlineAt ?? NaN) - now());
+  if (!Number.isSafeInteger(ms) || ms < 1) throw new Error('reference_stage_deadline');
+  return ms;
+}
+
 export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner: MoneyOwner; transport: ReferenceTransport;
   reserveModelAttempt: () => Promise<void>;
-  /** Worker cancellation (lease loss, stop, compute deadline) and the real compute deadline. */
-  signal?: AbortSignal; deadlineAt?: number; current?: () => Promise<boolean>; now?: () => number }>): ReferenceProvider {
+  current?: () => Promise<boolean>; now?: () => number;
+  observe?: (event: Readonly<Record<string, string | number>>) => void }>): ReferenceProvider {
   const { task, owner } = input;
   const now = input.now ?? Date.now;
-  return async (request: ProviderRequest): Promise<ProviderResult> => {
-    // Stage budget from the real deadline: never dispatch with less than the stage floor left; never let the answer eat the
-    // verifier's floor. Refused here = before any attempt, hold or dispatch.
-    const stageMs = referenceStageBudgetMs(request.role, (input.deadlineAt ?? Infinity) - now());
-    if (stageMs === null) throw new Error('reference_insufficient_time');
-    const signal = AbortSignal.any([request.signal, ...(input.signal ? [input.signal] : []), AbortSignal.timeout(stageMs)]);
+  const run = async (request: ProviderRequest): Promise<ProviderResult> => {
+    const { signal, deadlineAt } = request;
+    if (deadlineAt === undefined) throw new Error('reference_stage_deadline');
+    const observe = (phase: string, since: number, outcome: string) =>
+      input.observe?.({ stage: request.role, phase, durationMs: now() - since, outcome });
+    const checkDeadline = () => {
+      signal.throwIfAborted();
+      referenceTransportTimeout(deadlineAt, now);
+    };
+    checkDeadline();
+    const preparationStarted = now();
     const body = responsesBody(request);
     const text = JSON.stringify(body);
     const requestSha256 = sha(text);
@@ -221,20 +234,53 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     // Same pre-checks as production quotes (knowledge-model-policy.ts): long-context bound and owner request limit, before any hold.
     if (quote.inputTokenProxy > 272_000 || quote.maximumNanoUsd > owner.maximumRequestNanoUsd || quote.maximumNanoUsd > owner.maximumTurnNanoUsd)
       throw new Error('reference_request_budget');
-    signal.throwIfAborted();
+    observe('quote_prepared', preparationStarted, 'ready');
     if (input.current && !await input.current()) throw new Error('reference_not_current');
-    await input.reserveModelAttempt();                 // durable attempt count (runner) BEFORE the money hold and the dispatch
-    const hold = await owner.reserve(quote, signal);
-    if (!hold) throw new Error('reference_money_denied');  // no hold → no dispatch
-    // Recheck cancellation and lease ownership AFTER the hold and immediately before dispatch. The authority has no release: a hold
-    // that will not be dispatched is retained as unknown (conservative; never silently released).
-    if (signal.aborted || (input.current && !await input.current().catch(() => false))) {
-      await owner.retainUnknown(quote, hold.id).catch(() => undefined);
-      throw new Error('reference_cancelled_before_dispatch');
+    checkDeadline();
+    let started = now();
+    await input.reserveModelAttempt();
+    observe('model_attempt_reserved', started, 'reserved');
+    checkDeadline();
+    const retain = async (id: string | null) => {
+      const began = now();
+      try {
+        await owner.retainUnknown(quote, id);
+        observe('financial_cleanup', began, 'unknown_retained');
+      } catch {
+        observe('financial_cleanup', began, 'retention_unconfirmed');
+      }
+    };
+    started = now();
+    let hold: Awaited<ReturnType<MoneyOwner['reserve']>>;
+    try {
+      hold = await owner.reserve(quote, signal);
+      observe('reservation', started, hold ? 'reserved' : 'denied');
+    } catch (error) {
+      observe('reservation', started, 'uncertain');
+      await retain(null);
+      throw error;
+    }
+    if (!hold) throw new Error('reference_money_denied');
+    try {
+      checkDeadline();
+      if (input.current && !await input.current()) throw new Error('reference_not_current');
+      checkDeadline();
+    } catch (error) {
+      await retain(hold.id);
+      throw error;
     }
     let response: Readonly<{ status: number; json: any }>;
-    try { response = await input.transport(body, signal, projectId); }
-    catch (error) { await owner.retainUnknown(quote, hold.id).catch(() => undefined); throw error; } // dispatched, outcome unknown: keep the hold
+    started = now();
+    observe('dispatch', started, 'started');
+    try {
+      response = await input.transport(body, signal, projectId, deadlineAt);
+      observe('provider_completion', started, signal.aborted || now() >= deadlineAt ? 'returned_late' : 'received');
+    } catch (error) {
+      observe('provider_completion', started, signal.aborted ? 'aborted'
+        : error instanceof Error && error.name === 'APIConnectionTimeoutError' ? 'sdk_timeout' : 'failed');
+      await retain(hold.id);
+      throw error;
+    }
     const u = response.json?.usage;
     const n = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : NaN);
     const core = { inputTokens: n(u?.input_tokens), outputTokens: n(u?.output_tokens ?? 0), reasoningTokens: n(u?.output_tokens_details?.reasoning_tokens ?? 0),
@@ -242,20 +288,30 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     const valid = response.status === 200 && typeof response.json?.id === 'string' && /^resp_[A-Za-z0-9_-]+$/u.test(response.json.id) &&
       Object.values(core).every(Number.isFinite) && core.inputTokens <= quote.inputTokenProxy && core.outputTokens <= quote.outputTokenLimit &&
       core.cachedTokens + core.cacheWriteTokens <= core.inputTokens && core.reasoningTokens <= core.outputTokens;
-    if (!valid) { await owner.retainUnknown(quote, hold.id).catch(() => undefined); throw new Error('reference_provider_failed'); }
+    if (!valid) { await retain(hold.id); throw new Error('reference_provider_failed'); }
     const usage: KnowledgeUsage = { model: 'gpt-6.1-sol', ownerId: owner.id, ratesVersion: KNOWLEDGE_SOL_RATES.version, requestSha256, ...core,
       estimatedNanoUsd: referenceReceiptNanoUsd(core), providerResponseId: response.json.id, ...(owner.providerProjectId ? { providerProjectId: owner.providerProjectId } : {}) };
-    if (usage.estimatedNanoUsd > quote.maximumNanoUsd) { await owner.retainUnknown(quote, hold.id).catch(() => undefined); throw new Error('reference_receipt_above_hold'); }
+    if (usage.estimatedNanoUsd > quote.maximumNanoUsd) { await retain(hold.id); throw new Error('reference_receipt_above_hold'); }
     // A failed or uncertain settlement keeps the exposure (unknown), never a silently held or released reservation.
-    try { await owner.settle(hold.id, quote, usage); }
-    catch (error) { await owner.retainUnknown(quote, hold.id).catch(() => undefined); throw error; }
-    // Never publish a result the worker no longer owns (lease lost, superseded or past the deadline while the provider answered).
-    if (input.signal?.aborted || (input.current && !await input.current().catch(() => false))) throw new Error('reference_not_current');
+    started = now();
+    try {
+      await owner.settle(hold.id, quote, usage);
+      observe('settlement', started, 'settled');
+    } catch (error) {
+      observe('settlement', started, 'uncertain');
+      await retain(hold.id);
+      throw error;
+    }
+    // A real receipt settles even after a timeout. It cannot authorize verification or publication.
+    checkDeadline();
+    if (input.current && !await input.current()) throw new Error('reference_not_current');
+    checkDeadline();
     const out = (response.json.output ?? []).flatMap((o: any) => o.content ?? []).find((c: any) => c.type === 'output_text')?.text ?? '';
     return { text: out, status: response.json.status === 'completed' ? 'completed' : 'incomplete', model: String(response.json.model ?? ''),
       usage: { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedTokens, cacheWriteTokens: usage.cacheWriteTokens,
         outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens }, requestSha256 };
   };
+  return request => trackDurableProviderWork(run(request));
 }
 
 // ---------------------------------------------------------------- publication mapping (Blocker C)
@@ -303,10 +359,13 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   if (deps.configuredPolicyAuthority?.(task)) { emit({ stage: 'admission', refusal: 'CONFIGURED_POLICY_AUTHORITY' }); return { admitted: false, refusal: 'CONFIGURED_POLICY_AUTHORITY' }; }
   const owner = deps.owner(task.scope.businessId);
   if (!owner || !owner.businessIds.includes(task.scope.businessId)) { emit({ stage: 'admission', refusal: 'NO_MONEY_OWNER' }); return { admitted: false, refusal: 'NO_MONEY_OWNER' }; }
-  const listed = await deps.listSources(task.scope.businessId, context.signal);
-  // The worker's REAL compute deadline (the runner's executionSignal aborts there), not task expiry.
   const now = deps.now ?? Date.now;
-  const deadlineAt = (context as { deadlineAt?: number }).deadlineAt ?? knowledgeExecutionDeadline(task);
+  const preparationStarted = now();
+  emit({ stage: 'preparation', phase: 'sources_started' });
+  const listed = await deps.listSources(task.scope.businessId, context.signal);
+  // The worker's compute deadline also bounds the Reference preparation work.
+  const deadlineAt = context.deadlineAt ?? knowledgeExecutionDeadline(task);
+  emit({ stage: 'preparation', phase: 'sources_listed', durationMs: now() - preparationStarted, remainingMs: deadlineAt - now() });
   const remainingMs = Math.min(deps.remainingMs(task), deadlineAt - now());
   const a = admit(task, listed, { remainingMs, maximumRequestNanoUsd: owner.maximumRequestNanoUsd, maximumTurnNanoUsd: owner.maximumTurnNanoUsd });
   if (!a.records) { emit({ stage: 'admission', refusal: a.refusal, estimate: a.estimate }); return { admitted: false, refusal: a.refusal! }; }
@@ -320,8 +379,12 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: a.records,
     ...(task.input.interpretation ? { interpretation: task.input.interpretation } : {}) },
   { provider: moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
-      signal: context.signal, deadlineAt, current, now }), revalidate,
-    timeouts: { answerMs: REFERENCE_ADMISSION.answerMs, verifierMs: REFERENCE_ADMISSION.verifierMs } });
+      current, now, observe: emit }), revalidate, now,
+    timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: emit, stageDeadline: (role, startedAt) => {
+      const ms = referenceStageBudgetMs(role, deadlineAt - startedAt);
+      const cap = role === 'answer' ? REFERENCE_ADMISSION.answerMs : REFERENCE_ADMISSION.verifierMs;
+      return ms === null ? null : { deadlineAt: startedAt + ms, origin: ms === cap ? 'stage_ceiling' : 'compute_headroom' };
+    } } });
   emit({ stage: 'result', publication: result.publication, reasons: result.reasons.map(r => r.code), totalMs: result.metrics.totalMs });
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };   // lease/turn lost: never publish
   const complete = result.publication === 'complete_draft' || result.publication === 'complete_units';
@@ -342,11 +405,13 @@ export type ResponsesClient = { responses: { create(body: any, options: any): { 
 /** Same credential path as production: OPENAI_API_KEY from the environment, the official endpoint, maxRetries 0, the owner's project
  * header, and the provider's project echo verified before the result is used. The key is never read here unless a request is made,
  * and never logged. NOT installed in server.ts in this phase. */
-export function createReferenceTransport(input: Readonly<{ projectId: string; timeoutMs: number; client: () => ResponsesClient }>): ReferenceTransport {
-  return async (body, signal, projectId) => {
+export function createReferenceTransport(input: Readonly<{ projectId: string; now?: () => number; client: () => ResponsesClient }>): ReferenceTransport {
+  return async (body, signal, projectId, deadlineAt) => {
     // Bound to the reserving owner's project: a different authority is refused before any client or dispatch.
     if (projectId !== input.projectId) throw new Error('reference_project_binding');
-    const { data, response } = await input.client().responses.create(body, { signal, timeout: input.timeoutMs, maxRetries: 0,
+    signal.throwIfAborted();
+    const timeout = referenceTransportTimeout(deadlineAt, input.now ?? Date.now);
+    const { data, response } = await input.client().responses.create(body, { signal, timeout, maxRetries: 0,
       headers: { 'OpenAI-Project': input.projectId } }).withResponse();
     if (response.headers.get('openai-project') !== input.projectId) throw new Error('reference_project_mismatch'); // retained, unknown
     return { status: response.status, json: data };

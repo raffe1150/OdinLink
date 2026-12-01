@@ -27,7 +27,7 @@ const verifier = (available: boolean) => approvingVerifier(s => [{ id: 'v1', des
   sourcesConflict: false, status: available ? 'complete' : 'not_addressed', coveredByUnits: s.map(u => u.id), missingInformation: [] }]);
 const ON = { ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: '3', ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: '3:telegram:0f8fad5b-d9cb-469f-a165-70867728950e' };
 
-function world(script: Script, opts: { env?: Record<string, string>; deny?: boolean; failAt?: number; duringDispatch?: (n: number) => Promise<void> | void } = {}) {
+function world(script: Script, opts: { env?: Record<string, string>; deny?: boolean; failAt?: number; duringDispatch?: (n: number, signal: AbortSignal) => Promise<void> | void } = {}) {
   let now = Date.now(); let allowed = true;
   const db = new FakeKnowledgeDatabase();
   const scope: KnowledgeScope = { businessId: 3, channel: 'telegram', providerAccount: 'bot', conversationId: '0f8fad5b-d9cb-469f-a165-70867728950e' };
@@ -37,7 +37,7 @@ function world(script: Script, opts: { env?: Record<string, string>; deny?: bool
   let dispatches = 0;
   const transport: ReferenceTransport = async (body: any, signal) => {
     dispatches++; log.push(`dispatch:${dispatches}`);
-    await opts.duringDispatch?.(dispatches);
+    await opts.duringDispatch?.(dispatches, signal);
     if (opts.failAt === dispatches) throw Object.assign(new Error('timeout'), { name: 'AbortError' });
     const r = await scripted({ role: String(body.text.format.name).includes('answer') ? 'answer' : 'verifier', instructions: body.instructions, input: body.input,
       schemaName: body.text.format.name, schema: body.text.format.schema, maxOutputTokens: body.max_output_tokens, signal } as ProviderRequest);
@@ -62,7 +62,7 @@ function world(script: Script, opts: { env?: Record<string, string>; deny?: bool
           assert.equal(body.model, 'gpt-6.1-sol');
           assert.equal(requestOptions.maxRetries, 0);
           assert.equal(requestOptions.headers['OpenAI-Project'], owner.providerProjectId);
-          const result = await transport(body, requestOptions.signal, owner.providerProjectId);
+          const result = await transport(body, requestOptions.signal, owner.providerProjectId, Date.now() + requestOptions.timeout);
           return { data: result.json, response: { status: result.status, headers: new Headers({ 'OpenAI-Project': owner.providerProjectId }) } };
         },
       }) } };
@@ -168,4 +168,56 @@ test('flag OFF and unauthorized owner-mode conversations keep the existing engin
     assert.equal(w.legacy(), 1);
     assert.deepEqual(w.log, []);
   }
+});
+
+test('shutdown drains a late receipt after the answer timeout has already finalized', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  let entered!: () => void;
+  let finish!: () => void;
+  let providerSignal!: AbortSignal;
+  const dispatched = new Promise<void>(resolve => { entered = resolve; });
+  const providerGate = new Promise<void>(resolve => { finish = resolve; });
+  const w = world({ answer: COMPLETE, verifier: verifier(true) }, {
+    duringDispatch: (_n, signal) => { providerSignal = signal; entered(); return providerGate; },
+  });
+  const { task } = await w.repo.accept(w.scope, 'deadline-cleanup', question, PILOT);
+  w.db.rows.tasks.get(task!.id)!.publicationV2 = true;
+  const runner = new KnowledgeRunner(w.repo, w.executor, 'worker', 2, undefined, 30_000);
+  const pending = runner.run(w.scope, task!.id);
+  await dispatched;
+  t.mock.timers.tick(20_000);
+  assert.equal(providerSignal.aborted, true);
+  const delivery = await pending;
+  assert.equal(delivery?.text, safeUnavailableKnowledge('sv').text);
+  assert.deepEqual(w.log, ['reserve:extraction', 'dispatch:1']);
+  runner.stop();
+  let drained = false;
+  const cleanup = runner.drainProviderWork().then(() => { drained = true; });
+  await Promise.resolve();
+  assert.equal(drained, false);
+  finish();
+  await cleanup;
+  assert.deepEqual(w.log, ['reserve:extraction', 'dispatch:1', 'settle:h-extraction']);
+  assert.equal((await w.repo.get(w.scope, task!.id))?.modelAttempts, 1);
+});
+
+test('shutdown aborts the active SDK call and waits for unknown retention', async () => {
+  let entered!: () => void;
+  const dispatched = new Promise<void>(resolve => { entered = resolve; });
+  const w = world({ answer: COMPLETE, verifier: verifier(true) }, {
+    duringDispatch: (_n, signal) => new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      entered();
+    }),
+  });
+  const { task } = await w.repo.accept(w.scope, 'stop-cleanup', question, PILOT);
+  const runner = new KnowledgeRunner(w.repo, w.executor, 'worker');
+  const pending = runner.run(w.scope, task!.id);
+  const stopped = assert.rejects(pending);
+  await dispatched;
+  runner.stop();
+  await stopped;
+  await runner.drainProviderWork();
+  assert.deepEqual(w.log, ['reserve:extraction', 'dispatch:1', 'retain:h-extraction']);
+  assert.equal(w.db.rows.deliveries.size, 0);
 });

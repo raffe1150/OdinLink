@@ -208,7 +208,7 @@ test('quotes follow the money authority contract exactly; the sent output limit 
   const h = harness({ answer: COMPLETE, verifier: approve(true) });
   const owner = h.deps.owner(3);
   const spy = { ...h.deps, owner: () => ({ ...owner, reserve: async (q: any, s: AbortSignal) => { quotes.push(q); return owner.reserve(q, s); } }),
-    transport: async (b: any, s: AbortSignal, p: string) => { bodies.push(b); return h.deps.transport(b, s, p); } };
+    transport: async (b: any, s: AbortSignal, p: string, deadlineAt: number) => { bodies.push(b); return h.deps.transport(b, s, p, deadlineAt); } };
   const r = await executeReferenceKnowledgeTask(task(), h.ctx() as any, async () => true, spy);
   assert.ok(r.admitted && r.result);
   assert.deepEqual(REFERENCE_MAX_OUTPUT, { answer: 2048, verifier: 2048 });
@@ -240,13 +240,13 @@ test('production transport: maxRetries 0, owner project header, provider project
   const seen: any[] = [];
   const client = (project: string | null) => () => ({ responses: { create: (body: any, options: any) => ({ withResponse: async () => {
     seen.push(options); return { data: { id: 'resp', body }, response: { status: 200, headers: { get: (n: string) => n === 'openai-project' ? project : null } } }; } }) } });
-  const ok = createReferenceTransport({ projectId: 'proj_abc', timeoutMs: 30_000, client: client('proj_abc') });
-  assert.equal((await ok({ x: 1 }, new AbortController().signal, 'proj_abc')).status, 200);
-  assert.equal(seen[0].maxRetries, 0); assert.equal(seen[0].headers['OpenAI-Project'], 'proj_abc'); assert.equal(seen[0].timeout, 30_000);
-  const bad = createReferenceTransport({ projectId: 'proj_abc', timeoutMs: 30_000, client: client('proj_other') });
-  await assert.rejects(bad({}, new AbortController().signal, 'proj_abc'), /reference_project_mismatch/u);
+  const ok = createReferenceTransport({ projectId: 'proj_abc', now: () => 2000, client: client('proj_abc') });
+  assert.equal((await ok({ x: 1 }, new AbortController().signal, 'proj_abc', 18_000)).status, 200);
+  assert.equal(seen[0].maxRetries, 0); assert.equal(seen[0].headers['OpenAI-Project'], 'proj_abc'); assert.equal(seen[0].timeout, 16_000);
+  const bad = createReferenceTransport({ projectId: 'proj_abc', now: () => 2000, client: client('proj_other') });
+  await assert.rejects(bad({}, new AbortController().signal, 'proj_abc', 18_000), /reference_project_mismatch/u);
   const before = seen.length;
-  await assert.rejects(ok({}, new AbortController().signal, 'proj_owner'), /reference_project_binding/u);
+  await assert.rejects(ok({}, new AbortController().signal, 'proj_owner', 18_000), /reference_project_binding/u);
   assert.equal(seen.length, before, 'a different reserving project never reaches the client');
 });
 
@@ -276,7 +276,7 @@ test('durable resolved-question carriage: a stored interpretation reaches the an
   for (const over of [{ interpretation: 'När ska jag komma till mitt första besök hos er studio?' }, {}]) {
     const h = harness({ answer: COMPLETE, verifier: approve(true) });
     const inner = h.deps.transport;
-    h.deps.transport = async (body: any, signal, project) => { if (String(body.text.format.name).includes('answer')) bodies.push(String(body.input)); return inner(body, signal, project); };
+    h.deps.transport = async (body: any, signal, project, deadlineAt) => { if (String(body.text.format.name).includes('answer')) bodies.push(String(body.input)); return inner(body, signal, project, deadlineAt); };
     const r = await executeReferenceKnowledgeTask(task(over), h.ctx() as any, async () => true, h.deps);
     assert.ok(r.admitted && r.result);
   }
@@ -314,7 +314,7 @@ test('timing: the answer never consumes the verifier floor; a verifier with less
   let clock = 0;
   const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => clock });
   const inner = h.deps.transport;
-  h.deps.transport = async (body: any, signal, project) => { const res = await inner(body, signal, project); if (String(body.text.format.name).includes('answer')) clock = 50_000; return res; };
+  h.deps.transport = async (body: any, signal, project, deadlineAt) => { const res = await inner(body, signal, project, deadlineAt); if (String(body.text.format.name).includes('answer')) clock = 50_000; return res; };
   const r = await executeReferenceKnowledgeTask(task(), { ...h.ctx(), deadlineAt: 60_000 } as any, async () => true, h.deps);
   assert.ok(r.admitted); assert.equal(r.result, null, 'verifier refused for time → safe unavailable, never an unverified answer');
   assert.deepEqual(h.log, ['attempt', 'reserve:extraction', 'dispatch', 'settle:h-extraction'], 'no verifier attempt, hold or dispatch');
@@ -327,15 +327,21 @@ test('cancellation: worker abort or lost ownership after the hold → retained, 
     assert.deepEqual(h.log, ['attempt', 'reserve:extraction', 'retain:h-extraction'], 'held exposure retained; no dispatch'); }
   // worker stops while the request is in flight: the transport sees the abort; exposure retained; nothing published
   { const abort = new AbortController(); const h = harness({ answer: COMPLETE, verifier: approve(true) }); let sawAbort = false;
+    const owner = h.deps.owner(3);
+    const retain = owner.retainUnknown;
+    const retained = new Promise<void>(resolve => {
+      owner.retainUnknown = async (...args: Parameters<typeof retain>) => { await retain(...args); resolve(); };
+    });
     h.deps.transport = (async (_body: any, signal: AbortSignal) => { h.log.push('dispatch'); abort.abort();
       await new Promise(resolve => setTimeout(resolve, 5)); sawAbort = signal.aborted; throw new Error('aborted'); }) as any;
     const r = await executeReferenceKnowledgeTask(task(), { ...h.ctx(abort), deadlineAt: 60_000 } as any, async () => !abort.signal.aborted, h.deps);
+    await retained;
     assert.equal(sawAbort, true, 'worker cancellation propagated to the provider transport');
     assert.ok(r.admitted); assert.equal(r.result, null);
     assert.deepEqual(h.log, ['attempt', 'reserve:extraction', 'dispatch', 'retain:h-extraction']); }
   // lease lost while the provider answered: the receipt is settled (cost is real), the result is never published
   { let owned = true; const h = harness({ answer: COMPLETE, verifier: approve(true) }); const inner = h.deps.transport;
-    h.deps.transport = async (body: any, signal, project) => { const res = await inner(body, signal, project); owned = false; return res; };
+    h.deps.transport = async (body: any, signal, project, deadlineAt) => { const res = await inner(body, signal, project, deadlineAt); owned = false; return res; };
     const r = await executeReferenceKnowledgeTask(task(), { ...h.ctx(), deadlineAt: 60_000 } as any, async () => owned, h.deps);
     assert.ok(r.admitted); assert.equal(r.result, null);
     assert.deepEqual(h.log, ['attempt', 'reserve:extraction', 'dispatch', 'settle:h-extraction'], 'settled, then stopped: no verifier, no publication'); }
@@ -347,18 +353,18 @@ test('settlement: exact Sol receipt cost (the database formula); a failed settle
   const owner = { id: 'own', approvalReference: 'appr', providerProjectId: 'proj_owner', businessIds: [3], maximumRequestNanoUsd: 250_000_000, maximumTurnNanoUsd: 600_000_000,
     reserve: async (q: any) => ({ id: 'h1', reservationKey: q.reservationKey, maximumNanoUsd: q.maximumNanoUsd }),
     settle: async (_id: string, _q: any, u: any) => { settled = u; log.push('settle'); throw new Error('db'); }, retainUnknown: async () => { log.push('retain'); } };
-  const provider = moneyBoundProvider({ task: task(), owner: owner as any, reserveModelAttempt: async () => undefined, deadlineAt: 60_000, now: () => 0,
+  const provider = moneyBoundProvider({ task: task(), owner: owner as any, reserveModelAttempt: async () => undefined, now: () => 0,
     // input tokens within the request's proxy bound (request bytes + framing)
     transport: async () => ({ status: 200, json: { id: 'resp_1', status: 'completed', output: [], usage: { input_tokens: 1000, output_tokens: 200,
       input_tokens_details: { cached_tokens: 300, cache_write_tokens: 500 }, output_tokens_details: { reasoning_tokens: 0 } } } }) });
   const schema = { type: 'object' };
-  await assert.rejects(provider({ role: 'answer', instructions: 'i', input: 'x', schemaName: 'reference_answer', schema, maxOutputTokens: 2048, signal: new AbortController().signal }), /db/);
+  await assert.rejects(provider({ role: 'answer', instructions: 'i', input: 'x', schemaName: 'reference_answer', schema, maxOutputTokens: 2048, signal: new AbortController().signal, deadlineAt: 20_000 }), /db/);
   assert.equal(settled.estimatedNanoUsd, 200 * 2000 + 300 * 100 + 500 * 2500 + 200 * 10000);
   assert.deepEqual(log, ['settle', 'retain']);
 });
 test('provider project: bound to the reserving authority and passed to the transport; an owner without one is refused before any attempt or hold', async () => {
   const h = harness({ answer: COMPLETE, verifier: approve(true) }); const projects: string[] = []; const inner = h.deps.transport;
-  h.deps.transport = async (body: any, signal, projectId) => { projects.push(projectId); return inner(body, signal, projectId); };
+  h.deps.transport = async (body: any, signal, projectId, deadlineAt) => { projects.push(projectId); return inner(body, signal, projectId, deadlineAt); };
   const r = await executeReferenceKnowledgeTask(task(), { ...h.ctx(), deadlineAt: 60_000 } as any, async () => true, h.deps);
   assert.ok(r.admitted && r.result); assert.deepEqual(projects, ['proj_owner', 'proj_owner']);
   const none = harness({ answer: COMPLETE, verifier: approve(true) });
@@ -371,4 +377,186 @@ test('configured-policy authority: a task in a configured-policy domain is never
   const r = await executeReferenceKnowledgeTask(task({ question: 'Vad kostar det att avboka sent?' }), { ...h.ctx(), deadlineAt: 60_000 } as any, async () => true,
     { ...h.deps, listSources: async (...args: any[]) => { listed++; return (list as any)(...args); }, configuredPolicyAuthority: () => true });
   assert.deepEqual(r, { admitted: false, refusal: 'CONFIGURED_POLICY_AUTHORITY' }); assert.equal(listed, 0); assert.deepEqual(h.log, []);
+});
+
+test('slow source preparation exhausts admission before any financial work', async () => {
+  let now = 0;
+  const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now });
+  const result = await executeReferenceKnowledgeTask(task(), h.ctx(), async () => true, {
+    ...h.deps, listSources: async () => { now = 33_001; return SOURCES; },
+  });
+  assert.deepEqual(result, { admitted: false, refusal: 'INSUFFICIENT_TIME' });
+  assert.deepEqual(h.log, []);
+});
+
+test('one absolute deadline includes attempts, reservation and settlement', async () => {
+  const script = { answer: COMPLETE, verifier: approve(true) };
+  for (const delay of ['attempt', 'reserve', 'ambiguous_reserve', 'settle'] as const) {
+    let now = 0;
+    const h = harness(script, { now: () => now });
+    const owner = h.deps.owner(3);
+    const reserve = owner.reserve;
+    const settle = owner.settle;
+    const context = h.ctx();
+    const diagnostics: Readonly<Record<string, unknown>>[] = [];
+    owner.reserve = async (quote: unknown, signal: AbortSignal) => {
+      const hold = await reserve(quote, signal);
+      if (delay === 'reserve' || delay === 'ambiguous_reserve') now = 20_001;
+      if (delay === 'ambiguous_reserve') throw new Error('RPC response unavailable');
+      return hold;
+    };
+    owner.settle = async (id: string, quote: unknown, usage: unknown) => {
+      await settle(id, quote, usage);
+      if (delay === 'settle') now = 20_001;
+    };
+    const transport: ReferenceTransport = (body, signal, project, deadlineAt) => {
+      assert.equal(deadlineAt, 20_000);
+      return h.deps.transport(body, signal, project, deadlineAt);
+    };
+    const result = await executeReferenceKnowledgeTask(task(), {
+      ...context, reserveModelAttempt: async () => {
+        await context.reserveModelAttempt();
+        if (delay === 'attempt') now = 20_001;
+      },
+    }, async () => true, { ...h.deps, transport, diagnostic: event => diagnostics.push(event) });
+    assert.deepEqual(result, { admitted: true, result: null });
+    assert.deepEqual(h.log, {
+      attempt: ['attempt'],
+      reserve: ['attempt', 'reserve:extraction', 'retain:h-extraction'],
+      ambiguous_reserve: ['attempt', 'reserve:extraction', 'retain:null'],
+      settle: ['attempt', 'reserve:extraction', 'dispatch', 'settle:h-extraction'],
+    }[delay], delay);
+    assert.ok(diagnostics.some(e => e.phase === 'stage_stopped' && e.origin === 'stage_ceiling'), delay);
+    assert.ok(diagnostics.some(e => Array.isArray(e.reasons) && e.reasons.includes('ANSWER_PROVIDER_TIMEOUT')), delay);
+  }
+});
+
+test('stage diagnostics distinguish headroom, worker abort and early SDK timeout', async () => {
+  for (const end of ['headroom', 'worker', 'sdk'] as const) {
+    let now = end === 'headroom' ? 30_000 : 0;
+    const abort = new AbortController();
+    const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now });
+    const diagnostics: Readonly<Record<string, unknown>>[] = [];
+    const result = await executeReferenceKnowledgeTask(task(), h.ctx(abort), async () => true, {
+      ...h.deps, diagnostic: event => diagnostics.push(event),
+      transport: async (_body, _signal, _project, deadlineAt) => {
+        h.log.push('dispatch');
+        assert.equal(deadlineAt, end === 'headroom' ? 45_000 : 20_000);
+        if (end === 'worker') abort.abort();
+        if (end === 'headroom') now = deadlineAt;
+        throw Object.assign(new Error('scripted'), { name: end === 'sdk' ? 'APIConnectionTimeoutError' : 'Error' });
+      },
+    });
+    assert.deepEqual(result, { admitted: true, result: null });
+    const expected = end === 'headroom' ? 'compute_headroom' : end === 'worker' ? 'worker_cancelled' : 'provider_or_accounting_error';
+    assert.ok(diagnostics.some(e => e.phase === 'stage_stopped' && e.origin === expected), end);
+    if (end === 'sdk') assert.ok(diagnostics.some(e => e.phase === 'provider_completion' && e.outcome === 'sdk_timeout'));
+    assert.deepEqual(h.log, ['attempt', 'reserve:extraction', 'dispatch', 'retain:h-extraction']);
+  }
+});
+
+test('offline extraction extension with unchanged verifier and lifecycle reserves', async () => {
+  const { runReferenceAnswer } = await import('../experimental/knowledge-reference/pipeline');
+  const advanced = 'I use a wheelchair and am bringing a child and an adult companion. I may arrive 20 minutes late and will drive. How should I plan the visit?';
+  const facts = [
+    'Use the wheelchair-accessible side entrance.',
+    'Your adult companion may wait in reception. Your child must be supervised.',
+    'If you expect to be late, call reception as soon as possible. Staff will assess whether your visit can proceed.',
+    'Use the visitor parking beside the side entrance.',
+  ];
+  const source = { id: 'visit-policy', type: 'text', status: 'ready', title: 'Visit policy', businessId: 3,
+    updatedAt: '2026-01-01', content: facts.join('\n') };
+  const corpus = pinCorpus(3, [source]).corpus!;
+  const answer: AnswerOutput = {
+    language: 'en', draft: '', obligations: facts.map((_, i) => ({ id: `a${i}`, description: `visit requirement ${i}`, status: 'answered' })),
+    units: facts.map((text, i) => ({
+      id: `u${i}`, text, modality: i === 1 ? 'required' : 'recommended', conditions: [], citations: [],
+      evidence: corpus.evidence.passages.filter(p => text.includes(p.text.trim())).map(p => p.ref), addresses: [`a${i}`],
+    })),
+  };
+  const script = { answer, verifier: approvingVerifier(sent => facts.map((_, i) => ({
+    id: `v${i}`, description: `visit requirement ${i}`, kind: 'information', availableInSources: true,
+    sourcesConflict: false, status: 'complete', coveredByUnits: sent.filter(u => u.id === `u${i}`).map(u => u.id), missingInformation: [],
+  }))) };
+  const t = task({ question: advanced, language: 'en' });
+  const computeDeadlineAt = knowledgeExecutionDeadline(t);
+  assert.equal(computeDeadlineAt, 60_000);
+
+  const run = async (testExtension: boolean, startAt: number, answerMs: number, verifierMs = 19_500, betweenStagesMs = 0) => {
+    let now = startAt;
+    let extended = false;
+    const dispatches: { role: string; timeoutMs: number; deadlineAt: number }[] = [];
+    const h = harness(script, { now: () => now });
+    const deadlines: number[] = [];
+    const result = await runReferenceAnswer({ ...t.input, language: 'en', businessId: 3, sources: [source] }, {
+      now: () => now, revalidate: async () => new Map([[source.id, corpus.sources[0].revision]]),
+      timing: {
+        signal: h.ctx().signal, computeDeadlineAt,
+        observe: event => { if (event.phase === 'manifest_prepared') now += betweenStagesMs; },
+        stageDeadline: (role, startedAt) => {
+          const left = computeDeadlineAt - startedAt;
+          const baseline = referenceStageBudgetMs(role, left);
+          const verifierCap = REFERENCE_ADMISSION.verifierMs;
+          const margin = 2 * REFERENCE_ADMISSION.marginMs;
+          // Offline-only comparison. Grant at most 5 s extra and only from slack
+          // beyond the full verifier cap, stage margins and durable reserve.
+          const extension = testExtension && role === 'answer' ? Math.min(25_000, left - verifierCap - margin) : 0;
+          const ms = baseline === null ? null : Math.max(baseline, extension);
+          if (ms === null || role === 'verifier' && extended && ms < verifierCap) return null;
+          if (role === 'answer') extended = ms > REFERENCE_ADMISSION.answerMs;
+          const deadlineAt = startedAt + ms;
+          deadlines.push(deadlineAt);
+          return { deadlineAt, origin: 'stage_ceiling' };
+        },
+      },
+      provider: moneyBoundProvider({
+        task: t, owner: h.deps.owner(3), now: () => now, reserveModelAttempt: h.ctx().reserveModelAttempt,
+        transport: async (body, signal, project, deadlineAt) => {
+          const role = dispatches.length === 0 ? 'answer' : 'verifier';
+          dispatches.push({ role, timeoutMs: deadlineAt - now, deadlineAt });
+          const duration = role === 'answer' ? answerMs : verifierMs;
+          if (now + duration >= deadlineAt) {
+            now = deadlineAt;
+            throw new Error('Simulated deadline before receipt');
+          }
+          now += duration;
+          return h.deps.transport(body, signal, project, deadlineAt);
+        },
+      }),
+    });
+    assert.ok(deadlines.every(d => d <= computeDeadlineAt - REFERENCE_ADMISSION.marginMs));
+    return { result, dispatches, elapsed: now - startAt, money: h.log };
+  };
+  const fast = await run(false, 5_000, 4_000, 2_000);
+  const fastWithOption = await run(true, 5_000, 4_000, 2_000);
+  assert.equal(fast.result.publication, 'complete_draft');
+  assert.equal(fast.elapsed, 6_000);
+  assert.equal(fastWithOption.elapsed, fast.elapsed);
+  assert.equal(fastWithOption.result.text, fast.result.text);
+
+  const baseline = await run(false, 5_000, 22_000);
+  assert.equal(baseline.result.publication, 'fallback');
+  assert.equal(baseline.dispatches.length, 1);
+  assert.deepEqual(baseline.money, ['attempt', 'reserve:extraction', 'retain:h-extraction']);
+
+  const extended = await run(true, 5_000, 22_000);
+  assert.equal(extended.result.publication, 'complete_draft');
+  assert.equal(extended.result.text, facts.join(' '));
+  assert.deepEqual(extended.dispatches.map(d => d.timeoutMs), [25_000, 20_000]);
+  assert.equal(extended.elapsed, 41_500);
+  assert.deepEqual(extended.money, fast.money, 'same number and order of financial stages as a normal complete answer');
+
+  const tight = await run(true, 17_000, 22_000);
+  assert.deepEqual(tight.dispatches.map(d => d.timeoutMs), [20_000]);
+  assert.equal(tight.result.publication, 'fallback');
+  const exceedsCap = await run(true, 5_000, 26_000);
+  assert.equal(exceedsCap.result.publication, 'fallback');
+  assert.equal(exceedsCap.dispatches.length, 1);
+
+  const intermediate = await run(true, 14_000, 22_000);
+  assert.deepEqual(intermediate.dispatches.map(d => d.timeoutMs), [23_000, 20_000]);
+  assert.equal(intermediate.result.publication, 'complete_draft');
+  const preparationOverran = await run(true, 14_000, 22_000, 19_500, 3_000);
+  assert.equal(preparationOverran.result.publication, 'fallback');
+  assert.equal(preparationOverran.dispatches.length, 1, 'no shortened verifier after consuming extra extraction time');
 });

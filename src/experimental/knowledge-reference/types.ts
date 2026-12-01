@@ -156,6 +156,7 @@ export type ProviderRequest = Readonly<{
   schema: Readonly<Record<string, unknown>>;
   maxOutputTokens: number;
   signal: AbortSignal;
+  deadlineAt?: number;
 }>;
 export type ProviderResult = Readonly<{
   /** Raw JSON text returned by the model. */

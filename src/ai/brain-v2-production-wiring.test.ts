@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { brainV2ProductionWiring, managedEndpointConfigured, BRAIN_V2_TIMEOUTS, MANAGED_OPENAI_BASE_URL } from './brain-v2-production-wiring';
+import { brainV2ProductionWiring, managedEndpointConfigured, MANAGED_OPENAI_BASE_URL } from './brain-v2-production-wiring';
 import { ROUTING_MONEY } from './understanding/routing/money';
 import { configureKnowledgeBudgetOwner, configureRoutingTurnAllowance, installedKnowledgeBudgetOwner, knowledgeReferenceMoneyAuthority,
   knowledgeRoutingMoneyAuthority, KNOWLEDGE_SOL_RATES } from './knowledge-model-policy';
@@ -77,24 +77,26 @@ test('no credential-bearing dispatch: missing owner project, controlled trial, o
     await assert.rejects(brainV2ProductionWiring(ATTESTED, d).routingClassifier!.classify(input, ident, new AbortController().signal), /routing_project_mismatch/);
     assert.deepEqual(log, ['reserve', 'unknown']); }
 });
-test('Reference binding: managed endpoint, reserving authority project, 20 s cap; trial and bad project refuse before any client; deadline from compute time', async () => {
+test('Reference binding: managed endpoint, reserving authority project, remaining stage deadline; trial and bad project refuse before any client; deadline from compute time', async () => {
   const seen: any[] = [], { d, constructed } = deps(seen, []);
   const w = brainV2ProductionWiring({ ...KEY, ...REFERENCE_ON }, d);
   assert.equal(w.status.reference, 'installed');
-  await w.referenceBinding!.transport({ model: 'gpt-6.1-sol' }, new AbortController().signal, 'proj_live');
+  await w.referenceBinding!.transport({ model: 'gpt-6.1-sol' }, new AbortController().signal, 'proj_live', 14_500);
   assert.deepEqual(constructed, [{ apiKey: KEY.OPENAI_API_KEY, baseURL: MANAGED_OPENAI_BASE_URL, maxRetries: 0 }]);
-  assert.equal(seen[0].options.headers['OpenAI-Project'], 'proj_live'); assert.equal(seen[0].options.timeout, BRAIN_V2_TIMEOUTS.referenceTransportMs);
+  assert.equal(seen[0].options.headers['OpenAI-Project'], 'proj_live'); assert.equal(seen[0].options.timeout, 13_500);
   assert.equal(seen[0].options.maxRetries, 0);
+  await assert.rejects(w.referenceBinding!.transport({}, new AbortController().signal, 'proj_live', 1_000), /reference_stage_deadline/);
+  assert.equal(constructed.length, 1, 'expired deadline refuses before SDK construction');
   // remaining time = the worker's compute deadline (75 s window → 60 s) minus elapsed, never task expiry
   assert.equal(w.referenceBinding!.remainingMs({ acceptedAt: 0, expiresAt: 75_000 } as any), 60_000 - 1_000);
   for (const [o, err] of [[{ trial: true }, /reference_controlled_trial_refused/], [{}, /reference_provider_project_missing/]] as const) {
     const x = deps([], [], o as any); const bound = brainV2ProductionWiring({ ...KEY, ...REFERENCE_ON }, x.d);
-    await assert.rejects(bound.referenceBinding!.transport({}, new AbortController().signal, o === undefined || 'trial' in o ? 'proj_live' : 'not-a-project'), err);
+    await assert.rejects(bound.referenceBinding!.transport({}, new AbortController().signal, o === undefined || 'trial' in o ? 'proj_live' : 'not-a-project', 14_500), err);
     assert.equal(x.constructed.length, 0, 'no credential-bearing client');
   }
   assert.equal(brainV2ProductionWiring({ ...KEY, ...REFERENCE_ON, OPENAI_BASE_URL: 'https://proxy.example.com/v1' }, deps([], []).d).status.reference, 'endpoint_refused');
   const mismatch = brainV2ProductionWiring({ ...KEY, ...REFERENCE_ON }, deps([], [], { echo: 'proj_other' }).d);
-  await assert.rejects(mismatch.referenceBinding!.transport({}, new AbortController().signal, 'proj_live'), /reference_project_mismatch/);
+  await assert.rejects(mismatch.referenceBinding!.transport({}, new AbortController().signal, 'proj_live', 14_500), /reference_project_mismatch/);
 });
 test('owner scope: allowlists bind tenant + channel + conversation; distinct identity types; exactly one pilot tenant; no cross-product', async () => {
   const { readSemanticRoutingConfig, SemanticRoutingRuntime } = await import('./understanding/routing/runtime');
@@ -161,10 +163,10 @@ test('aggregate per-message invariant: routing + Reference (or legacy) share ONE
       scope: { businessId: 3, channel: 'telegram', providerAccount: 'bot-3', conversationId: '00000000-0000-4000-8000-000000000001' }, input: { question: 'q', language: 'sv', history: [] } };
     const owner = { id: 'own', approvalReference: 'appr', providerProjectId: 'proj_live', businessIds: [3], maximumRequestNanoUsd: 300_000_000, maximumTurnNanoUsd: operatorTurn,
       reserve: async (q: any) => { const r: any = db.reserve(q); return r && !r.denied ? r : null; }, settle: async (_id: string, q: any, u: any) => db.settle(q, u), retainUnknown: async (q: any) => db.unknown(q) };
-    const reference = moneyBoundProvider({ task, owner: owner as any, reserveModelAttempt: async () => undefined, deadlineAt: 60_000, now: () => 0,
+    const reference = moneyBoundProvider({ task, owner: owner as any, reserveModelAttempt: async () => undefined, now: () => 0,
       transport: async () => ({ status: 200, json: { id: 'resp_a', status: 'completed', output: [], usage: { input_tokens: 900, output_tokens: 300,
         input_tokens_details: { cached_tokens: 0, cache_write_tokens: 900 }, output_tokens_details: { reasoning_tokens: 0 } } } }) });
-    const req = (role: 'answer' | 'verifier') => ({ role, instructions: 'i', input: 'x'.repeat(200), schemaName: `reference_${role}`, schema: {}, maxOutputTokens: 2048, signal: new AbortController().signal });
+    const req = (role: 'answer' | 'verifier') => ({ role, instructions: 'i', input: 'x'.repeat(200), schemaName: `reference_${role}`, schema: {}, maxOutputTokens: 2048, signal: new AbortController().signal, deadlineAt: 20_000 });
     await reference(req('answer') as any).catch(e => db.log.push(`refused_answer:${(e as Error).message}`));
     // The routing reservation and the Reference answer reservation live in ONE bucket, which never exceeds the PLAN ceiling.
     assert.ok([...db.rows.values()].every(r => r.key === key), 'single canonical bucket');

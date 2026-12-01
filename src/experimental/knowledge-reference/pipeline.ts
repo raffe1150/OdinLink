@@ -52,12 +52,19 @@ export type ReferenceOptions = Readonly<{
   provider: ReferenceProvider;
   /** Host check of current source revisions immediately before publication. */
   revalidate: RevalidateSources;
-  /** Per-call abort bounds. Measurement settings for evaluation, NOT a production latency requirement. */
-  timeouts: Readonly<{ answerMs: number; verifierMs: number }>;
   now?: () => number;
   /** Authorized local evaluations only: attach the structured answer, deterministic rejections and verifier output (secret-redacted). */
   captureEvidence?: boolean;
-}>;
+}> & (
+  | { timeouts: Readonly<{ answerMs: number; verifierMs: number }>; timing?: never }
+  | { timeouts?: never; timing: Readonly<{
+      signal: AbortSignal;
+      computeDeadlineAt: number;
+      stageDeadline: (role: ProviderRequest['role'], startedAt: number) =>
+        { deadlineAt: number; origin: 'stage_ceiling' | 'compute_headroom' } | null;
+      observe: (event: Readonly<Record<string, string | number>>) => void;
+    }> }
+);
 
 export { unitHash, draftHash } from './manifest';
 
@@ -66,17 +73,39 @@ type CallOutcome = { ok: true; result: ProviderResult } | { ok: false; code: Rea
 async function call(role: 'answer' | 'verifier', request: Omit<ProviderRequest, 'signal'>, options: ReferenceOptions,
   metrics: StageMetrics[]): Promise<CallOutcome> {
   const now = options.now ?? Date.now;
-  const ms = role === 'answer' ? options.timeouts.answerMs : options.timeouts.verifierMs;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
   const started = now();
-  const bytes = requestBytes(request);
+  const timing = options.timing;
+  const stage = timing ? timing.stageDeadline(role, started)
+    : { deadlineAt: started + (role === 'answer' ? options.timeouts.answerMs : options.timeouts.verifierMs), origin: 'stage_ceiling' };
   const prefix = role === 'answer' ? 'ANSWER' : 'VERIFIER';
+  if (!stage) {
+    timing?.observe({ stage: role, phase: 'stage_refused', origin: 'insufficient_compute_headroom' });
+    return { ok: false, code: `${prefix}_PROVIDER_ERROR` as ReasonCode };
+  }
+  const { deadlineAt, origin } = stage;
+  const controller = new AbortController();
+  const signal = timing ? AbortSignal.any([controller.signal, timing.signal]) : controller.signal;
+  const bytes = requestBytes(request);
+  timing?.observe({ stage: role, phase: 'stage_prepared', deadlineAt, origin, requestBytes: bytes, durationMs: now() - started });
+  const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - now()));
+  let onAbort: (() => void) | undefined;
   try {
+    signal.throwIfAborted();
+    if (now() >= deadlineAt) throw new Error('reference_stage_deadline');
+    const stopped = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
     const result = await Promise.race([
-      options.provider({ ...request, signal: controller.signal }),
-      new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true })),
+      Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        if (now() >= deadlineAt) throw new Error('reference_stage_deadline');
+        return options.provider({ ...request, signal, deadlineAt });
+      }),
+      stopped,
     ]);
+    signal.throwIfAborted();
+    if (now() >= deadlineAt) throw new Error('reference_stage_deadline');
     const usage = result.usage;
     // Software-owned correlation: the result must belong to the exact request this call constructed.
     if (result.requestSha256 !== requestSha256(request)) {
@@ -88,10 +117,19 @@ async function call(role: 'answer' | 'verifier', request: Omit<ProviderRequest, 
       ...(usage ? { usage, costUsd: costUsd(usage) } : {}) });
     return truncated ? { ok: false, code: `${prefix}_TRUNCATED` as ReasonCode } : { ok: true, result };
   } catch {
-    const timedOut = controller.signal.aborted;
+    const workerStopped = timing?.signal.aborted && !controller.signal.aborted;
+    const computeTimedOut = workerStopped && now() >= timing.computeDeadlineAt;
+    const stageTimedOut = !workerStopped && (controller.signal.aborted || now() >= deadlineAt);
+    const timedOut = computeTimedOut || stageTimedOut;
+    timing?.observe({ stage: role, phase: 'stage_stopped', durationMs: now() - started,
+      origin: computeTimedOut ? 'worker_compute_deadline' : stageTimedOut ? origin
+        : workerStopped ? 'worker_cancelled' : 'provider_or_accounting_error' });
     metrics.push({ role, latencyMs: now() - started, requestBytes: bytes, outcome: timedOut ? 'timeout' : 'error' });
     return { ok: false, code: `${prefix}_${timedOut ? 'PROVIDER_TIMEOUT' : 'PROVIDER_ERROR'}` as ReasonCode };
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export type UnitCheck = Readonly<{ code: ReasonCode; detail?: string }>;
@@ -223,12 +261,14 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const corpus = pinned.corpus;
   protectedTokens = corpus.protectedTokens;
 
+  options.timing?.observe({ stage: 'answer', phase: 'corpus_prepared', durationMs: now() - started });
   // ---- Call 1: grounded answer ----
   const answerCall = await call('answer', { role: 'answer', instructions: ANSWER_INSTRUCTIONS,
     input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }), schemaName: ANSWER_SCHEMA_NAME, schema: ANSWER_SCHEMA,
     maxOutputTokens: REFERENCE_MAX_OUTPUT.answer }, options, metrics);
   // Explicit narrowing: the repository tsconfig is not strict, where `!x.ok` does not narrow the union.
   if (answerCall.ok === false) return fail((answerCall as Extract<CallOutcome, { ok: false }>).code, 'answer');
+  const verificationPreparationStarted = now();
   const answerWire = parseAnswer(answerCall.result.text);
   if (!answerWire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('ANSWER_MALFORMED', 'answer'); }
   answererObligations = answerWire.obligations.length;
@@ -275,6 +315,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const manifest = buildManifest(passing, assembleReply(passing), corpus.evidence.id);
   for (const e of manifest.entries) snapshotCitations.set(e.unitId, e.unit.citations.map(c => ({ sourceId: c.sourceId, revision: c.revision })));
   evidence.manifest = { id: manifest.id, entries: manifest.entries.map(e => ({ key: e.key, unitId: e.unitId, hash: e.hash })), draftHash: manifest.draftHash };
+  options.timing?.observe({ stage: 'verifier', phase: 'manifest_prepared', durationMs: now() - verificationPreparationStarted });
   const verifierCall = await call('verifier', { role: 'verifier', instructions: VERIFIER_INSTRUCTIONS,
     input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }),
     schemaName: VERIFIER_SCHEMA_NAME, schema: VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);

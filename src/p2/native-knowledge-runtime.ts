@@ -231,7 +231,7 @@ export class NativeKnowledgeRuntime {
   }
   async stop(graceMs=5000):Promise<boolean>{
     this.stopped=true;if(this.timer)clearTimeout(this.timer);this.waiting.stop();this.cycle.stop();
-    const pending=Promise.allSettled([this.pending,this.waiting.drain()]);
+    const pending=Promise.allSettled([this.pending,this.waiting.drain()]).then(()=>this.runner.drainProviderWork());
     let timer:ReturnType<typeof setTimeout>|undefined;
     try{return await Promise.race([pending.then(()=>true,()=>true),new Promise<boolean>(resolve=>{timer=setTimeout(()=>resolve(false),graceMs);})]);}
     finally{if(timer)clearTimeout(timer);}

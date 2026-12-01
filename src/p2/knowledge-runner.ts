@@ -31,6 +31,7 @@ export type RunnerEvent = Readonly<{ turnId: string; channel: KnowledgeScope['ch
 export class KnowledgeRunner {
   private active = new Map<string, { abort: AbortController; claiming: boolean }>();
   private stopped = false;
+  private readonly providerWork = new Set<Promise<unknown>>();
   constructor(private readonly repository: KnowledgeLifecycleRepository, private readonly execute: KnowledgeExecutor,
     private readonly owner: string, private readonly concurrency = 2,
     private readonly telemetry?: (event: RunnerEvent) => unknown, private readonly leaseMs = 15000) {
@@ -45,6 +46,10 @@ export class KnowledgeRunner {
     // A claim in flight can already have committed. Let its bounded read return
     // the fence so this worker can relinquish it without entering execution.
     for (const run of this.active.values()) if (!run.claiming) run.abort.abort();
+  }
+  /** Includes provider cleanup that outlived an already finalized or interrupted turn. */
+  async drainProviderWork(): Promise<void> {
+    await Promise.allSettled(this.providerWork);
   }
   async recover(scope: KnowledgeScope): Promise<void> {
     const tasks = await knowledgeOperation(()=>this.repository.recover(scope));
@@ -73,7 +78,7 @@ export class KnowledgeRunner {
       run.claiming = false;
       if (!claimed) return null;
       task = claimed;
-      const claimedTrace = durableTraceFor(claimed);
+      const claimedTrace = durableTraceFor(claimed, this.providerWork);
       trace = claimedTrace;
       emitDurableTiming(claimedTrace.turn, 'worker_claimed', { durationMs: Date.now() - claimStarted, expiresAt: claimed.expiresAt,
         executionDeadlineAt: knowledgeExecutionDeadline(claimed), leaseUntil: claimed.lease?.until, priorModelAttempts: claimed.modelAttempts });
@@ -186,7 +191,7 @@ export class KnowledgeRunner {
       await renewal;
       // The host's shutdown grace bounds this wait. Let in-flight managed calls
       // record an authentic receipt or retain their hold before process exit.
-      if (this.stopped && trace) await Promise.allSettled(trace.providerWork);
+      if (this.stopped && trace) await this.drainProviderWork();
       this.active.delete(key);
       if (task) this.event(task, 'stopped');
       // Repository/heartbeat errors are business errors, not swallowed telemetry.

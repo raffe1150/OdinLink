@@ -20,9 +20,9 @@ export function emitDurableTiming(turn: Turn, phase: string, timing: Timing = {}
   } catch { /* Diagnostics cannot change the outcome. */ }
 }
 
-export function durableTraceFor(task: KnowledgeTask): Trace {
+export function durableTraceFor(task: KnowledgeTask, providerWork = new Set<Promise<unknown>>()): Trace {
   return { turn: { turnId: task.turnId, acceptedAt: task.acceptedAt, channel: task.scope.channel,
-    fence: task.fence, runAttempt: task.runAttempts }, providerWork: new Set() };
+    fence: task.fence, runAttempt: task.runAttempts }, providerWork };
 }
 
 export function inDurableTrace<T>(trace: Trace, work: () => T): T {
