@@ -12,7 +12,7 @@ import { formatRetrievedBusinessKnowledge, type KnowledgeFormattingFailure } fro
 import {hierarchicalSearchEnabled} from './src/knowledge/hierarchical-search';
 import { installConfiguredKnowledgeBudgetOwner, refreshConfiguredKnowledgeBudgetOwner, knowledgeBudgetOwnerRefreshMs } from './src/ai/durable-knowledge-budget-owner';
 import { accuracyFirstEnabled, ACCURACY_FIRST_POLICY, accuracyFirstExtractionAllowance, continuityTestPlanningAllowance, durableExtendedExtractionAllowance, durableStageCapMs, nativeKnowledgeTiming, runAccuracyFirstNative, abortKnowledgeWork, runDetachedKnowledgeShadow } from './src/ai/knowledge-timing-policy';
-import { directServiceInformationPlan } from './src/ai/direct-service-planning';
+import { directServiceInformationPlan, hasConfiguredServiceAttributeAuthority } from './src/ai/direct-service-planning';
 import { selectCandidateRetrievalPolicy, type CandidateFallback, type RetrievalObservation } from './src/knowledge/candidate-retrieval';
 import { directMixedSourceInformationPlan, mixedSourceInformationQuestion } from './src/ai/mixed-source-planning';
 import { SOURCE_LANGUAGE_QUERY_INSTRUCTION, SOURCE_LANGUAGE_QUERY_SCHEMA, parseSourceLanguageQuery } from './src/ai/source-language-query';
@@ -5943,9 +5943,9 @@ function configuredPolicyQuestion(question: string, businessConfig: any): boolea
   if (!q.trim()) return false;
   const configuredCancellation = cancellationInformationRequested(q) &&
     !(isDocumentaryLatenessPolicyQuestion(q) && !isExistingAppointmentLookupIntent(q));
-  return configuredCancellation || isServiceCatalogQuestion(q, true) || isServiceDurationQuestion(q) ||
-    Boolean(directConfiguredServicePlan(q, businessConfig) || directConfiguredMixedPlan(q, businessConfig)) ||
-    businessInformationTopics(q).some(topic => topic === 'hours' || topic === 'prices');
+  return configuredCancellation || isServiceCatalogQuestion(q, true) || Boolean(directConfiguredMixedPlan(q, businessConfig)) ||
+    businessInformationTopics(q).some(topic => topic === 'hours' || topic === 'prices') ||
+    hasConfiguredServiceAttributeAuthority(q, Number(getBusinessIdFromConfig(businessConfig)), businessConfig?.services);
 }
 /** One read-only admission contract for native timing and Knowledge budgeting. */
 function verifiedKnowledgeInformationRequest(question:string,businessConfig:any,nativeChannel=knowledgeTurnScope.getStore()?.nativeChannel):boolean {

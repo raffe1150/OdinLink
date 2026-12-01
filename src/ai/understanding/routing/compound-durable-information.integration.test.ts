@@ -8,8 +8,9 @@ import { pinCorpus } from '../../../experimental/knowledge-reference/corpus';
 import { approvingVerifier, scriptedProvider } from '../../../experimental/knowledge-reference/eval/scripted';
 import { runReferenceAnswer } from '../../../experimental/knowledge-reference/pipeline';
 import type { AnswerOutput, Language, ProviderRequest, SourceRecord } from '../../../experimental/knowledge-reference/types';
-import { toVerifiedKnowledge } from '../../../p2/reference-knowledge-executor';
-import type { KnowledgeInput } from '../../../p2/knowledge-lifecycle';
+import { executeReferenceKnowledgeTask, toVerifiedKnowledge } from '../../../p2/reference-knowledge-executor';
+import type { KnowledgeInput, KnowledgeTask } from '../../../p2/knowledge-lifecycle';
+import { knowledgeSourceRevision, type KnowledgeSource } from '../../../../knowledge';
 import { createAccountedRoutingClassifier } from './money';
 import { SemanticRoutingRuntime, readSemanticRoutingConfig, type RoutingClassifierInput, type RoutingObservation } from './runtime';
 
@@ -177,6 +178,91 @@ for (const channel of incidentChannels) {
   });
 }
 
+const retentionQuestion = 'How long do you normally keep lost property at the studio?';
+const retentionAnswer = 'Lost property is normally kept for up to 21 days.';
+const retentionQuote = 'Kvarglömda föremål förvaras normalt i upp till 21 dagar.';
+
+for (const channel of incidentChannels) {
+  test(`${channel}: lost-property duration reaches Reference and verifies the documentary retention period`, async t => {
+    const f = fixture(t, channel, 'en');
+    await nativeInbound(channel, retentionQuestion, '710');
+    await nativeInbound(channel, retentionQuestion, '710');
+
+    assert.deepEqual(f.originalText, [retentionQuestion]);
+    assert.deepEqual(f.observations.map(o => o.lane), ['knowledge']);
+    assert.equal(f.attached.length, 1);
+    assert.deepEqual(f.attached[0], { question: retentionQuestion, language: 'en', history: [] });
+    assert.deepEqual(f.sends, []);
+    assert.deepEqual(f.forbiddenCalls, []);
+
+    const uploaded: KnowledgeSource = {
+      ...captured, businessId: incidentConfig.id, updatedAt: captured.updated_at, createdAt: captured.created_at,
+    };
+    assert.ok(uploaded.content.includes(retentionQuote));
+    const { businessId, account, eventId } = f.scopes.get('710')!;
+    const task: KnowledgeTask = {
+      id: 'test-task', turnId: 'turn-' + eventId, eventId,
+      scope: { businessId, channel, providerAccount: account, conversationId: 'test-conversation' },
+      input: f.attached[0], acceptedAt: 1, expiresAt: 75_001, publicationV2: true,
+      sequence: 1, state: 'RUNNING', revision: 1, fence: 1, lease: null, runAttempts: 1,
+      maxRunAttempts: 3, modelAttempts: 0, maxModelAttempts: 4, checkpoint: null, result: null, resultDigest: null,
+    };
+    const calls: ProviderRequest[] = [];
+    const answer: AnswerOutput = {
+      language: 'en', draft: '', obligations: [{ id: 'retention', description: 'lost-property retention period', status: 'answered' }],
+      units: [{ id: 'period', text: retentionAnswer, modality: 'descriptive', conditions: ['normally'],
+        citations: [{ sourceId: uploaded.id, revision: knowledgeSourceRevision(uploaded), quote: retentionQuote }], addresses: ['retention'] }],
+    };
+    const provider = scriptedProvider({ answer, verifier: approvingVerifier(sent => [{
+      id: 'v1', description: 'usual maximum retention period for lost property', kind: 'information', availableInSources: true,
+      sourcesConflict: false, status: 'complete', coveredByUnits: sent.filter(u => u.id === 'period').map(u => u.id), missingInformation: [],
+    }]) }, calls);
+    const reserved: string[] = [], settled: string[] = [];
+    let attempts = 0;
+    const diagnostics: Readonly<Record<string, unknown>>[] = [];
+    const result = await executeReferenceKnowledgeTask(task, {
+      signal: new AbortController().signal, expiresAt: task.expiresAt, reserveModelAttempt: async () => { attempts++; }, checkpoint: async () => {},
+    }, async () => true, {
+      configuredPolicyAuthority: t => [t.input.question, t.input.interpretation || '']
+        .some(text => boundary.configuredPolicyQuestionForTest(text, incidentConfig)),
+      now: () => 1, remainingMs: () => 60_000, listSources: async id => { assert.equal(id, businessId); return [uploaded]; },
+      diagnostic: event => diagnostics.push(event),
+      owner: () => ({
+        id: 'synthetic', approvalReference: 'test', providerProjectId: 'proj_test', businessIds: [businessId],
+        maximumRequestNanoUsd: 300_000_000, maximumTurnNanoUsd: 900_000_000,
+        reserve: async q => {
+          assert.equal(q.requestKey, inboundMessageSpendKey({ businessId, channel, account, eventId }));
+          reserved.push(q.stage);
+          return { id: q.stage, maximumNanoUsd: q.maximumNanoUsd, reservationKey: q.reservationKey };
+        },
+        settle: async id => { settled.push(id); }, retainUnknown: async () => assert.fail('unexpected uncertain hold'),
+      }),
+      transport: async (body, signal, _project, deadlineAt) => {
+        assert.equal(deadlineAt, 20_001);
+        const wire = body as { input: string; instructions: string; max_output_tokens: number;
+          text: { format: { name: string; schema: Readonly<Record<string, unknown>> } } };
+        const role = wire.text.format.name.includes('answer') ? 'answer' : 'verifier';
+        const reply = await provider({ role, input: wire.input, instructions: wire.instructions, schemaName: wire.text.format.name,
+          schema: wire.text.format.schema, maxOutputTokens: wire.max_output_tokens, signal, deadlineAt });
+        return { status: 200, json: { id: 'resp_' + role, status: 'completed', model: 'gpt-6.1-sol',
+          output: [{ content: [{ type: 'output_text', text: reply.text }] }], usage: { input_tokens: 300, output_tokens: 100 } } };
+      },
+    });
+
+    assert.ok(result.admitted && result.result, JSON.stringify({ result, diagnostics }));
+    assert.equal(result.result.text, retentionAnswer);
+    assert.equal(result.result.completeRequiredFacts, true);
+    assert.equal(result.result.independentlyVerified, true);
+    assert.ok(result.result.sources.some(s => s.id === uploaded.id && s.revision === knowledgeSourceRevision(uploaded)));
+    assert.deepEqual(calls.map(c => c.role), ['answer', 'verifier']);
+    for (const call of calls) assert.ok(call.input.includes(`Customer's latest message: ${JSON.stringify(retentionQuestion)}`));
+    assert.deepEqual(reserved, ['extraction', 'verification']);
+    assert.deepEqual(settled, reserved);
+    assert.equal(attempts, 2);
+    assert.equal(f.reservations.length, 1, 'one routing reservation despite replay');
+  });
+}
+
 let nextEvent = 750;
 for (const channel of incidentChannels) for (const [language, [two, third, unrelated]] of Object.entries(questions) as [Language, (typeof questions)[Language]][]) {
   test(`${channel}/${language}: two and three related questions and two unrelated questions attach intact`, async t => {
@@ -200,6 +286,28 @@ test('contextual follow-up switches language and carries published history and i
   const followUp = '¿Puede pedirlo por adelantado?';
   await nativeInbound('telegram', followUp, String(nextEvent++));
   assert.deepEqual(f.attached[1], { question: followUp, language: 'es', history, interpretation });
+  assert.deepEqual(f.sends, []);
+  assert.deepEqual(f.forbiddenCalls, []);
+});
+
+test('contextual duration follow-ups retain the latest wording and resolve authority by subject', async t => {
+  const f = fixture(t, 'telegram', 'en');
+  const followUp = 'How long does it last?';
+  const cases: { prior: string; interpretation: string; configured: boolean }[] = [
+    { prior: 'Tell me about Video Consultation.', interpretation: 'How long does Video Consultation last?', configured: true },
+    { prior: 'Tell me about your visitor-record retention policy.', interpretation: 'How long do you retain visitor records?', configured: false },
+  ];
+
+  for (const { prior, interpretation, configured } of cases) {
+    const history: KnowledgeInput['history'] = [{ role: 'user', content: prior }];
+    f.setFollowUp('en', { history, interpretation });
+    await nativeInbound('telegram', followUp, String(nextEvent++));
+    assert.deepEqual(f.attached.at(-1), { question: followUp, language: 'en', history, interpretation });
+    assert.equal(boundary.configuredPolicyQuestionForTest(followUp, incidentConfig), false);
+    assert.equal(boundary.configuredPolicyQuestionForTest(interpretation, incidentConfig), configured);
+  }
+
+  assert.equal(f.attached.length, cases.length);
   assert.deepEqual(f.sends, []);
   assert.deepEqual(f.forbiddenCalls, []);
 });

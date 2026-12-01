@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { incidentChannels, incidentFlags, incidentInbound } from '../../tests/helpers/p0-incident-knowledge';
+import { directServiceQuestions, serviceQuestionLanguages } from '../../tests/fixtures/direct-service-questions';
 import { configuredCancellationEvidence } from './configured-cancellation-evidence';
 import { configureCanonicalMessageSpend, inboundMessageSpendKey } from './knowledge-model-policy';
 import { decodeRoutingUnderstanding, type RoutingIntent } from './understanding/routing/contract';
@@ -150,6 +151,62 @@ for (const [language, question, threshold, consequence, recommendation] of cases
 test('a passive lateness question with the consequence before the condition is documentary', () => {
   const question = 'Will my appointment be automatically cancelled if I arrive 20 minutes late?';
   assert.equal(boundary.configuredPolicyQuestionForTest(question, config), false);
+});
+
+const service = { name: 'Video Consultation', durationMinutes: 45, price: 300, currency: 'SEK', businessId: config.id };
+const catalogConfig = { ...config, defaultBookingService: service.name, services: [service] };
+const documentaryDuration = {
+  en: ['How long do you retain visitor records?', 'How long before my first visit should I arrive?'],
+  sv: ['Hur länge sparar ni besöksuppgifter?', 'Hur lång tid före mitt första besök bör jag komma?'],
+  de: ['Wie lange speichern Sie Besucherdaten?', 'Wie lange vor meinem ersten Besuch soll ich ankommen?'],
+  es: ['¿Cuánto dura el plazo de conservación de registros?', '¿Con cuánta antelación debo llegar a mi primera visita?'],
+  fa: ['مدت نگهداری سوابق چقدر است؟', 'چند دقیقه قبل از اولین مراجعه باید برسم؟'],
+  ar: ['كم مدة الاحتفاظ بسجلات الزوار؟', 'قبل كم دقيقة ينبغي أن أصل في زيارتي الأولى؟'],
+} as const;
+
+for (const language of serviceQuestionLanguages) {
+  test(`${language}: configured duration requires an exact service obligation in a standalone or compound request`, () => {
+    const [price, duration, combined] = directServiceQuestions[language](service.name);
+    const [retention, arrival] = documentaryDuration[language];
+    for (const question of [retention, arrival, `${retention} ${arrival}`]) {
+      assert.equal(boundary.configuredPolicyQuestionForTest(question, catalogConfig), false, question);
+    }
+    for (const question of [price, duration, combined, duration.slice(0, -1), `${duration} ${arrival}`, `${arrival} ${duration}`]) {
+      assert.equal(boundary.configuredPolicyQuestionForTest(question, catalogConfig), true, question);
+    }
+  });
+}
+
+test('documentary duration, unclear service, and missing or inapplicable catalog evidence do not claim duration authority', () => {
+  for (const question of [
+    'How long do you normally keep lost property at the studio?',
+    'How long do you retain records for Video Consultation?',
+    'How long is the records retention period for Video Consultation?',
+    'How long does it last?',
+    'How long does a consultation last?',
+    'How long does Video Consultation or Remote Assessment last?',
+  ]) assert.equal(boundary.configuredPolicyQuestionForTest(question, {
+    ...catalogConfig, services: [service, { ...service, name: 'Remote Assessment' }],
+  }), false, question);
+
+  const duration = directServiceQuestions.en(service.name)[1];
+  for (const services of [
+    [], [service, { ...service }], [{ ...service, durationMinutes: 0 }],
+    [{ ...service, durationMinutes: undefined }], [{ ...service, active: false }], [{ ...service, businessId: config.id + 1 }],
+  ]) assert.equal(boundary.configuredPolicyQuestionForTest(duration, { ...catalogConfig, services }), false, JSON.stringify(services));
+  assert.equal(boundary.configuredPolicyQuestionForTest(duration, {
+    ...catalogConfig, services: [{ name: service.name, duration_minutes: 45 }],
+  }), true);
+});
+
+test('genuine configured hours, catalog and mixed-source information keep configured authority', () => {
+  for (const question of [
+    'How long is a Video Consultation?',
+    'How long does the Video Consultation last?',
+    'What are your opening hours?',
+    'What services do you offer?',
+    'What is the configured price and duration of Video Consultation? Explain the documented purpose and limits of the Accessibility Guide.',
+  ]) assert.equal(boundary.configuredPolicyQuestionForTest(question, catalogConfig), true, question);
 });
 
 test('structured and compound cancellation questions preserve configuration precedence over uploaded claims', async () => {
