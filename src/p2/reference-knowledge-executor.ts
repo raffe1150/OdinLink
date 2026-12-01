@@ -32,10 +32,13 @@ export type ReferenceEngineMode = 'off' | 'owner' | 'active';
 export type ReferenceEngineConfig = Readonly<{ mode: ReferenceEngineMode; tenants: ReadonlySet<number>; ownerConversations: ReadonlySet<string>;
   /** ACTIVE with no tenant list and the explicit server-side tenant authority (ODINLINK_BRAIN_V2_TENANT_AUTHORITY=ai-money-entitlements):
    * a task's tenant is selected only if the live money authority covers it AND the task's message is canonical (selection below). */
-  dynamic?: true }>;
+  dynamic?: true;
+  adaptiveOwnerConversation?: string;
+}>;
 const OFF: ReferenceEngineConfig = Object.freeze({ mode: 'off', tenants: new Set<number>(), ownerConversations: new Set<string>() });
 /** Must equal BRAIN_V2_TENANT_AUTHORITY (src/ai/understanding/routing/runtime.ts); duplicated to keep this adapter's import surface. */
 const DYNAMIC_TENANT_AUTHORITY = 'ai-money-entitlements';
+const DURABLE_OWNER_SCOPE = /^([1-9]\d{0,9}):(whatsapp|telegram|instagram|messenger):[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 /** Multi-tenant ACTIVE: ODINLINK_KNOWLEDGE_REFERENCE_ENGINE=active with NO tenant list and NO owner list, plus
  * ODINLINK_BRAIN_V2_TENANT_AUTHORITY=ai-money-entitlements → `dynamic` (tenants from the live money authority, see referenceEngineSelected).
@@ -46,6 +49,8 @@ const DYNAMIC_TENANT_AUTHORITY = 'ai-money-entitlements';
 export function referenceEngineConfig(env: Readonly<Record<string, string | undefined>> = process.env): ReferenceEngineConfig {
   const mode = env.ODINLINK_KNOWLEDGE_REFERENCE_ENGINE;
   if (mode !== 'owner' && mode !== 'active') return OFF;
+  const adaptiveScope = env.ODINLINK_KNOWLEDGE_REFERENCE_ADAPTIVE_OWNER_CONVERSATION?.trim() ?? '';
+  const adaptive = DURABLE_OWNER_SCOPE.test(adaptiveScope) ? { adaptiveOwnerConversation: adaptiveScope } : {};
   const tenantText = (env.ODINLINK_KNOWLEDGE_REFERENCE_TENANTS ?? '').trim();
   const authority = env.ODINLINK_BRAIN_V2_TENANT_AUTHORITY;
   // Multi-tenant ACTIVE: no list at all, the explicit authority, and no owner allowlist. A list together with the authority is ambiguous
@@ -53,16 +58,15 @@ export function referenceEngineConfig(env: Readonly<Record<string, string | unde
   if (mode === 'active' && authority !== undefined && authority !== '') {
     const owners = (env.ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS ?? '').trim();
     return authority === DYNAMIC_TENANT_AUTHORITY && !tenantText && !owners
-      ? Object.freeze({ mode, tenants: new Set<number>(), ownerConversations: new Set<string>(), dynamic: true as const }) : OFF;
+      ? Object.freeze({ mode, tenants: new Set<number>(), ownerConversations: new Set<string>(), dynamic: true as const, ...adaptive }) : OFF;
   }
   // Pilot scope (owner mode, or active for the single pilot tenant): exactly one approved tenant.
   if (!/^[1-9]\d{0,9}$/u.test(tenantText)) return OFF;
   const tenant = Number(tenantText);
   const owners = (env.ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS ?? '').split(',').map(t => t.trim()).filter(Boolean);
-  const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
-  const valid = owners.filter(o => { const m = new RegExp(`^([1-9]\\d{0,9}):(whatsapp|telegram|instagram|messenger):(${uuid})$`, 'u').exec(o); return !!m && Number(m[1]) === tenant; });
+  const valid = owners.filter(scope => Number(DURABLE_OWNER_SCOPE.exec(scope)?.[1]) === tenant);
   if (mode === 'owner' && (!owners.length || valid.length !== owners.length)) return OFF;
-  return Object.freeze({ mode, tenants: new Set([tenant]), ownerConversations: new Set(valid) });
+  return Object.freeze({ mode, tenants: new Set([tenant]), ownerConversations: new Set(valid), ...adaptive });
 }
 
 /** Server-side selection for one task. Owner mode needs the exact conversation on the allowlist, not only the tenant. */
@@ -81,6 +85,14 @@ export function referenceEngineSelected(task: KnowledgeTask, config: ReferenceEn
   return config.mode === 'active' || config.ownerConversations.has(`${task.scope.businessId}:${task.scope.channel}:${task.scope.conversationId}`);
 }
 
+/** Timing opt-in only. Normal Reference selection and live financial authorization still run. */
+export function referenceAdaptiveExtractionSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
+  const { businessId, channel, conversationId } = task.scope;
+  return config.adaptiveOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
+    task.publicationV2 === true && task.expiresAt - task.acceptedAt === 75_000 &&
+    canonicalMessageSpendActive(businessId, task.acceptedAt);
+}
+
 // ---------------------------------------------------------------- admission (Blockers B and D)
 export const REFERENCE_ADMISSION = Object.freeze({
   /** captureVerified accepts at most 10 pins; a verified absence carries the whole snapshot plus the snapshot pin. */
@@ -96,7 +108,7 @@ export const REFERENCE_ADMISSION = Object.freeze({
    * Stages A–D (answer p95 7.6 s / max 7.6 s; verifier p95 10.2 s / max 10.2 s): each stage may use up to its cap; the answer stage never
    * consumes the verifier's reserved floor; a stage is not dispatched with less than its floor left. The runner's own reserve
    * (finalization + delivery, up to 15 s) lies AFTER the compute deadline and is untouched. */
-  answerMs: 20_000, verifierMs: 20_000, answerFloorMs: 12_000, verifierFloorMs: 12_000, marginMs: 1_500,
+  answerMs: 20_000, adaptiveAnswerMs: 25_000, verifierMs: 20_000, answerFloorMs: 12_000, verifierFloorMs: 12_000, marginMs: 1_500,
   /** The money authority's Sol contract (odin_ai_money_v1): outputTokenLimit must be 8192 and
    * maximumNanoUsd = inputTokenProxy × 2,500 + 8,192 × 10,000, with inputTokenProxy = request bytes + 2,048 (as production quotes).
    * The engine SENDS max_output_tokens 2,048 per stage, so the reservation always covers the request (and settles at actual usage);
@@ -214,6 +226,16 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
       signal.throwIfAborted();
       referenceTransportTimeout(deadlineAt, now);
     };
+    const checkOwnership = async (check: 'before_attempt' | 'before_dispatch' | 'after_settlement') => {
+      const current = input.current;
+      if (!current) return;
+      const started = now();
+      try {
+        if (!await current()) throw new Error('reference_not_current');
+      } finally {
+        input.observe?.({ stage: request.role, phase: 'ownership_check', check, durationMs: now() - started });
+      }
+    };
     checkDeadline();
     const preparationStarted = now();
     const body = responsesBody(request);
@@ -235,7 +257,7 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     if (quote.inputTokenProxy > 272_000 || quote.maximumNanoUsd > owner.maximumRequestNanoUsd || quote.maximumNanoUsd > owner.maximumTurnNanoUsd)
       throw new Error('reference_request_budget');
     observe('quote_prepared', preparationStarted, 'ready');
-    if (input.current && !await input.current()) throw new Error('reference_not_current');
+    if (input.current) await checkOwnership('before_attempt');
     checkDeadline();
     let started = now();
     await input.reserveModelAttempt();
@@ -263,7 +285,7 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     if (!hold) throw new Error('reference_money_denied');
     try {
       checkDeadline();
-      if (input.current && !await input.current()) throw new Error('reference_not_current');
+      if (input.current) await checkOwnership('before_dispatch');
       checkDeadline();
     } catch (error) {
       await retain(hold.id);
@@ -304,7 +326,7 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     }
     // A real receipt settles even after a timeout. It cannot authorize verification or publication.
     checkDeadline();
-    if (input.current && !await input.current()) throw new Error('reference_not_current');
+    if (input.current) await checkOwnership('after_settlement');
     checkDeadline();
     const out = (response.json.output ?? []).flatMap((o: any) => o.content ?? []).find((c: any) => c.type === 'output_text')?.text ?? '';
     return { text: out, status: response.json.status === 'completed' ? 'completed' : 'incomplete', model: String(response.json.model ?? ''),
@@ -341,6 +363,7 @@ export type ReferenceExecutorDeps = Readonly<{
   /** Remaining execution time for this task (upper bound; the runner's real compute deadline from the executor context also applies). */
   remainingMs: (task: KnowledgeTask) => number;
   now?: () => number;
+  adaptiveExtraction?: (task: KnowledgeTask) => boolean;
   /** True when the question (or its carried interpretation) belongs to a domain whose authority is the tenant's configured policy
    * (cancellation, configured catalog/prices, opening hours). Such tasks are never admitted: the existing engine answers them with the
    * configured policy as authoritative evidence, so an uploaded document cannot override it. */
@@ -375,15 +398,30 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     const live = await deps.listSources(businessId, context.signal);
     return new Map(live.filter(s => s.businessId === businessId && s.status === 'ready' && ids.includes(s.id)).map(s => [s.id, knowledgeSourceRevision(s)]));
   };
+  const adaptive = deps.adaptiveExtraction?.(task) === true;
+  let extractionExtended = false;
   const result = await runReferenceAnswer({ businessId: task.scope.businessId, question: task.input.question, language: a.language!,
     history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: a.records,
     ...(task.input.interpretation ? { interpretation: task.input.interpretation } : {}) },
   { provider: moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
       current, now, observe: emit }), revalidate, now,
     timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: emit, stageDeadline: (role, startedAt) => {
-      const ms = referenceStageBudgetMs(role, deadlineAt - startedAt);
+      const remaining = deadlineAt - startedAt;
+      const baseline = referenceStageBudgetMs(role, remaining);
       const cap = role === 'answer' ? REFERENCE_ADMISSION.answerMs : REFERENCE_ADMISSION.verifierMs;
-      return ms === null ? null : { deadlineAt: startedAt + ms, origin: ms === cap ? 'stage_ceiling' : 'compute_headroom' };
+      // If unusually slow handoff work consumed the margin, never fund it by shortening verification.
+      if (baseline === null || (role === 'verifier' && extractionExtended && baseline < cap)) return null;
+      if (adaptive && role === 'answer') {
+        const allowance = Math.floor(Math.min(REFERENCE_ADMISSION.adaptiveAnswerMs,
+          remaining - REFERENCE_ADMISSION.verifierMs - 2 * REFERENCE_ADMISSION.marginMs));
+        if (allowance > baseline) {
+          extractionExtended = true;
+          emit({ stage: role, phase: 'adaptive_allocation', allowanceMs: allowance, remainingMs: remaining });
+          return { deadlineAt: startedAt + allowance,
+            origin: allowance === REFERENCE_ADMISSION.adaptiveAnswerMs ? 'stage_ceiling' : 'compute_headroom' };
+        }
+      }
+      return { deadlineAt: startedAt + baseline, origin: baseline === cap ? 'stage_ceiling' : 'compute_headroom' };
     } } });
   emit({ stage: 'result', publication: result.publication, reasons: result.reasons.map(r => r.code), totalMs: result.metrics.totalMs });
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };   // lease/turn lost: never publish

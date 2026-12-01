@@ -455,8 +455,7 @@ test('stage diagnostics distinguish headroom, worker abort and early SDK timeout
   }
 });
 
-test('offline extraction extension with unchanged verifier and lifecycle reserves', async () => {
-  const { runReferenceAnswer } = await import('../experimental/knowledge-reference/pipeline');
+test('adaptive extraction through the durable executor protects verification and lifecycle reserves', async () => {
   const advanced = 'I use a wheelchair and am bringing a child and an adult companion. I may arrive 20 minutes late and will drive. How should I plan the visit?';
   const facts = [
     'Use the wheelchair-accessible side entrance.',
@@ -464,8 +463,8 @@ test('offline extraction extension with unchanged verifier and lifecycle reserve
     'If you expect to be late, call reception as soon as possible. Staff will assess whether your visit can proceed.',
     'Use the visitor parking beside the side entrance.',
   ];
-  const source = { id: 'visit-policy', type: 'text', status: 'ready', title: 'Visit policy', businessId: 3,
-    updatedAt: '2026-01-01', content: facts.join('\n') };
+  const source: KnowledgeSource = { id: 'visit-policy', type: 'text', status: 'ready', title: 'Visit policy', businessId: 3,
+    createdAt: '2026-01-01', updatedAt: '2026-01-01', content: facts.join('\n'), metadata: {} };
   const corpus = pinCorpus(3, [source]).corpus!;
   const answer: AnswerOutput = {
     language: 'en', draft: '', obligations: facts.map((_, i) => ({ id: `a${i}`, description: `visit requirement ${i}`, status: 'answered' })),
@@ -482,81 +481,130 @@ test('offline extraction extension with unchanged verifier and lifecycle reserve
   const computeDeadlineAt = knowledgeExecutionDeadline(t);
   assert.equal(computeDeadlineAt, 60_000);
 
-  const run = async (testExtension: boolean, startAt: number, answerMs: number, verifierMs = 19_500, betweenStagesMs = 0) => {
-    let now = startAt;
-    let extended = false;
+  type Scenario = {
+    adaptive?: true; routing?: number; queue?: number; sources?: number; ownership?: number;
+    reserve?: number; settle?: number; handoff?: number; answer: number; verifier?: number;
+    lateReceipt?: boolean; cancel?: boolean;
+  };
+  const run = async (scenario: Scenario) => {
+    const { adaptive, routing = 0, queue = 5_000, sources = 0, ownership = 0, reserve = 0,
+      settle = 0, handoff = 0, answer, verifier = 19_500, lateReceipt, cancel } = scenario;
+    let now = routing + queue;
+    const began = now;
+    const abort = new AbortController();
     const dispatches: { role: string; timeoutMs: number; deadlineAt: number }[] = [];
+    const diagnostics: Readonly<Record<string, unknown>>[] = [];
     const h = harness(script, { now: () => now });
-    const deadlines: number[] = [];
-    const result = await runReferenceAnswer({ ...t.input, language: 'en', businessId: 3, sources: [source] }, {
-      now: () => now, revalidate: async () => new Map([[source.id, corpus.sources[0].revision]]),
-      timing: {
-        signal: h.ctx().signal, computeDeadlineAt,
-        observe: event => { if (event.phase === 'manifest_prepared') now += betweenStagesMs; },
-        stageDeadline: (role, startedAt) => {
-          const left = computeDeadlineAt - startedAt;
-          const baseline = referenceStageBudgetMs(role, left);
-          const verifierCap = REFERENCE_ADMISSION.verifierMs;
-          const margin = 2 * REFERENCE_ADMISSION.marginMs;
-          // Offline-only comparison. Grant at most 5 s extra and only from slack
-          // beyond the full verifier cap, stage margins and durable reserve.
-          const extension = testExtension && role === 'answer' ? Math.min(25_000, left - verifierCap - margin) : 0;
-          const ms = baseline === null ? null : Math.max(baseline, extension);
-          if (ms === null || role === 'verifier' && extended && ms < verifierCap) return null;
-          if (role === 'answer') extended = ms > REFERENCE_ADMISSION.answerMs;
-          const deadlineAt = startedAt + ms;
-          deadlines.push(deadlineAt);
-          return { deadlineAt, origin: 'stage_ceiling' };
+    const owner = h.deps.owner(3);
+    const result = await executeReferenceKnowledgeTask(t, { ...h.ctx(abort), deadlineAt: computeDeadlineAt },
+      async () => { now += ownership; return true; }, {
+        ...h.deps,
+        ...(adaptive ? { adaptiveExtraction: () => true } : {}),
+        listSources: async () => { now += sources; return [source]; },
+        owner: () => ({
+          ...owner,
+          reserve: async q => { now += reserve; return owner.reserve(q); },
+          settle: async (id, q, usage) => { now += settle; await owner.settle(id, q, usage); },
+        }),
+        diagnostic: event => {
+          diagnostics.push(event);
+          if (event.phase === 'manifest_prepared') now += handoff;
         },
-      },
-      provider: moneyBoundProvider({
-        task: t, owner: h.deps.owner(3), now: () => now, reserveModelAttempt: h.ctx().reserveModelAttempt,
         transport: async (body, signal, project, deadlineAt) => {
           const role = dispatches.length === 0 ? 'answer' : 'verifier';
           dispatches.push({ role, timeoutMs: deadlineAt - now, deadlineAt });
-          const duration = role === 'answer' ? answerMs : verifierMs;
-          if (now + duration >= deadlineAt) {
+          const duration = role === 'answer' ? answer : verifier;
+          if (!lateReceipt && now + duration >= deadlineAt) {
             now = deadlineAt;
             throw new Error('Simulated deadline before receipt');
           }
           now += duration;
+          if (cancel) {
+            abort.abort();
+            signal.throwIfAborted();
+          }
           return h.deps.transport(body, signal, project, deadlineAt);
         },
-      }),
-    });
-    assert.ok(deadlines.every(d => d <= computeDeadlineAt - REFERENCE_ADMISSION.marginMs));
-    return { result, dispatches, elapsed: now - startAt, money: h.log };
+      });
+    assert.ok(dispatches.every(d => d.deadlineAt <= computeDeadlineAt - REFERENCE_ADMISSION.marginMs));
+    return { result, dispatches, diagnostics, elapsed: now - began, money: h.log };
   };
-  const fast = await run(false, 5_000, 4_000, 2_000);
-  const fastWithOption = await run(true, 5_000, 4_000, 2_000);
-  assert.equal(fast.result.publication, 'complete_draft');
+  const successful = (outcome: Awaited<ReturnType<typeof run>>) => {
+    assert.ok(outcome.result.admitted && outcome.result.result);
+    assert.equal(outcome.result.result.text, facts.join(' '));
+    assert.equal(outcome.result.result.completeRequiredFacts, true);
+    assert.equal(outcome.result.result.independentlyVerified, true);
+    assert.equal(outcome.dispatches[1].timeoutMs, 20_000);
+  };
+  const unavailable = (outcome: Awaited<ReturnType<typeof run>>) => {
+    assert.deepEqual(outcome.result, { admitted: true, result: null });
+    assert.ok(outcome.dispatches.every(d => d.role === 'answer'), 'no verifier on an unsafe extraction or insufficient margin');
+  };
+
+  const control = await run({ answer: 4_000, verifier: 2_000 });
+  const fast = await run({ adaptive: true, answer: 4_000, verifier: 2_000 });
+  successful(control);
+  successful(fast);
   assert.equal(fast.elapsed, 6_000);
-  assert.equal(fastWithOption.elapsed, fast.elapsed);
-  assert.equal(fastWithOption.result.text, fast.result.text);
+  assert.equal(fast.elapsed, control.elapsed);
+  assert.equal(control.dispatches[0].timeoutMs, 20_000);
 
-  const baseline = await run(false, 5_000, 22_000);
-  assert.equal(baseline.result.publication, 'fallback');
-  assert.equal(baseline.dispatches.length, 1);
-  assert.deepEqual(baseline.money, ['attempt', 'reserve:extraction', 'retain:h-extraction']);
+  for (const duration of [19_000, 21_000, 22_000, 24_000, 24_999, 25_000]) {
+    const baseline = await run({ answer: duration });
+    const extended = await run({ adaptive: true, answer: duration });
+    assert.equal(extended.dispatches[0].timeoutMs, 25_000);
+    if (duration === 19_000) successful(baseline);
+    else {
+      unavailable(baseline);
+      assert.deepEqual(baseline.money, ['attempt', 'reserve:extraction', 'retain:h-extraction']);
+    }
+    if (duration < 25_000) {
+      successful(extended);
+      assert.deepEqual(extended.money, fast.money);
+    } else {
+      unavailable(extended);
+      assert.deepEqual(extended.money, baseline.money);
+      assert.ok(extended.diagnostics.some(e => e.phase === 'stage_stopped' && e.origin === 'stage_ceiling'));
+    }
+  }
 
-  const extended = await run(true, 5_000, 22_000);
-  assert.equal(extended.result.publication, 'complete_draft');
-  assert.equal(extended.result.text, facts.join(' '));
-  assert.deepEqual(extended.dispatches.map(d => d.timeoutMs), [25_000, 20_000]);
-  assert.equal(extended.elapsed, 41_500);
-  assert.deepEqual(extended.money, fast.money, 'same number and order of financial stages as a normal complete answer');
+  const intermediate = await run({ adaptive: true, routing: 5_000, queue: 8_000, sources: 1_000, answer: 22_000 });
+  successful(intermediate);
+  assert.equal(intermediate.dispatches[0].timeoutMs, 23_000);
+  assert.ok(intermediate.diagnostics.some(e => e.phase === 'adaptive_allocation' && e.remainingMs === 46_000));
+  assert.ok(intermediate.diagnostics.some(e => e.phase === 'sources_listed' && e.durationMs === 1_000));
 
-  const tight = await run(true, 17_000, 22_000);
-  assert.deepEqual(tight.dispatches.map(d => d.timeoutMs), [20_000]);
-  assert.equal(tight.result.publication, 'fallback');
-  const exceedsCap = await run(true, 5_000, 26_000);
-  assert.equal(exceedsCap.result.publication, 'fallback');
-  assert.equal(exceedsCap.dispatches.length, 1);
+  const tight = await run({ adaptive: true, routing: 6_000, queue: 11_000, answer: 22_000 });
+  unavailable(tight);
+  assert.equal(tight.dispatches[0].timeoutMs, 20_000, '43 s left does not grant an extension');
+  assert.ok(!tight.diagnostics.some(e => e.phase === 'adaptive_allocation'));
+  const belowFloor = await run({ adaptive: true, queue: 32_000, sources: 1_001, answer: 1_000 });
+  assert.deepEqual(belowFloor.result, { admitted: false, refusal: 'INSUFFICIENT_TIME' });
+  assert.deepEqual(belowFloor.money, []);
 
-  const intermediate = await run(true, 14_000, 22_000);
-  assert.deepEqual(intermediate.dispatches.map(d => d.timeoutMs), [23_000, 20_000]);
-  assert.equal(intermediate.result.publication, 'complete_draft');
-  const preparationOverran = await run(true, 14_000, 22_000, 19_500, 3_000);
-  assert.equal(preparationOverran.result.publication, 'fallback');
-  assert.equal(preparationOverran.dispatches.length, 1, 'no shortened verifier after consuming extra extraction time');
+  const delayedHandoff = await run({ adaptive: true, queue: 14_000, answer: 22_000, handoff: 3_000 });
+  unavailable(delayedHandoff);
+  assert.ok(delayedHandoff.diagnostics.some(e => e.stage === 'verifier' && e.phase === 'stage_refused'));
+
+  const accounted = await run({ adaptive: true, answer: 22_000, verifier: 17_500, ownership: 100, reserve: 1_000, settle: 1_000 });
+  assert.ok(accounted.result.admitted && accounted.result.result?.independentlyVerified);
+  assert.deepEqual(accounted.dispatches.map(d => d.timeoutMs), [23_800, 18_800]);
+  for (const [phase, durationMs] of [['reservation', 1_000], ['settlement', 1_000], ['ownership_check', 100]] as const) {
+    assert.ok(accounted.diagnostics.some(e => e.stage === 'answer' && e.phase === phase && e.durationMs === durationMs), phase);
+  }
+
+  const slowReserve = await run({ adaptive: true, answer: 1_000, reserve: 25_000 });
+  unavailable(slowReserve);
+  assert.deepEqual(slowReserve.dispatches, []);
+  assert.deepEqual(slowReserve.money, ['attempt', 'reserve:extraction', 'retain:h-extraction']);
+
+  for (const late of [{ answer: 25_001, lateReceipt: true }, { answer: 22_000, settle: 3_000 }]) {
+    const extended = await run({ ...late, adaptive: true });
+    unavailable(extended);
+    assert.deepEqual(extended.money, ['attempt', 'reserve:extraction', 'dispatch', 'settle:h-extraction']);
+  }
+  const cancelled = await run({ adaptive: true, answer: 21_000, cancel: true });
+  unavailable(cancelled);
+  assert.deepEqual(cancelled.money, ['attempt', 'reserve:extraction', 'retain:h-extraction']);
+  assert.ok(cancelled.diagnostics.some(e => e.phase === 'stage_stopped' && e.origin === 'worker_cancelled'));
 });

@@ -282,3 +282,37 @@ test('Reference timing eligibility from the real worker deadline: 75 s pilot win
   assert.equal(nativeExecutionMsFor(controls, 3), 75_000); assert.equal(nativeExecutionMsFor(controls, 4), 40_000);
   assert.throws(() => nativeAsyncControls({ ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS: '90000' } as any), /knowledge_invalid_execution_limit/);
 });
+
+test('adaptive Reference wiring opts in one canonical durable owner conversation without changing engine selection', async () => {
+  const { configureCanonicalMessageSpend } = await import('./knowledge-model-policy');
+  const { referenceEngineConfig, referenceEngineSelected } = await import('../p2/reference-knowledge-executor');
+  const ownScope = REFERENCE_ON.ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS;
+  const conversationId = ownScope.split(':')[2];
+  const task = { scope: { businessId: 3, channel: 'telegram', conversationId }, publicationV2: true,
+    acceptedAt: 10_000, expiresAt: 85_000 } as import('../p2/knowledge-lifecycle').KnowledgeTask;
+  const env = { ...KEY, ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'active', ODINLINK_BRAIN_V2_TENANT_AUTHORITY: 'ai-money-entitlements' };
+  const makeWiring = (scope?: string) => brainV2ProductionWiring({
+    ...env, ODINLINK_KNOWLEDGE_REFERENCE_ADAPTIVE_OWNER_CONVERSATION: scope,
+  }, deps([], []).d);
+  configureCanonicalMessageSpend({ legacyTenant: null, allTenantsFromMs: 1 });
+  try {
+    for (const scope of [undefined, '', '*', 'true', '3:telegram:123', ownScope + ',' + ownScope]) {
+      const w = makeWiring(scope);
+      assert.equal(w.referenceBinding!.adaptiveExtraction!(task), false);
+      assert.equal(w.status.reference, 'installed');
+    }
+    const selected = makeWiring(ownScope).referenceBinding!.adaptiveExtraction!;
+    assert.equal(selected(task), true);
+    for (const off of [
+      { ...task, scope: { ...task.scope, businessId: 4 } },
+      { ...task, scope: { ...task.scope, channel: 'whatsapp' as const } },
+      { ...task, scope: { ...task.scope, conversationId: '00000000-0000-4000-8000-000000000001' } },
+      { ...task, expiresAt: 80_000 },
+      { ...task, publicationV2: false },
+      { ...task, acceptedAt: 0, expiresAt: 75_000 },
+    ]) assert.equal(selected(off), false);
+    const config = referenceEngineConfig({ ...env, ODINLINK_KNOWLEDGE_REFERENCE_ADAPTIVE_OWNER_CONVERSATION: ownScope });
+    assert.equal(referenceEngineSelected(task, config, () => false), false, 'canary does not confer authority');
+    assert.equal(referenceEngineSelected(task, config, () => true), true);
+  } finally { configureCanonicalMessageSpend(null); }
+});

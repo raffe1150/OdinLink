@@ -27,7 +27,7 @@
 import { createAccountedRoutingClassifier, ROUTING_MONEY, type RoutingMoneyAuthority, type RoutingTransport } from './understanding/routing/money';
 import { readSemanticRoutingConfig, BRAIN_V2_TENANT_AUTHORITY, type AccountedRoutingClassifier } from './understanding/routing/runtime';
 import { canonicalSpendCutoverMs, type CanonicalSpendPolicy } from './knowledge-model-policy';
-import { referenceEngineConfig, referenceTransportTimeout, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
+import { referenceAdaptiveExtractionSelected, referenceEngineConfig, referenceTransportTimeout, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
 import { knowledgeExecutionDeadline } from '../p2/knowledge-operation';
 
 export const BRAIN_V2_ATTESTATIONS = Object.freeze({ routingMoneyStage: 'sol-routing-v1' as const });
@@ -64,7 +64,7 @@ export type BrainV2Wiring = Readonly<{
   referenceDynamicTenants: boolean;
   /** Raw ODINLINK_DURABLE_PUBLICATION_SCOPE (database attestation of publication-v2-tenant-general-v1; see durable-publication-scope.ts). */
   durablePublicationAttestation: string | undefined;
-  referenceBinding: Pick<ReferenceExecutorDeps, 'owner' | 'transport' | 'remainingMs'> | undefined;
+  referenceBinding: Pick<ReferenceExecutorDeps, 'owner' | 'transport' | 'remainingMs' | 'adaptiveExtraction'> | undefined;
   interpretationCarriage: boolean;
   /** Content-free status for the boot log and deployed-commit verification. */
   status: BrainV2Status;
@@ -125,6 +125,7 @@ export function brainV2ProductionWiring(env: Env, deps: BrainV2WiringDeps): Brai
       referenceBinding = Object.freeze({
         owner: deps.referenceOwner,
         transport: managedDispatch(env, deps, 'reference') as ReferenceTransport,
+        adaptiveExtraction: task => referenceAdaptiveExtractionSelected(task, referenceConfig),
         // The worker's real compute deadline (finalization/delivery reserve excluded), never task expiry.
         remainingMs: task => Math.max(0, knowledgeExecutionDeadline(task) - now()),
       });

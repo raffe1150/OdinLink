@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { brainV2ProductionWiring, MANAGED_OPENAI_BASE_URL } from '../ai/brain-v2-production-wiring';
+import { configureCanonicalMessageSpend } from '../ai/knowledge-model-policy';
 import { KnowledgeRunner, deliverKnowledge, type KnowledgeExecutor, type GuardedKnowledgeTransport } from './knowledge-runner';
 import { FakeKnowledgeDatabase, FakeKnowledgeLifecycle } from '../../tests/helpers/fake-knowledge-lifecycle';
 import { safeUnavailableKnowledge, type KnowledgeScope, type VerifiedKnowledge } from './knowledge-lifecycle';
@@ -170,7 +171,11 @@ test('flag OFF and unauthorized owner-mode conversations keep the existing engin
   }
 });
 
-test('shutdown drains a late receipt after the answer timeout has already finalized', async t => {
+for (const adaptive of [false, true]) test(`shutdown drains a late receipt after the ${adaptive ? 'adaptive' : 'default'} timeout has finalized`, async t => {
+  if (adaptive) {
+    configureCanonicalMessageSpend(3);
+    t.after(() => configureCanonicalMessageSpend(null));
+  }
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   let entered!: () => void;
   let finish!: () => void;
@@ -178,6 +183,7 @@ test('shutdown drains a late receipt after the answer timeout has already finali
   const dispatched = new Promise<void>(resolve => { entered = resolve; });
   const providerGate = new Promise<void>(resolve => { finish = resolve; });
   const w = world({ answer: COMPLETE, verifier: verifier(true) }, {
+    ...(adaptive ? { env: { ...ON, ODINLINK_KNOWLEDGE_REFERENCE_ADAPTIVE_OWNER_CONVERSATION: ON.ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS } } : {}),
     duringDispatch: (_n, signal) => { providerSignal = signal; entered(); return providerGate; },
   });
   const { task } = await w.repo.accept(w.scope, 'deadline-cleanup', question, PILOT);
@@ -186,6 +192,10 @@ test('shutdown drains a late receipt after the answer timeout has already finali
   const pending = runner.run(w.scope, task!.id);
   await dispatched;
   t.mock.timers.tick(20_000);
+  if (adaptive) {
+    assert.equal(providerSignal.aborted, false);
+    t.mock.timers.tick(5_000);
+  }
   assert.equal(providerSignal.aborted, true);
   const delivery = await pending;
   assert.equal(delivery?.text, safeUnavailableKnowledge('sv').text);
