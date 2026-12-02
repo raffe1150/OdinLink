@@ -63,18 +63,24 @@ for(const language of ['sv','ar','fa','de','es'])test(`source slots depend on ho
 // Isolated SCRIPTED control: a DIFFERENT inventory containing only the two
 // backend units and their retained genuine entailment decisions. This is not a
 // corrected real capture, not a runtime filter, and not genuine success evidence.
+const acceptedIds = new Set(genuine.verification.raw.decisions
+ .filter((decision: {relation: string}) => decision.relation === 'ENTAILED')
+ .map((decision: {unitId: string}) => decision.unitId));
+const backendUnits = units.filter(unit => acceptedIds.has(unit.id));
 function scriptedBackendOnly(){
- const raw=structuredClone(genuine.verification.raw);raw.decisions=raw.decisions.slice(2);
- raw.sourceCoverage.acceptedUnitIdsReviewed=units.slice(2).map(u=>u.id);
+ const raw=structuredClone(genuine.verification.raw);
+ raw.decisions=raw.decisions.filter((decision: {unitId: string})=>acceptedIds.has(decision.unitId));
+ raw.sourceCoverage.acceptedUnitIdsReviewed=backendUnits.map(u=>u.id);
  raw.sourceCoverage.obligations[1].state='UNRESOLVED_REQUIREMENT';return raw;
 }
-function assess(raw:any){return assessSourceCoverage(raw,facets,units.slice(2),evidence,77,SOURCE_EXHAUSTIVE_V2_PROTOCOL);}
+function assess(raw:any){return assessSourceCoverage(raw,facets,backendUnits,evidence,77,SOURCE_EXHAUSTIVE_V2_PROTOCOL);}
 test('SCRIPTED: unavailable descriptive policy and unresolved mandatory notice remain distinct',()=>{
  const raw=scriptedBackendOnly(),r=assess(raw);assert.equal(r.state,'SCOPED_PARTIAL');
  assert.deepEqual(r.unavailable.map(x=>x.state),['REQUESTED_INFORMATION_NOT_VERIFIED','UNRESOLVED_REQUIREMENT']);
  assert.ok(raw.coverage.every((c:any)=>!c.materialFactsComplete&&c.obligations.every((o:any)=>o.status==='UNRESOLVED')));
  assert.equal(raw.coverage[1].obligations[0].unitIds.length,0);
- assert.ok(!units.slice(2).some(u=>/24|deadline/.test(u.text)));
+ assert.equal(backendUnits.length,2);
+ assert.ok(!backendUnits.some(u=>/24|deadline/.test(u.text)));
 });
 for(const [name,change] of Object.entries({
  'original genuine mistyped requirement':(r:any)=>{r.sourceCoverage.obligations[1].state=genuine.verification.raw.sourceCoverage.obligations[1].state;},
@@ -95,5 +101,12 @@ test('V2 instructions and schema describe original typed obligation mapping; V1 
  const v2=sourceExhaustiveSchema(base,SOURCE_EXHAUSTIVE_V2_PROTOCOL),v1=sourceExhaustiveSchema(base);
  assert.match(v2.properties.sourceCoverage.properties.obligations.items.properties.state.description,/ORIGINAL obligation.questionType/);
  assert.equal(v1.properties.sourceCoverage.properties.obligations.items.properties.state.description,undefined);
- assert.deepEqual(v2.properties.sourceCoverage.properties.obligations.items.properties.state.enum,v1.properties.sourceCoverage.properties.obligations.items.properties.state.enum);
+ const v1States=v1.properties.sourceCoverage.properties.obligations.items.properties.state.enum;
+ assert.deepEqual(v1States,['COMPLETE','AVAILABLE_SOURCE_FACT_OMITTED','REQUESTED_INFORMATION_NOT_VERIFIED',
+  'MISSING_CONDITION','UNRESOLVED_REQUIREMENT','UNLOCATED']);
+ assert.deepEqual(v2.properties.sourceCoverage.properties.obligations.items.properties.state.enum,
+  [...v1States,'INDEPENDENT_REQUESTED_FACT_OMITTED']);
+ assert.equal(v1.properties.sourceCoverage.properties.omissions,undefined);
+ assert.ok(v2.properties.sourceCoverage.required.includes('omissions'));
+ assert.match(SOURCE_EXHAUSTIVE_V2_INSTRUCTION,/only for an unanswered standalone descriptive obligation/);
 });

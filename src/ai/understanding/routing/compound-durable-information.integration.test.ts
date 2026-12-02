@@ -1,5 +1,8 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate as next } from 'node:timers/promises';
+import { directServiceQuestions } from '../../../../tests/fixtures/direct-service-questions';
+import type { AuthorityShadowDiagnostic } from '../../obligation-authority-shadow';
 import { readFileSync } from 'node:fs';
 import { incidentChannels, incidentConfig, incidentFlags, incidentSession, interceptedIncidentSend, type IncidentChannel } from '../../../../tests/helpers/p0-incident-knowledge';
 import { normalizeConversationText } from '../../booking-intelligence';
@@ -21,6 +24,7 @@ Object.assign(process.env, {
 });
 const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../../../server');
 const recipient = '46700000001';
+const shadowConversation = 'c0d52ba1-0586-45f1-bc1a-b4f3d71484fe';
 const incident = 'هل يمكنني اصطحاب شخص بالغ معي؟ وهل يُسمح له بالدخول معي إلى غرفة العلاج؟';
 
 const questions = {
@@ -184,82 +188,92 @@ const retentionQuote = 'Kvarglömda föremål förvaras normalt i upp till 21 da
 
 for (const channel of incidentChannels) {
   test(`${channel}: lost-property duration reaches Reference and verifies the documentary retention period`, async t => {
-    const f = fixture(t, channel, 'en');
-    await nativeInbound(channel, retentionQuestion, '710');
-    await nativeInbound(channel, retentionQuestion, '710');
+    const run = async (enabled: boolean) => {
+      const f = fixture(t, channel, 'en');
+      await nativeInbound(channel, retentionQuestion, '710');
+      await nativeInbound(channel, retentionQuestion, '710');
 
-    assert.deepEqual(f.originalText, [retentionQuestion]);
-    assert.deepEqual(f.observations.map(o => o.lane), ['knowledge']);
-    assert.equal(f.attached.length, 1);
-    assert.deepEqual(f.attached[0], { question: retentionQuestion, language: 'en', history: [] });
-    assert.deepEqual(f.sends, []);
-    assert.deepEqual(f.forbiddenCalls, []);
+      assert.deepEqual(f.originalText, [retentionQuestion]);
+      assert.deepEqual(f.observations.map(o => o.lane), ['knowledge']);
+      assert.equal(f.attached.length, 1);
+      assert.deepEqual(f.attached[0], { question: retentionQuestion, language: 'en', history: [] });
+      assert.deepEqual(f.sends, []);
+      assert.deepEqual(f.forbiddenCalls, []);
 
-    const uploaded: KnowledgeSource = {
-      ...captured, businessId: incidentConfig.id, updatedAt: captured.updated_at, createdAt: captured.created_at,
-    };
-    assert.ok(uploaded.content.includes(retentionQuote));
-    const { businessId, account, eventId } = f.scopes.get('710')!;
-    const task: KnowledgeTask = {
-      id: 'test-task', turnId: 'turn-' + eventId, eventId,
-      scope: { businessId, channel, providerAccount: account, conversationId: 'test-conversation' },
-      input: f.attached[0], acceptedAt: 1, expiresAt: 75_001, publicationV2: true,
-      sequence: 1, state: 'RUNNING', revision: 1, fence: 1, lease: null, runAttempts: 1,
-      maxRunAttempts: 3, modelAttempts: 0, maxModelAttempts: 4, checkpoint: null, result: null, resultDigest: null,
-    };
-    const calls: ProviderRequest[] = [];
-    const answer: AnswerOutput = {
-      language: 'en', draft: '', obligations: [{ id: 'retention', description: 'lost-property retention period', status: 'answered' }],
-      units: [{ id: 'period', text: retentionAnswer, modality: 'descriptive', conditions: ['normally'],
-        citations: [{ sourceId: uploaded.id, revision: knowledgeSourceRevision(uploaded), quote: retentionQuote }], addresses: ['retention'] }],
-    };
-    const provider = scriptedProvider({ answer, verifier: approvingVerifier(sent => [{
-      id: 'v1', description: 'usual maximum retention period for lost property', kind: 'information', availableInSources: true,
-      sourcesConflict: false, status: 'complete', coveredByUnits: sent.filter(u => u.id === 'period').map(u => u.id), missingInformation: [],
-    }]) }, calls);
-    const reserved: string[] = [], settled: string[] = [];
-    let attempts = 0;
-    const diagnostics: Readonly<Record<string, unknown>>[] = [];
-    const result = await executeReferenceKnowledgeTask(task, {
-      signal: new AbortController().signal, expiresAt: task.expiresAt, reserveModelAttempt: async () => { attempts++; }, checkpoint: async () => {},
-    }, async () => true, {
-      configuredPolicyAuthority: t => [t.input.question, t.input.interpretation || '']
-        .some(text => boundary.configuredPolicyQuestionForTest(text, incidentConfig)),
-      now: () => 1, remainingMs: () => 60_000, listSources: async id => { assert.equal(id, businessId); return [uploaded]; },
-      diagnostic: event => diagnostics.push(event),
-      owner: () => ({
-        id: 'synthetic', approvalReference: 'test', providerProjectId: 'proj_test', businessIds: [businessId],
-        maximumRequestNanoUsd: 300_000_000, maximumTurnNanoUsd: 900_000_000,
-        reserve: async q => {
-          assert.equal(q.requestKey, inboundMessageSpendKey({ businessId, channel, account, eventId }));
-          reserved.push(q.stage);
-          return { id: q.stage, maximumNanoUsd: q.maximumNanoUsd, reservationKey: q.reservationKey };
+      const uploaded: KnowledgeSource = {
+        ...captured, businessId: incidentConfig.id, updatedAt: captured.updated_at, createdAt: captured.created_at,
+      };
+      assert.ok(uploaded.content.includes(retentionQuote));
+      const { businessId, account, eventId } = f.scopes.get('710')!;
+      const task: KnowledgeTask = {
+        id: 'test-task', turnId: 'turn-' + eventId, eventId,
+        scope: { businessId, channel, providerAccount: account, conversationId: shadowConversation },
+        input: f.attached[0], acceptedAt: 1, expiresAt: 75_001, publicationV2: true,
+        sequence: 1, state: 'RUNNING', revision: 1, fence: 1, lease: null, runAttempts: 1,
+        maxRunAttempts: 3, modelAttempts: 0, maxModelAttempts: 4, checkpoint: null, result: null, resultDigest: null,
+      };
+      const calls: ProviderRequest[] = [];
+      const answer: AnswerOutput = {
+        language: 'en', draft: '', obligations: [{ id: 'retention', description: 'lost-property retention period', status: 'answered' }],
+        units: [{ id: 'period', text: retentionAnswer, modality: 'descriptive', conditions: ['normally'],
+          citations: [{ sourceId: uploaded.id, revision: knowledgeSourceRevision(uploaded), quote: retentionQuote }], addresses: ['retention'] }],
+      };
+      const provider = scriptedProvider({ answer, verifier: approvingVerifier(sent => [{
+        id: 'v1', description: 'usual maximum retention period for lost property', kind: 'information', availableInSources: true,
+        sourcesConflict: false, status: 'complete', coveredByUnits: sent.filter(u => u.id === 'period').map(u => u.id), missingInformation: [],
+      }]) }, calls);
+      const reserved: string[] = [], settled: string[] = [];
+      let attempts = 0;
+      const diagnostics: Readonly<Record<string, unknown>>[] = [];
+      const shadowEvents: AuthorityShadowDiagnostic[] = [];
+      const result = await executeReferenceKnowledgeTask(task, {
+        signal: new AbortController().signal, expiresAt: task.expiresAt, reserveModelAttempt: async () => { attempts++; }, checkpoint: async () => {},
+      }, async () => true, {
+        configuredPolicyAuthority: t => boundary.referenceConfiguredPolicyDecisionForTest(t, incidentConfig,
+          enabled ? `${businessId}:${channel}:${shadowConversation}` : undefined, event => shadowEvents.push(event)),
+        now: () => 1, remainingMs: () => 60_000, listSources: async id => { assert.equal(id, businessId); return [uploaded]; },
+        diagnostic: event => diagnostics.push(event),
+        owner: () => ({
+          id: 'synthetic', approvalReference: 'test', providerProjectId: 'proj_test', businessIds: [businessId],
+          maximumRequestNanoUsd: 300_000_000, maximumTurnNanoUsd: 900_000_000,
+          reserve: async q => {
+            assert.equal(q.requestKey, inboundMessageSpendKey({ businessId, channel, account, eventId }));
+            reserved.push(q.stage);
+            return { id: q.stage, maximumNanoUsd: q.maximumNanoUsd, reservationKey: q.reservationKey };
+          },
+          settle: async id => { settled.push(id); }, retainUnknown: async () => assert.fail('unexpected uncertain hold'),
+        }),
+        transport: async (body, signal, _project, deadlineAt) => {
+          assert.equal(deadlineAt, 20_001);
+          const wire = body as { input: string; instructions: string; max_output_tokens: number;
+            text: { format: { name: string; schema: Readonly<Record<string, unknown>> } } };
+          const role = wire.text.format.name.includes('answer') ? 'answer' : 'verifier';
+          const reply = await provider({ role, input: wire.input, instructions: wire.instructions, schemaName: wire.text.format.name,
+            schema: wire.text.format.schema, maxOutputTokens: wire.max_output_tokens, signal, deadlineAt });
+          return { status: 200, json: { id: 'resp_' + role, status: 'completed', model: 'gpt-6.1-sol',
+            output: [{ content: [{ type: 'output_text', text: reply.text }] }], usage: { input_tokens: 300, output_tokens: 100 } } };
         },
-        settle: async id => { settled.push(id); }, retainUnknown: async () => assert.fail('unexpected uncertain hold'),
-      }),
-      transport: async (body, signal, _project, deadlineAt) => {
-        assert.equal(deadlineAt, 20_001);
-        const wire = body as { input: string; instructions: string; max_output_tokens: number;
-          text: { format: { name: string; schema: Readonly<Record<string, unknown>> } } };
-        const role = wire.text.format.name.includes('answer') ? 'answer' : 'verifier';
-        const reply = await provider({ role, input: wire.input, instructions: wire.instructions, schemaName: wire.text.format.name,
-          schema: wire.text.format.schema, maxOutputTokens: wire.max_output_tokens, signal, deadlineAt });
-        return { status: 200, json: { id: 'resp_' + role, status: 'completed', model: 'gpt-6.1-sol',
-          output: [{ content: [{ type: 'output_text', text: reply.text }] }], usage: { input_tokens: 300, output_tokens: 100 } } };
-      },
-    });
+      });
 
-    assert.ok(result.admitted && result.result, JSON.stringify({ result, diagnostics }));
-    assert.equal(result.result.text, retentionAnswer);
-    assert.equal(result.result.completeRequiredFacts, true);
-    assert.equal(result.result.independentlyVerified, true);
-    assert.ok(result.result.sources.some(s => s.id === uploaded.id && s.revision === knowledgeSourceRevision(uploaded)));
-    assert.deepEqual(calls.map(c => c.role), ['answer', 'verifier']);
-    for (const call of calls) assert.ok(call.input.includes(`Customer's latest message: ${JSON.stringify(retentionQuestion)}`));
-    assert.deepEqual(reserved, ['extraction', 'verification']);
-    assert.deepEqual(settled, reserved);
-    assert.equal(attempts, 2);
-    assert.equal(f.reservations.length, 1, 'one routing reservation despite replay');
+      assert.ok(result.admitted && result.result, JSON.stringify({ result, diagnostics }));
+      assert.equal(result.result.text, retentionAnswer);
+      assert.equal(result.result.completeRequiredFacts, true);
+      assert.equal(result.result.independentlyVerified, true);
+      assert.ok(result.result.sources.some(s => s.id === uploaded.id && s.revision === knowledgeSourceRevision(uploaded)));
+      assert.deepEqual(calls.map(c => c.role), ['answer', 'verifier']);
+      for (const call of calls) assert.ok(call.input.includes(`Customer's latest message: ${JSON.stringify(retentionQuestion)}`));
+      assert.deepEqual(reserved, ['extraction', 'verification']);
+      assert.deepEqual(settled, reserved);
+      assert.equal(attempts, 2);
+      assert.equal(f.reservations.length, 1, 'one routing reservation despite replay');
+      await next();
+      assert.equal(shadowEvents.length, enabled ? 1 : 0);
+      return { result, attempts, reserved, settled, requests: f.requests, reservations: f.reservations,
+        routingSettlements: f.settlements, sends: f.sends, forbiddenCalls: f.forbiddenCalls };
+    };
+    const off = await run(false);
+    t.mock.restoreAll();
+    assert.deepEqual(await run(true), off, 'shadow leaves the verified artifact, dispatch, spend and adapter behavior identical');
   });
 }
 
@@ -311,3 +325,57 @@ test('contextual duration follow-ups retain the latest wording and resolve autho
   assert.deepEqual(f.sends, []);
   assert.deepEqual(f.forbiddenCalls, []);
 });
+
+const parkingQuestions: Record<Language, string> = {
+  en: 'Where is the car park?', sv: 'Var kan jag parkera?', de: 'Wo kann ich parken?',
+  es: '¿Dónde está el aparcamiento?', fa: 'پارکینگ کجاست؟', ar: 'أين موقف السيارات؟',
+};
+for (const channel of incidentChannels) for (const language of Object.keys(questions) as Language[]) {
+  test(`${channel}/${language}: configured-plus-documentary shadow leaves the native handoff and Reference veto identical`, async t => {
+    const run = async (enabled: boolean) => {
+      const f = fixture(t, channel, language);
+      const service = { name: 'Initial Assessment', price: 700, currency: 'SEK', durationMinutes: 45 };
+      const [price] = directServiceQuestions[language](service.name);
+      const question = `${price} ${parkingQuestions[language]}`;
+      const eventId = String(nextEvent);
+      await nativeInbound(channel, question, eventId);
+      await nativeInbound(channel, question, eventId);
+      assert.equal(f.attached.length, 1);
+      assert.equal(f.attached[0].question, question);
+      const task = { scope: { businessId: incidentConfig.id, channel, providerAccount: f.scopes.get(eventId)!.account,
+        conversationId: shadowConversation }, input: f.attached[0] } as KnowledgeTask;
+      const events: AuthorityShadowDiagnostic[] = [];
+      const config = { ...incidentConfig, services: [service] };
+      const forbidden = () => assert.fail('veto must precede owner/source lookup, attempts, or Reference dispatch');
+      const reference = await executeReferenceKnowledgeTask({ ...task, modelAttempts: 0 }, {
+        expiresAt: 75_001, signal: new AbortController().signal, reserveModelAttempt: forbidden, checkpoint: forbidden,
+      }, async () => true, {
+        configuredPolicyAuthority: candidate => boundary.referenceConfiguredPolicyDecisionForTest(candidate, config,
+          enabled ? `${incidentConfig.id}:${channel}:${shadowConversation}` : undefined, event => events.push(event)),
+        owner: forbidden, listSources: forbidden, transport: forbidden, remainingMs: forbidden,
+      });
+      await next();
+      assert.deepEqual(reference, { admitted: false, refusal: 'CONFIGURED_POLICY_AUTHORITY' });
+      assert.equal(events.length, enabled ? 1 : 0);
+      if (enabled) {
+        assert.equal(events[0].language, language);
+        assert.equal(events[0].channel, channel);
+        assert.equal(events[0].coverage, 'unresolved');
+        assert.equal(events[0].price, 1);
+        assert.equal(events[0].currency, 1);
+        assert.equal(events[0].documentaryCandidates, 1);
+        assert.equal(events[0].comparison, 'possible_scope_disagreement');
+      }
+      assert.equal(f.reservations.length, 1);
+      assert.equal(f.settlements.length, 1);
+      assert.deepEqual(f.sends, []);
+      assert.deepEqual(f.forbiddenCalls, []);
+      return { reference, attached: f.attached, requests: f.requests, reservations: f.reservations,
+        settlements: f.settlements, sends: f.sends, forbiddenCalls: f.forbiddenCalls };
+    };
+    const off = await run(false);
+    t.mock.restoreAll();
+    assert.deepEqual(await run(true), off);
+    nextEvent++;
+  });
+}

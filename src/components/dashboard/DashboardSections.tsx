@@ -1,3 +1,4 @@
+import type { Selector } from '../../business/stable-service-settings';
 import DashboardFeedback, { useDashboardFeedback, type DashboardSaved, type DashboardFeedbackMemory } from './DashboardFeedback';
 import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../../services/api';
@@ -137,6 +138,8 @@ export function BusinessSettings({ business, onSaved, feedbackMemory }: Business
   const [services, setServices] = useState<NonNullable<Business['services']>>(
     () => (business.services || []).map((service) => ({ ...service }))
   );
+  const [removedServices, setRemovedServices] = useState<Selector[]>([]);
+  const [catalogGeneration, setCatalogGeneration] = useState(business.catalogGeneration);
   const [workingHours, setWorkingHours] = useState<WorkingHoursState>(
     () => normalizeDashboardWorkingHours(business.workingHours)
   );
@@ -156,6 +159,8 @@ export function BusinessSettings({ business, onSaved, feedbackMemory }: Business
     setServices(
       (business.services || []).map((service) => ({ ...service }))
     );
+    setRemovedServices([]);
+    setCatalogGeneration(business.catalogGeneration);
 
     const nextWorkingHours =
       normalizeDashboardWorkingHours(business.workingHours);
@@ -171,6 +176,7 @@ export function BusinessSettings({ business, onSaved, feedbackMemory }: Business
     business.timezone,
     business.language,
     business.services,
+    business.catalogGeneration,
     business.workingHours,
   ]);
 
@@ -179,14 +185,19 @@ export function BusinessSettings({ business, onSaved, feedbackMemory }: Business
     clearFeedback();
     setSaving(true);
     try {
-      await api.updateBusiness(business.id, {
+      const saved = await api.updateBusiness(business.id, {
         name,
         industry,
         timezone,
         language,
         services,
+        catalogGeneration,
+        removedServices,
         workingHours,
       });
+      setServices(saved.services || []);
+      setCatalogGeneration(saved.catalogGeneration);
+      setRemovedServices([]);
       reportFeedback('Business settings saved', true);
     } catch (error) {
       reportFeedback(error instanceof Error ? error.message : 'Could not save business settings', false, 'error');
@@ -521,13 +532,12 @@ export function BusinessSettings({ business, onSaved, feedbackMemory }: Business
                       className="business-service-delete"
                       title="Delete service"
                       aria-label={t('Delete') + ': ' + (service.name || t('Service'))}
-                      onClick={() =>
-                        setServices((current) =>
-                          current.filter(
-                            (_, itemIndex) => itemIndex !== index
-                          )
-                        )
-                      }
+                      onClick={() => {
+                        const selector = service.id ? { id: service.id }
+                          : service.legacyName ? { legacyName: service.legacyName } : null;
+                        if (selector) setRemovedServices(current => [...current, selector]);
+                        setServices(current => current.filter((_, itemIndex) => itemIndex !== index));
+                      }}
                     >
                       <svg viewBox="0 0 24 24" aria-hidden="true">
                         <path d="M3 6h18" />

@@ -201,7 +201,7 @@ test('exact Arabic WhatsApp preparation question reaches managed Knowledge intak
         assert.fail('Unexpected AI stage');
       }
       assert.equal(nativeKnowledgeTiming()?.policy.version, 'accuracy-first-v1');
-      return {text:JSON.stringify({query:'ankomsttid och bokningsbekräftelse'})};
+      return {text:JSON.stringify({query:'ankomsttid och bokningsbekräftelse'}),functionCalls:[]};
     },
     calendarAdapter:{getCalendarId:() => 'synthetic', getEvents:forbidden, checkSlots:forbidden,
       insertAppointment:forbidden, cancelAppointment:forbidden, updateAppointment:forbidden},

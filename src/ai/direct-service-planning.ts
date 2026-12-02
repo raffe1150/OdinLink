@@ -25,14 +25,15 @@ const forms:readonly [RegExp,readonly ('price'|'duration')[]][]=[
  [/^(?:ما|كم) سعر ومدة SERVICE$/u,['price','duration']],
 ];
 
-function configuredServiceAttributes(question:string,businessId:number,services:unknown,forAuthority=false){
+export function matchConfiguredServiceRequest(question:string,businessId:number,services:unknown,forAuthority=false){
  const text=question.trim();
  if(!Number.isSafeInteger(businessId)||businessId<=0||!Array.isArray(services)||!text||text.length>240||(text.match(/[?؟]/gu)||[]).length!==1||!/[?؟]$/u.test(text))return null;
  // Fail closed if a supplied catalog contains explicitly foreign ownership.
  if(services.some(s=>s&&['businessId','business_id'].some(k=>s[k]!=null&&String(s[k])!==String(businessId))))return null;
  const active=services.filter(s=>s&&s.active!==false&&typeof s.name==='string'&&s.name.trim()&&s.name.length<=128);
  const matches=active.filter(s=>hasServiceName(text,s.name));
- if(matches.length!==1)return null;
+ if(matches.length>1)return { outcome:'ambiguous' as const };
+ if(!matches.length)return null;
  const service=matches[0];
  const normalize=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim();
  const name=normalize(service.name).replace(/[.*+?^${}()|[\]\\]/gu,'\\$&');
@@ -43,10 +44,15 @@ function configuredServiceAttributes(question:string,businessId:number,services:
   (forAuthority && /^(?:how long is (?:an? |the )?SERVICE|how long does (?:an? |the )SERVICE last)$/iu.test(request)
     ? ['duration'] : null);
  if(!attributes)return null;
- if(attributes.includes('price')&&(!Number.isFinite(service.price)||service.price<0||typeof service.currency!=='string'||!/^[A-Z]{3}$/u.test(service.currency)))return null;
+ if(attributes.includes('price')&&(!Number.isFinite(service.price)||service.price<0||typeof service.currency!=='string'||!/^[A-Z]{3}$/u.test(service.currency)))return { outcome:'missing_attribute' as const };
  const duration=service.durationMinutes??service.duration_minutes??service.duration;
- if(attributes.includes('duration')&&(!Number.isFinite(duration)||duration<=0))return null;
- return attributes;
+ if(attributes.includes('duration')&&(!Number.isFinite(duration)||duration<=0))return { outcome:'missing_attribute' as const };
+ return { outcome:'matched' as const, service, attributes };
+}
+
+function configuredServiceAttributes(question:string,businessId:number,services:unknown,forAuthority=false){
+ const result=matchConfiguredServiceRequest(question,businessId,services,forAuthority);
+ return result?.outcome==='matched' ? result.attributes : null;
 }
 
 export function hasConfiguredServiceAttributeAuthority(question: string, businessId: number, services: unknown): boolean {

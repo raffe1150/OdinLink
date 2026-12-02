@@ -1,3 +1,4 @@
+import { configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
 import { knowledgeCycleTimeoutMs, knowledgeDatabaseRead, knowledgeOperation, knowledgeOperationSignal } from './knowledge-operation';
 import { durableTiming, emitDurableTiming, timeDurableWork } from './durable-knowledge-trace';
 import { preflightRejected } from './knowledge-preflight-diagnostic';
@@ -77,7 +78,7 @@ export class NativeKnowledgeRuntime {
     const provider={canonicalConversationKey:async(task:KnowledgeTask)=>this.bindings.canonicalKey(task.scope),
       eligible:async(task:KnowledgeTask)=>nativeProviderEligible(this.bindings,task,fetcher,knowledgeOperationSignal())};
     const authority=options.sources?createKnowledgeAuthority(db,options.sources,provider):createDatabaseKnowledgeAuthority(db,provider);
-    this.repository=new SupabaseOrderedKnowledgeRepository(db,s=>this.bindings.canonicalKey(s),authority);
+    this.repository=new SupabaseOrderedKnowledgeRepository(db,s=>this.bindings.canonicalKey(s),authority,true);
     const waitingControls=()=>{const c=(options.waiting||smartWaitingControls)();return {...c,enabled:c.enabled&&options.controls().processing&&options.controls().delivery&&!this.stopped};};
     const progress=new NativeKnowledgeProgressAuthority({db,secret:options.secret,enabled:()=>waitingControls().enabled,
       connections:options.connections,fetcher});
@@ -103,7 +104,7 @@ export class NativeKnowledgeRuntime {
       resolve:async task=>{const r=await this.bindings.resolve(task.scope);return r?{recipient:r.binding.recipient,channel:task.scope.channel,providerAccount:task.scope.providerAccount,
         businessId:task.scope.businessId,conversationId:task.scope.conversationId,taskId:task.id}:null;},
       eligible:async(task,target)=>matches(task,target) && (await this.bindings.resolve(task.scope))?.binding.recipient===target.recipient,
-      send:async(target,text,signal)=>{
+      send:async(target,text,signal,token)=>{
         const noSend={kind:'DEFINITIVELY_UNSENT' as const,retryable:false};const scope=targetScope(target);
         if(!scope || signal.aborted || !options.controls().delivery || this.stopped)return noSend;
         const task=await this.repository.get(scope,target.taskId!);if(!task || !matches(task,target) || task.result?.text!==text)return noSend;
@@ -121,6 +122,10 @@ export class NativeKnowledgeRuntime {
           JSON.stringify(after.connection.grantedScopes)!==JSON.stringify(before.connection.grantedScopes) || after.connection.providerConnectionId!==before.connection.providerConnectionId ||
           after.binding.recipient!==target.recipient || !await knowledgeTurnCurrent(db,task,provider) || signal.aborted ||
           Date.now()>=task.expiresAt || !options.controls().delivery || this.stopped)return noSend;
+        if(task.result.protocol===configuredResultProtocol) {
+          if(!token || !task.resultDigest || !await this.repository.consumeConfiguredDispatch(scope,token,task.id,task.resultDigest)
+            || signal.aborted || this.stopped || !options.controls().delivery)return noSend;
+        }
         this.event({stage:'native_send_attempt',turnId:task.turnId,channel:task.scope.channel});
         const timing = { turnId: task.turnId, acceptedAt: task.acceptedAt, channel: task.scope.channel };
         const started = Date.now();
@@ -200,7 +205,7 @@ export class NativeKnowledgeRuntime {
       .slice(-4).map(h=>({role:h.role as 'user'|'assistant',content:h.content.slice(0,1200)})));
     const sequence=admission.result.acceptance?.identity.sequence;
     if(!sequence || sequence<2)return keep(foreground);
-    const s=admission.scope;const {data:tasks,error}=await knowledgeDatabaseRead(this.options.db.from('odin_tasks').select('id,payload,knowledge_result')
+    const s=admission.scope;const {data:tasks,error}=await knowledgeDatabaseRead(this.options.db.from('odin_tasks').select('id,payload,knowledge_result,knowledge_result_digest,knowledge_turn_id')
       .eq('business_id',s.businessId).eq('conversation_id',s.conversationId).eq('knowledge_channel',s.channel).eq('knowledge_account',s.providerAccount)
       .eq('knowledge_sequence',sequence-1).eq('knowledge_state','FINALIZED').limit(1));
     if(error)throw new Error('knowledge_history_read_failed');const previous=tasks?.[0];
@@ -208,8 +213,22 @@ export class NativeKnowledgeRuntime {
     const {data:out,error:outError}=await knowledgeDatabaseRead(this.options.db.from('odin_outbox').select('artifact').eq('business_id',s.businessId).eq('conversation_id',s.conversationId)
       .eq('knowledge_task_id',previous.id).eq('knowledge_kind','final').eq('knowledge_state','SENT').limit(1));
     if(outError)throw new Error('knowledge_history_read_failed');
-    const answer=previous.knowledge_result?.text;const question=previous.payload?.question;
-    if(typeof answer!=='string'||typeof question!=='string'||out?.[0]?.artifact?.text!==answer)return keep(foreground);
+    const raw=previous.knowledge_result;
+    const dropPriorAnswer=()=>keep(foreground.filter(item=>item.role!=='assistant' || item.content!==raw?.text));
+    let decoded;
+    try {
+      decoded=readStoredKnowledgeResult(raw);
+      if(envelopeDigest(decoded)!==previous.knowledge_result_digest)return dropPriorAnswer();
+    } catch { return dropPriorAnswer(); }
+    const answer=decoded.text;const question=previous.payload?.question;
+    if(typeof question!=='string'||out?.[0]?.artifact?.text!==answer)return dropPriorAnswer();
+    if(decoded.protocol===configuredResultProtocol) {
+      const { data, error: authorityError }=await knowledgeDatabaseRead(this.options.db.rpc('odin_configured_result_current_v1',{
+        p_business:s.businessId,p_conversation:s.conversationId,p_task:previous.id,p_channel:s.channel,
+        p_account:s.providerAccount,p_digest:previous.knowledge_result_digest,p_history:true,
+      }));
+      if(authorityError || data!==true)return dropPriorAnswer();
+    }
     if(foreground.slice(-2).some(h=>h.role==='assistant'&&h.content===answer))return keep(foreground);
     return keep([...foreground,{role:'user',content:question},{role:'assistant',content:answer}]);
   }

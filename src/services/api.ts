@@ -1,3 +1,4 @@
+import { bindDashboardService, type Selector, type StoredService } from '../business/stable-service-settings';
 import type {
   Booking,
   BookingPage,
@@ -196,7 +197,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(toBackendBusinessPayload(payload)),
     }).then(normalizeBusiness),
-  updateBusiness: (businessId: string, payload: Partial<Business>) =>
+  updateBusiness: (businessId: string, payload: Partial<Business> & { removedServices?: readonly Selector[] }) =>
     request<Business>(`/api/businesses/${businessId}`, {
       method: 'PUT',
       body: JSON.stringify(toBackendBusinessPayload(payload)),
@@ -537,6 +538,8 @@ export function normalizeBusiness(row: unknown): Business {
       item.custom_system_prompt || item.system_prompt || item.systemPrompt || item.prompt,
     ),
     toneConfig: normalizeBusinessToneConfig(item.ai_tone_config || item.toneConfig || item.tone_config),
+    catalogGeneration: Number.isSafeInteger(Number(item.authority_catalog_generation)) && Number(item.authority_catalog_generation) > 0
+      ? Number(item.authority_catalog_generation) : undefined,
     services: Array.isArray(item.services)
       ? item.services
           .filter(
@@ -545,25 +548,34 @@ export function normalizeBusiness(row: unknown): Business {
               typeof service === 'object' &&
               !Array.isArray(service),
           )
-          .map((service) => ({
-            name: stringValue(service.name).trim(),
-            durationMinutes: Number(
-              service.durationMinutes ?? service.duration_minutes ?? 0,
-            ),
-            price:
-              service.price === null ||
-              service.price === undefined ||
-              service.price === ''
-                ? null
-                : Number(service.price),
-            currency: stringValue(service.currency || 'SEK')
-              .trim()
-              .toUpperCase(),
-            active:
-              service.active === undefined
-                ? true
-                : Boolean(service.active),
-          }))
+          .map((service) => {
+            const normalized = {
+              name: stringValue(service.name).trim(),
+              durationMinutes: Number(
+                service.durationMinutes ?? service.duration_minutes ?? 0,
+              ),
+              price:
+                service.price === null ||
+                service.price === undefined ||
+                service.price === ''
+                  ? null
+                  : Number(service.price),
+              currency: stringValue(service.currency || 'SEK')
+                .trim()
+                .toUpperCase(),
+              active:
+                service.active === undefined
+                  ? true
+                  : Boolean(service.active),
+            };
+            // A malformed legacy ID must not take the entire business dashboard offline.
+            // Reconciliation on the server will still reject edits to that record.
+            try {
+              return bindDashboardService(service as StoredService, normalized);
+            } catch {
+              return normalized;
+            }
+          })
           .filter(
             (service) =>
               Boolean(service.name) &&
@@ -596,13 +608,17 @@ export function normalizeBusiness(row: unknown): Business {
   };
 }
 
-export function toBackendBusinessPayload(payload: Partial<Business>): Record<string, unknown> {
+export function toBackendBusinessPayload(payload: Partial<Business> & { removedServices?: readonly Selector[] }): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   setAliases(out, ['businessName', 'business_name', 'name'], payload.name);
   setAliases(out, ['businessType', 'business_type', 'industry'], payload.industry);
   setAliases(out, ['timezone', 'time_zone'], payload.timezone);
   setAliases(out, ['workingHours', 'working_hours'], payload.workingHours);
   setAliases(out, ['services'], payload.services);
+  if (payload.services !== undefined) {
+    setAliases(out, ['catalogGeneration'], payload.catalogGeneration);
+    setAliases(out, ['removedServices'], payload.removedServices);
+  }
   setAliases(out, ['language', 'default_language'], payload.language);
   setAliases(out, ['plan', 'subscription_plan'], payload.plan);
   setAliases(out, ['systemPrompt', 'custom_system_prompt', 'system_prompt'], payload.systemPrompt);

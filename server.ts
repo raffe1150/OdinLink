@@ -1,3 +1,4 @@
+import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
 import { isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
 import { classifyKnowledgeFallback, contextualKnowledgeFallback, previousAssistantReply } from './src/ai/knowledge-fallback';
 import { knowledgePresentationConfig, presentVerifiedManifest, PRESENTATION_SCHEMA } from './src/ai/knowledge-presentation';
@@ -13,6 +14,7 @@ import {hierarchicalSearchEnabled} from './src/knowledge/hierarchical-search';
 import { installConfiguredKnowledgeBudgetOwner, refreshConfiguredKnowledgeBudgetOwner, knowledgeBudgetOwnerRefreshMs } from './src/ai/durable-knowledge-budget-owner';
 import { accuracyFirstEnabled, ACCURACY_FIRST_POLICY, accuracyFirstExtractionAllowance, continuityTestPlanningAllowance, durableExtendedExtractionAllowance, durableStageCapMs, nativeKnowledgeTiming, runAccuracyFirstNative, abortKnowledgeWork, runDetachedKnowledgeShadow } from './src/ai/knowledge-timing-policy';
 import { directServiceInformationPlan, hasConfiguredServiceAttributeAuthority } from './src/ai/direct-service-planning';
+import { observeAuthorityShadow, type AuthorityShadowDiagnostic } from './src/ai/obligation-authority-shadow';
 import { selectCandidateRetrievalPolicy, type CandidateFallback, type RetrievalObservation } from './src/knowledge/candidate-retrieval';
 import { directMixedSourceInformationPlan, mixedSourceInformationQuestion } from './src/ai/mixed-source-planning';
 import { SOURCE_LANGUAGE_QUERY_INSTRUCTION, SOURCE_LANGUAGE_QUERY_SCHEMA, parseSourceLanguageQuery } from './src/ai/source-language-query';
@@ -350,6 +352,7 @@ const DASHBOARD_BUSINESS_COLUMNS = [
   'language',
   'working_hours',
   'services',
+  'authority_catalog_generation',
   'custom_system_prompt',
   'ai_tone_config',
   'google_calendar_id',
@@ -5678,7 +5681,7 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
         const tenantConfig=normalizeBusinessConfig(data);
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
-          configuredPolicyAuthority:t=>configuredPolicyQuestion(t.input.question,tenantConfig)||configuredPolicyQuestion(t.input.interpretation||'',tenantConfig),
+          configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
           diagnostic:event=>runOptionalDiagnostic(()=>console.info('[ReferenceKnowledge]',JSON.stringify(event)))});
         if(reference.admitted) return reference.result;
       }
@@ -5947,6 +5950,15 @@ function configuredPolicyQuestion(question: string, businessConfig: any): boolea
     businessInformationTopics(q).some(topic => topic === 'hours' || topic === 'prices') ||
     hasConfiguredServiceAttributeAuthority(q, Number(getBusinessIdFromConfig(businessConfig)), businessConfig?.services);
 }
+function referenceConfiguredPolicyDecision(task: Parameters<NonNullable<ReferenceExecutorDeps['configuredPolicyAuthority']>>[0],
+  config: any, scope = process.env.ODINLINK_KNOWLEDGE_AUTHORITY_SHADOW_OWNER_CONVERSATION,
+  emit: (event: AuthorityShadowDiagnostic) => unknown = event => console.info('[ObligationAuthorityShadow]', JSON.stringify(event))) {
+  const veto = configuredPolicyQuestion(task.input.question, config) || configuredPolicyQuestion(task.input.interpretation || '', config);
+  if (scope) runOptionalDiagnostic(() => observeAuthorityShadow(task, Number(config.id), config.services, veto,
+    scope, isExistingAppointmentLookupIntent, emit));
+  return veto;
+}
+
 /** One read-only admission contract for native timing and Knowledge budgeting. */
 function verifiedKnowledgeInformationRequest(question:string,businessConfig:any,nativeChannel=knowledgeTurnScope.getStore()?.nativeChannel):boolean {
   const semantic = semanticKnowledgeOverride(question);
@@ -37225,15 +37237,42 @@ app.put('/api/businesses/:id', requireAuth, requireBusinessPermission('settings.
       });
     }
 
-    const { data, error } = await supabase
-      .from('businesses')
-      .update(payload)
-      .eq('id', businessId)
-      .select(DASHBOARD_BUSINESS_COLUMNS)
-      .maybeSingle();
+    const hasCatalog = Object.prototype.hasOwnProperty.call(payload, 'services');
+    let expectedGeneration: number | undefined;
+    if (hasCatalog) {
+      const current = await supabase.from('businesses').select('services,authority_catalog_generation')
+        .eq('id', businessId).maybeSingle();
+      if (current.error) throw current.error;
+      if (!current.data) return res.status(404).json({ success: false, message: 'Business not found.' });
+      expectedGeneration = Number(current.data.authority_catalog_generation);
+      if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1) throw Error('missing_service_catalog_generation');
+      if (body.catalogGeneration !== undefined && body.catalogGeneration !== expectedGeneration) {
+        return res.status(409).json({ success: false, error: 'service_catalog_conflict', message: 'Services changed. Reload settings before saving again.' });
+      }
+      payload.services = reconcileServiceSettings(businessId, current.data.services ?? [], body.services,
+        payload.services as EditableService[], readServiceRemovals(body.removedServices), crypto.randomUUID);
+    }
+    let saved;
+    if (expectedGeneration !== undefined) {
+      const save = await supabase.rpc('odin_save_service_catalog_v1', {
+        p_business: businessId, p_expected_generation: expectedGeneration, p_settings: payload,
+      });
+      if (save.error) throw save.error;
+      if (save.data !== true) {
+        return res.status(409).json({ success: false, error: 'service_catalog_conflict', message: 'Services changed. Reload settings before saving again.' });
+      }
+      saved = await supabase.from('businesses').select(DASHBOARD_BUSINESS_COLUMNS).eq('id', businessId).maybeSingle();
+    } else {
+      saved = await supabase.from('businesses').update(payload).eq('id', businessId)
+        .select(DASHBOARD_BUSINESS_COLUMNS).maybeSingle();
+    }
+    const { data, error } = saved;
 
     if (error) throw error;
 
+    if (!data && hasCatalog) {
+      return res.status(409).json({ success: false, error: 'service_catalog_conflict', message: 'Services changed. Reload settings before saving again.' });
+    }
     if (!data) {
       return res.status(404).json({
         success: false,
@@ -37282,9 +37321,9 @@ app.put('/api/businesses/:id', requireAuth, requireBusinessPermission('settings.
       return res.status(503).json({ success: false, error: 'service_catalog_paused',
         message: 'Service catalog changes are temporarily paused. Retry after the settings upgrade.' });
     }
-    if (err?.code === 'PT409') {
-      return res.status(409).json({ success: false, error: 'service_catalog_writer_outdated',
-        message: 'Service catalog changes require the current settings API. Reload before saving.' });
+    if (err instanceof ServiceSettingsError) {
+      return res.status(409).json({ success: false, error: 'service_catalog_identity',
+        message: 'A service could not be matched to the current catalog. Reload settings and review your changes.' });
     }
     if (/^(toneConfig|tonePreset|responseLength|emojiUsage|formality|customToneInstructions)/.test(String(err?.message || ''))) {
       console.warn('[BusinessToneUpdate]', {
@@ -38282,6 +38321,11 @@ export const priority1hUnifiedEngineTestBoundary = {
     if(process.env.NODE_ENV!=='test')throw new Error('Test-only');
     const t=normalizeConversationText(text);
     return decision ? semanticRouteScope.run({text:t,decision},()=>semanticEvidenceFirstEligible(t,config)) : semanticEvidenceFirstEligible(t,config);
+  },
+  referenceConfiguredPolicyDecisionForTest(task: Parameters<typeof referenceConfiguredPolicyDecision>[0], config: any,
+    scope: string | undefined, emit: (event: AuthorityShadowDiagnostic) => unknown) {
+    if(process.env.NODE_ENV!=='test')throw new Error('Test-only');
+    return referenceConfiguredPolicyDecision(task,config,scope ?? '',emit);
   },
   configuredPolicyQuestionForTest(text:string,config:any) {
     if(process.env.NODE_ENV!=='test')throw new Error('Test-only');

@@ -20,6 +20,8 @@ export type IntegrationStatus =
   | 'error';
 
 export interface BusinessService {
+  id?: string;
+  legacyName?: string;
   name: string;
   durationMinutes: number;
   price: number | null;
@@ -28,6 +30,7 @@ export interface BusinessService {
 }
 
 export interface Business {
+  catalogGeneration?: number;
   id: string;
   name: string;
   industry?: string;

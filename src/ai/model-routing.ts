@@ -86,7 +86,7 @@ export class DefaultModelConfigurationError extends Error {
  * healthy instance keeps serving) instead of guessing a model. */
 export function assertDefaultModelConfiguration(env: NodeJS.ProcessEnv = process.env): DefaultModelConfiguration {
   const result = readDefaultModelConfiguration(env);
-  if (!result.ok) throw new DefaultModelConfigurationError(result.errors);
+  if (result.ok === false) throw new DefaultModelConfigurationError(result.errors);
   return result.config;
 }
 
@@ -120,7 +120,7 @@ export function routeDefaultModel(stage: ModelStage = 'general', financialPermit
   // Reservation-bound stages are explicit-model only: never a silent default.
   if (RESERVATION_REQUIRED_STAGES.has(stage)) throw new Error('reserved_stage_requires_explicit_model');
   const result = readDefaultModelConfiguration(env);
-  if (!result.ok) throw new DefaultModelConfigurationError(result.errors);
+  if (result.ok === false) throw new DefaultModelConfigurationError(result.errors);
   const selected = result.config.model;
   if (FINANCIALLY_CONTROLLED_STAGES.has(stage) && !financialPermit &&
       MODEL_CATALOG[selected]?.knowledgeFinancialControl === 'knowledge-budget-owner')
@@ -145,7 +145,7 @@ export function modelDescriptor(id: string): ModelDescriptor | undefined {
 /** Content-free startup summary. */
 export function describeDefaultModel(env: NodeJS.ProcessEnv = process.env) {
   const result = readDefaultModelConfiguration(env);
-  return result.ok
+  return result.ok === true
     ? Object.freeze({ status: 'ok' as const, model: result.config.model, source: result.config.source, managedKnowledge: managedKnowledgeDefault(env) })
     : Object.freeze({ status: 'invalid' as const, errors: result.errors });
 }

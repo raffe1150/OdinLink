@@ -44,18 +44,29 @@ export class DisposableSourceIndexDatabase {
     },
     from: (table: string) => {
       assert.ok(['knowledge_sources','knowledge_source_index_state','knowledge_documents','knowledge_document_cleanup'].includes(table));
-      let fields = '*', filters: string[] = [], ordering = '', limit = 100, single = false, signal: AbortSignal | undefined;
+      let fields = '*', filters: string[] = [], ordering = '', limit = 100, single = false, exactCount = false, signal: AbortSignal | undefined;
       const q: any = {
-        select: (s: string) => { fields = s === '*' ? '*' : s.split(',').map(ident).join(','); return q; },
+        select: (s: string, options?: { count?: 'exact' }) => {
+          fields = s === '*' ? '*' : s.split(',').map(ident).join(',');
+          exactCount = options?.count === 'exact';
+          return q;
+        },
         eq: (key: string, value: any) => { filters.push(ident(key) + '=' + indexSqlLiteral(value)); return q; },
+        neq: (key: string, value: unknown) => { filters.push(ident(key) + '<>' + indexSqlLiteral(value)); return q; },
         gt: (key: string, value: any) => { filters.push(ident(key) + '>' + indexSqlLiteral(value)); return q; },
         order: (key: string) => { ordering = ' ORDER BY ' + ident(key); return q; },
         limit: (n: number) => { assert.ok(Number.isSafeInteger(n) && n <= 100); limit = n; return q; },
         maybeSingle: () => { single = true; return q; },
         abortSignal: (s: AbortSignal) => { signal = s; return q; },
-        then: (resolve: any, reject: any) => this.query("SELECT coalesce(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (SELECT " + fields + ' FROM public.' + ident(table) +
-          (filters.length ? ' WHERE ' + filters.join(' AND ') : '') + ordering + ' LIMIT ' + limit + ') x;', signal)
-          .then(data => ({ data: single ? data[0] ?? null : data, error: null }), error => ({ data: null, error: { message: String(error.message) } })).then(resolve, reject),
+        then: (resolve: any, reject: any) => {
+          const selected = ' FROM public.' + ident(table) + (filters.length ? ' WHERE ' + filters.join(' AND ') : '');
+          const page = "(SELECT coalesce(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (SELECT " +
+            fields + selected + ordering + ' LIMIT ' + limit + ') x)';
+          const count = exactCount ? '(SELECT count(*)' + selected + ')' : 'NULL';
+          return this.query("SELECT jsonb_build_object('data'," + page + ",'count'," + count + ');', signal)
+            .then(({ data, count }) => ({ data: single ? data[0] ?? null : data, count, error: null }),
+              error => ({ data: null, error: { message: String(error.message) } })).then(resolve, reject);
+        },
       }; return q;
     },
   };

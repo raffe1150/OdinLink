@@ -1,0 +1,1 @@
+{"pricingPerMillion":{"gpt-5.6-luna":{"input":0.2,"cacheRead":0.02,"cacheWrite30m":0.25,"output":1.2},"gpt-6.1-sol":{"input":2,"cacheRead":0.1,"cacheWrite30m":2.5,"output":10},"text-embedding-3-small":{"input":0.02}},"perStageRequestCeilingsUsd":{"language":0.02,"embedding":0.002,"extraction":0.02,"verification":0.2}}

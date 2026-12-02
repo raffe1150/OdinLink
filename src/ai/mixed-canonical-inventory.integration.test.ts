@@ -321,7 +321,7 @@ async function replay(t: TestContext, channel: IncidentChannel,
               }))) },
           }) };
         };
-        if (!request.knowledgeExecution) return respond();
+        if (!request.knowledgeExecution) return { ...await respond(), functionCalls: [] };
         const { response, usage } = await executeKnowledgeGeneration(request, {
           model: 'gpt-6.1-sol',
           reasoning: { effort: 'low' },
@@ -335,7 +335,7 @@ async function replay(t: TestContext, channel: IncidentChannel,
           usage: { input_tokens: 200, output_tokens: 100, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 } },
         }));
         if (failure === 'short_budget') now += 18_000;
-        return { text: response.text, knowledgeUsage: usage };
+        return { text: response.text, functionCalls: [], knowledgeUsage: usage };
       } catch (error) {
         const expectedDenial = failure === 'owner_denied' && /reservation_denied/u.test(String(error));
         const expectedTimeout = failure === 'provider_timeout' && error instanceof AiReliabilityError;

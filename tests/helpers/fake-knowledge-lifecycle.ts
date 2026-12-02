@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import {
-  boundedInteger, captureInput, captureVerified, requireId, requireProviderId, resultDigest, scopeKey, snapshot, validateScope,
+  boundedInteger, captureInput, captureVerified, requireId, requireProviderId, resultDigest, safeUnavailableKnowledge, scopeKey, snapshot, validateScope,
   type Acceptance, type Checkpoint, type DeliveryOutcome, type DeliveryToken, type KnowledgeAuthority,
   type KnowledgeDelivery, type KnowledgeInput, type KnowledgeLifecycleRepository, type KnowledgeScope,
   type KnowledgeTask, type TaskToken, type TurnIdentity, type VerifiedKnowledge,
 } from '../../src/p2/knowledge-lifecycle';
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-type Task = Mutable<KnowledgeTask>;
+type Task = Omit<Mutable<KnowledgeTask>, 'result'> & {
+  result: VerifiedKnowledge | null;
+  withdrawnResult?: Readonly<{ result: VerifiedKnowledge; digest: string }>;
+};
 type Delivery = Mutable<KnowledgeDelivery>;
 type Rows = {
   tasks: Map<string, Task>; deliveries: Map<string, Delivery>;
@@ -31,17 +34,46 @@ export class FakeKnowledgeDatabase {
   }
 }
 
-export class FakeKnowledgeLifecycle implements KnowledgeLifecycleRepository {
-  constructor(readonly database: FakeKnowledgeDatabase, private readonly clock: () => number,
-    private readonly authority: KnowledgeAuthority) {}
+/** Optional policy for isolated result-envelope and commit-race experiments. */
+export type FakeResultPolicy = {
+  capture(result: VerifiedKnowledge): VerifiedKnowledge;
+  digest(result: VerifiedKnowledge): string;
+  canWithdraw(task: KnowledgeTask): boolean;
+  commitCurrent(task: KnowledgeTask, phase: 'accept_result' | 'finalize' | 'send'): boolean;
+};
 
-  private async tx<T>(work: (rows: Rows) => T | Promise<T>): Promise<T> {
+export class FakeKnowledgeLifecycle implements KnowledgeLifecycleRepository {
+  readonly withdrawFinal?: KnowledgeLifecycleRepository['withdrawFinal'];
+  constructor(readonly database: FakeKnowledgeDatabase, private readonly clock: () => number,
+    private readonly authority: KnowledgeAuthority, private readonly policy?: FakeResultPolicy) {
+    if (policy) this.withdrawFinal = (scope, taskId, deliveryId) => this.tx(rows => {
+      const t = this.task(rows, scope, taskId), d = rows.deliveries.get(deliveryId);
+      if (!t || !d || d.taskId !== t.id || d.kind !== 'final') return null;
+      this.refresh(rows, t);
+      if (t.state !== 'FINALIZED' || !['PENDING', 'FAILED'].includes(d.state) || d.attempts >= d.maxAttempts ||
+          d.text !== t.result?.text || t.withdrawnResult ||
+          !policy.canWithdraw(t)) return null;
+      this.replaceWithUnavailable(t);
+      d.text = t.result!.text;
+      return t;
+    });
+  }
+
+  private replaceWithUnavailable(task: Task) {
+    task.withdrawnResult = { result: task.result!, digest: task.resultDigest! };
+    task.result = safeUnavailableKnowledge(task.input.language);
+    task.resultDigest = resultDigest(task.result);
+    task.revision++;
+  }
+
+  private async tx<T>(work: (rows: Rows) => T | Promise<T>, commit?: (rows: Rows) => boolean, rejected?: T): Promise<T> {
     const previous = this.database.tail; let release!: () => void;
     this.database.tail = new Promise<void>(resolve => { release = resolve; });
     await previous;
     try {
       const rows = structuredClone(this.database.rows), result = await work(rows);
       if (this.database.failNextCommit) { this.database.failNextCommit = false; throw new Error('injected_transaction_failure'); }
+      if (commit && !commit(rows)) return snapshot(rejected as T);
       this.database.rows = rows;
       return snapshot(result);
     } finally { release(); }
@@ -148,9 +180,11 @@ export class FakeKnowledgeLifecycle implements KnowledgeLifecycleRepository {
       t.checkpoint = checkpoint; t.revision++; return true; });
   }
   async verified(scope: KnowledgeScope, token: TaskToken, result: VerifiedKnowledge) {
-    const captured = captureVerified(result);
+    const captured = this.policy ? this.policy.capture(result) : captureVerified(result);
     return this.tx(rows => { const t = this.owns(rows, scope, token); if (!t || t.state !== 'RUNNING') return false;
-      t.result = captured; t.resultDigest = resultDigest(captured); t.state = 'VERIFIED'; t.revision++; return true; });
+      t.result = captured; t.resultDigest = this.policy ? this.policy.digest(captured) : resultDigest(captured);
+      t.state = 'VERIFIED'; t.revision++; return true;
+    }, rows => this.commitCurrent(rows, token.taskId, 'accept_result'), false);
   }
   async fail(scope: KnowledgeScope, token: TaskToken) {
     return this.tx(rows => { const t = this.owns(rows, scope, token); if (!t) return false;
@@ -166,14 +200,24 @@ export class FakeKnowledgeLifecycle implements KnowledgeLifecycleRepository {
   async finalize(scope: KnowledgeScope, token: TaskToken) {
     return this.tx(async rows => {
       const t = this.owns(rows, scope, token);
-      if (!t || t.state !== 'VERIFIED' || !t.result || t.resultDigest !== resultDigest(t.result)) return null;
-      if (!await this.authority(snapshot(t), 'finalize') || !this.owns(rows, scope, token)) return null;
+      if (!t || t.state !== 'VERIFIED' || !t.result ||
+          t.resultDigest !== (this.policy ? this.policy.digest(t.result) : resultDigest(t.result))) return null;
+      if (!await this.authority(snapshot(t), 'finalize')) {
+        if (t.withdrawnResult || !this.policy?.canWithdraw(t)) return null;
+        this.replaceWithUnavailable(t);
+        if (!await this.authority(snapshot(t), 'finalize')) return null;
+      }
+      if (!this.owns(rows, scope, token)) return null;
       const delivery = this.delivery(rows, t, 'final', t.result.text);
       t.state = 'FINALIZED'; t.lease = null; t.revision++;
       // Final always wins over waiting text that has not been dispatched.
       for (const d of rows.deliveries.values()) if (d.taskId === t.id && d.kind === 'progress' && ['PENDING', 'FAILED'].includes(d.state)) d.state = 'SUPERSEDED';
       return delivery;
-    });
+    }, rows => this.commitCurrent(rows, token.taskId, 'finalize'), null);
+  }
+  private commitCurrent(rows: Rows, taskId: string, phase: Parameters<FakeResultPolicy['commitCurrent']>[1]) {
+    const task = rows.tasks.get(taskId);
+    return !task?.result || !this.policy || this.policy.commitCurrent(task, phase);
   }
   async enqueueProgress(scope: KnowledgeScope, id: string, text: string) {
     if (typeof text !== 'string' || !text.trim() || text.length > 240) throw new Error('knowledge_invalid_progress');
@@ -194,7 +238,7 @@ export class FakeKnowledgeLifecycle implements KnowledgeLifecycleRepository {
       d.fence++; d.attempts++; d.state = 'SENDING';
       d.lease = { owner, fence: d.fence, until: Math.min(this.clock() + leaseMs, t.expiresAt) };
       return d;
-    });
+    }, rows => this.commitCurrent(rows, rows.deliveries.get(id)?.taskId ?? '', 'send'), null);
   }
   async settleDelivery(scope: KnowledgeScope, token: DeliveryToken, outcome: DeliveryOutcome) {
     if (!['API_ACCEPTED', 'DEFINITIVELY_UNSENT', 'AMBIGUOUS'].includes(outcome.kind)) throw new Error('knowledge_invalid_delivery_outcome');

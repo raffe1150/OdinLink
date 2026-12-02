@@ -123,7 +123,14 @@ test('source index exact revision and final SDK request hash, one batch, shared 
  p.db.sql(`update ai_money.trial_cases set enabled=false;insert into ai_money.trial_cases(trial_id,id,kind,enabled,human_approval_ref,source_id,source_revision,source_request_sha256,stage_caps)
  values('local-test','index','source_index',true,'OFFLINE_SYNTHETIC_NOT_APPROVED',${lit(row.id)},${lit(row.revision)},${lit(trialSha(JSON.stringify(body)))},'{"source_index":100000}');`);
  t.mock.method(Embeddings.prototype,'create',async(wire,options)=>{assert.deepEqual(wire,body);assert.equal(options?.maxRetries,0);assert.equal(options?.headers?.['OpenAI-Project'],'proj_trial_local');assert.equal(p.db.sql("select count(*) from ai_money.reservations where state='held';"),'1');return {...embRaw,data:[{index:0,embedding:Array(768).fill(.1)}]};});
- await runControlledSourceIndex('index',async()=>{const vectors=await embedWithOpenAi(body.input);assert.equal(vectors.length,1);assert.equal(vectors[0].dimensions,768);await assert.rejects(embedWithOpenAi(body.input));});
+ const previousKey=process.env.OPENAI_API_KEY;
+ process.env.OPENAI_API_KEY='synthetic-offline-only';
+ try{
+  await runControlledSourceIndex('index',async()=>{const vectors=await embedWithOpenAi(body.input);assert.equal(vectors.length,1);assert.equal(vectors[0].dimensions,768);await assert.rejects(embedWithOpenAi(body.input));});
+ }finally{
+  if(previousKey===undefined)delete process.env.OPENAI_API_KEY;
+  else process.env.OPENAI_API_KEY=previousKey;
+ }
  assert.equal(p.db.sql('select stage from ai_money.reservations;'),'source_index');assert.equal(p.db.sql('select actual_nano_usd from ai_money.reservations;'),'200');
  await assert.rejects(runControlledSourceIndex('index',async()=>true));
 });

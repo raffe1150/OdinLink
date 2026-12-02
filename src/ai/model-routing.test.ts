@@ -7,7 +7,7 @@ import { readStructuredUnderstandingConfiguration } from './understanding/config
 const SOL = 'gpt-6.1-sol', LUNA = 'gpt-5.6-luna';
 const SOL_DEFAULT = { ODINLINK_AI_DEFAULT_MODEL: SOL };
 const METERED: ModelStage[] = ['knowledge_extraction', 'knowledge_re_extraction', 'knowledge_verification'];
-const errors = (env: NodeJS.ProcessEnv) => { const r = readDefaultModelConfiguration(env); return r.ok ? [] : [...r.errors]; };
+const errors = (env: NodeJS.ProcessEnv) => { const r = readDefaultModelConfiguration(env); return r.ok === true ? [] : [...r.errors]; };
 
 test('unset: exactly the previous resolver (OPENAI_MODEL, else Luna); nothing managed', () => {
   for (const stage of ['general', ...METERED] as ModelStage[]) assert.deepEqual(routeDefaultModel(stage, false, {}), { model: LUNA, stage, selected: LUNA });

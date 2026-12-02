@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { ConfiguredResult } from './configured-result-envelope';
 
 /** An inactive persistence contract. No runner, provider, Booking or transport imports. */
 export const KNOWLEDGE_LIFECYCLE_VERSION = 1;
@@ -42,7 +43,7 @@ export type KnowledgeTask = Readonly<{
   state: ProcessingState; revision: number; fence: number; lease: Lease | null;
   runAttempts: number; maxRunAttempts: number; modelAttempts: number; maxModelAttempts: number;
   publicationV2?: boolean; finalOnly?: boolean;
-  checkpoint: Checkpoint | null; result: VerifiedKnowledge | null; resultDigest: string | null;
+  checkpoint: Checkpoint | null; result: VerifiedKnowledge | ConfiguredResult | null; resultDigest: string | null;
 }>;
 export type KnowledgeDelivery = Readonly<{
   id: string; taskId: string; kind: 'final' | 'progress'; key: string; text: string;

@@ -1,3 +1,4 @@
+import { configuredResultBound, configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
 import { knowledgeDatabaseRead } from './knowledge-operation';
 import {
   boundedInteger, captureInput, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, requireProviderId, snapshot, validateScope,
@@ -25,7 +26,8 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
   protected readonly lifecycleV2:boolean=false;
   constructor(protected readonly db: KnowledgeDatabase,
     protected readonly canonicalKey: (scope: KnowledgeScope) => Promise<string>,
-    private readonly authority: KnowledgeAuthority) {}
+    private readonly authority: KnowledgeAuthority,
+    private readonly authorityReaders = false) {}
 
   protected async result(operation: PromiseLike<any>): Promise<any> {
     const { data, error } = await knowledgeDatabaseRead(operation);
@@ -50,6 +52,17 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
       .eq('business_id', s.businessId).eq('conversation_id', s.conversationId).eq('channel', s.channel)
       .eq('provider_scope', s.providerAccount).eq('id', row.knowledge_inbox_id).maybeSingle());
     if (!inbox) throw new Error('knowledge_database_ingress_missing');
+    const binding = { scope: s, turnId: row.knowledge_turn_id, eventId: inbox.provider_event_id, sequence: Number(row.knowledge_sequence) };
+    let stored: KnowledgeTask['result'] = null;
+    if (row.knowledge_result) {
+      try {
+        stored = readStoredKnowledgeResult(row.knowledge_result);
+        if (envelopeDigest(stored) !== row.knowledge_result_digest ||
+          (stored.protocol === configuredResultProtocol && !configuredResultBound(stored, binding))) return null;
+      } catch {
+        return null;
+      }
+    }
     return snapshot({ id: row.id, turnId: row.knowledge_turn_id, eventId: inbox.provider_event_id, scope: s,
       sequence: Number(row.knowledge_sequence), acceptedAt: date(row.knowledge_accepted_at), expiresAt: date(row.knowledge_expires_at),
       input: captureInput(row.payload), state: row.knowledge_state, revision: Number(row.task_revision), fence: Number(row.knowledge_fence),
@@ -57,7 +70,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
       runAttempts: row.knowledge_run_attempts, maxRunAttempts: row.knowledge_max_runs,
       modelAttempts: row.knowledge_model_attempts, maxModelAttempts: row.knowledge_max_models,
       ...(row.knowledge_publication_v2 === true ? { publicationV2: true, finalOnly: Number(row.knowledge_fence) > row.knowledge_run_attempts } : {}),
-      checkpoint: row.knowledge_checkpoint, result: row.knowledge_result ? captureVerified(row.knowledge_result) : null,
+      checkpoint: row.knowledge_checkpoint, result: stored,
       resultDigest: row.knowledge_result_digest });
   }
   private delivery(row: any): KnowledgeDelivery | null {
@@ -80,7 +93,9 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
       return null;
     }
     return this.result(this.db.rpc(this.lifecycleV2?'odin_transition_knowledge_v2':'odin_transition_knowledge_v1', { p_business: s.businessId, p_conversation: s.conversationId,
-      p_task: taskId, p_channel: s.channel, p_account: s.providerAccount, p_command: command, p_args: args }));
+      p_task: taskId, p_channel: s.channel, p_account: s.providerAccount, p_command: command,
+      p_args: this.lifecycleV2 && ['claim','recover','finalize','claim_delivery','withdraw_result','native_dispatch'].includes(command)
+        ? { ...args, resultReaderVersion: 1 } : args }));
   }
   private token(t: TaskToken | DeliveryToken) { requireId(t.owner); boundedInteger(t.fence, 1, Number.MAX_SAFE_INTEGER); return { owner: t.owner, fence: t.fence }; }
   private async receipt(s: KnowledgeScope, id: string, phase: 'finalize' | 'send', withdrawResult = false) {
@@ -195,6 +210,12 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
     const authority = await this.receipt(s, taskId, 'send');
     return authority ? this.delivery(await this.transition(s, taskId, 'claim_delivery', { owner, leaseMs, deliveryId: id, authority })) : null;
   }
+  async consumeConfiguredDispatch(s: KnowledgeScope, t: DeliveryToken, taskId: string, digest: string) {
+    uuid(t.deliveryId);
+    return this.lifecycleV2 && Boolean(await this.transition(s, taskId, 'native_dispatch', {
+      ...this.token(t), deliveryId: t.deliveryId, resultDigest: digest,
+    }));
+  }
   async settleDelivery(s: KnowledgeScope, t: DeliveryToken, outcome: DeliveryOutcome) {
     s = snapshot(s);
     if (outcome.kind === 'API_ACCEPTED') requireProviderId(outcome.providerMessageId);
@@ -208,7 +229,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
    * every subsequent claim still checks canonical scope and the database fence. */
   async discoverWork(limit = 16): Promise<readonly { scope: KnowledgeScope; taskId: string }[]> {
     boundedInteger(limit, 1, 100);
-    if(this.lifecycleV2)return snapshot(await this.result(this.db.rpc('odin_discover_knowledge_v2',{p_kind:'work',p_limit:limit})));
+    if(this.lifecycleV2)return snapshot(await this.result(this.db.rpc('odin_discover_knowledge_v2',{p_kind:this.authorityReaders?'authority_work':'work',p_limit:limit})));
     const rows = await this.result(this.db.from('odin_tasks')
       .select('id,business_id,conversation_id,knowledge_channel,knowledge_account')
       .eq('task_type', 'knowledge_async_v1').not('knowledge_turn_id', 'is', null).in('knowledge_state', ['ACCEPTED', 'RUNNING', 'VERIFIED'])
@@ -218,7 +239,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
   }
   async discoverDeliveries(limit = 16): Promise<readonly { scope: KnowledgeScope; taskId: string; deliveryId: string }[]> {
     boundedInteger(limit, 1, 100);
-    if(this.lifecycleV2)return snapshot(await this.result(this.db.rpc('odin_discover_knowledge_v2',{p_kind:'delivery',p_limit:limit})));
+    if(this.lifecycleV2)return snapshot(await this.result(this.db.rpc('odin_discover_knowledge_v2',{p_kind:this.authorityReaders?'authority_delivery':'delivery',p_limit:limit})));
     const rows = await this.result(this.db.from('odin_outbox').select('id,business_id,conversation_id,channel,knowledge_task_id')
       .eq('knowledge_kind', 'final').in('knowledge_state', ['PENDING', 'FAILED', 'SENDING']).order('created_at', { ascending: true }).limit(limit));
     const work: { scope: KnowledgeScope; taskId: string; deliveryId: string }[] = [];

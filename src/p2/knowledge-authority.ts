@@ -1,7 +1,8 @@
+import { configuredResultBound, configuredResultProtocol, envelopeDigest, inventoryRevision } from './configured-result-envelope';
 import { knowledgeDatabaseRead, knowledgeOperation } from './knowledge-operation';
 import { knowledgeSourceRevision, SupabaseKnowledgeStorage, type KnowledgeService } from '../../knowledge';
 import { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, isReservedPin, snapshotRevision } from './reference-snapshot';
-import { captureVerified, resultDigest, safeUnavailableKnowledge, type KnowledgeAuthority, type KnowledgeTask } from './knowledge-lifecycle';
+import { safeUnavailableKnowledge, type KnowledgeAuthority, type KnowledgeTask } from './knowledge-lifecycle';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
 
 /** Trusted backend dependency, never passed in a webhook or stored task input.
@@ -26,7 +27,12 @@ export async function knowledgeTurnCurrent(db: KnowledgeDatabase, task: Knowledg
 export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<KnowledgeService, 'list'>,
   provider: KnowledgeProviderAuthority): KnowledgeAuthority {
   return async (task, phase) => {
-    if (!task.result || task.resultDigest !== resultDigest(captureVerified(task.result))) return false;
+    if (!task.result) return false;
+    try {
+      if (task.resultDigest !== envelopeDigest(task.result)) return false;
+    } catch { return false; }
+    const typed = task.result.protocol === configuredResultProtocol ? task.result : null;
+    if (typed && !configuredResultBound(typed, task)) return false;
     // Stored verification flags alone grant nothing: live scope, watermark,
     // source-wide revisions/readiness and provider ownership must all match.
     const scope = task.scope;
@@ -38,6 +44,16 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
     // Complete-snapshot results (Reference Knowledge verified absence / partial) carry the reserved pin SNAPSHOT_PIN_ID whose revision
     // is the digest of the exact source membership. Exact comparison, no timestamps: the tenant's live membership must be exactly the
     // pinned ready set (nothing added, removed, modified, newly ready, or still being extracted). Results without the pin: unchanged.
+    if (typed) {
+      const currentSources = live.filter(source => source.businessId === scope.businessId && source.status !== 'deleted');
+      if (currentSources.some(source => source.status !== 'ready') ||
+          inventoryRevision(currentSources.map(source => ({ id: source.id, revision: knowledgeSourceRevision(source) }))) !== typed.inventory.revision) return false;
+      const { data, error } = await knowledgeDatabaseRead(db.rpc('odin_configured_result_current_v1', {
+        p_business: scope.businessId, p_conversation: scope.conversationId, p_task: task.id, p_channel: scope.channel,
+        p_account: scope.providerAccount, p_digest: task.resultDigest, p_history: false,
+      }));
+      if (error || data !== true) return false;
+    }
     const snapshotPin = task.result.sources.find(s => s.id === SNAPSHOT_PIN_ID);
     const corpusPin = task.result.sources.find(s => s.id === CORPUS_PIN_ID);
     const cited = task.result.sources.filter(s => !isReservedPin(s.id));

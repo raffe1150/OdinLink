@@ -1,7 +1,7 @@
 import { knowledgeOperation, knowledgeOperationSignal, knowledgeExecutionDeadline, KNOWLEDGE_OPERATION_LIMITS } from './knowledge-operation';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
 import { durableTiming, durableTraceFor, emitDurableTiming, inDurableTrace, timeDurableWork } from './durable-knowledge-trace';
-import { boundedInteger, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, snapshot, type Checkpoint, type DeliveryOutcome,
+import { boundedInteger, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, snapshot, type Checkpoint, type DeliveryOutcome, type DeliveryToken,
   type KnowledgeAuthority, type KnowledgeDelivery, type KnowledgeLifecycleRepository, type KnowledgeScope, type KnowledgeTask,
   type TaskToken, type VerifiedKnowledge } from './knowledge-lifecycle';
 
@@ -209,7 +209,7 @@ export interface GuardedKnowledgeTransport {
   authorize: KnowledgeAuthority;
   resolve(task: KnowledgeTask): Promise<TrustedDeliveryTarget | null>;
   eligible(task: KnowledgeTask, target: TrustedDeliveryTarget): Promise<boolean>;
-  send(target: TrustedDeliveryTarget, text: string, signal: AbortSignal): Promise<DeliveryOutcome>;
+  send(target: TrustedDeliveryTarget, text: string, signal: AbortSignal, token?: DeliveryToken): Promise<DeliveryOutcome>;
 }
 
 /** One bounded delivery attempt. Only definitively-unsent outcomes may retry;
@@ -293,7 +293,7 @@ export async function deliverKnowledge(repository: KnowledgeLifecycleRepository,
     if (!await authorized(task)) return settle({kind:'DEFINITIVELY_UNSENT',retryable:canWithdraw()});
     if (signal.aborted || Date.now()>=deadlineAt) return settle({kind:'DEFINITIVELY_UNSENT',retryable:false});
     event('send_claimed');entered=true;
-    const outcome=await knowledgeOperation(sendSignal=>transport.send(target!,delivery!.text,sendSignal),{signal,deadlineAt,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.deliveryMs,factualResult:true});
+    const outcome=await knowledgeOperation(sendSignal=>transport.send(target!,delivery!.text,sendSignal,token),{signal,deadlineAt,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.deliveryMs,factualResult:true});
     event('transport_result',outcome.kind);return settle(outcome);
   } catch(error){
     // Timeouts/exceptions after transport entry can follow remote acceptance.
