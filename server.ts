@@ -37278,6 +37278,14 @@ app.put('/api/businesses/:id', requireAuth, requireBusinessPermission('settings.
     });
   } catch (err: any) {
     logOperatorApiFailure('business_update_failed', req, req.params.id);
+    if (err?.code === 'PT503') {
+      return res.status(503).json({ success: false, error: 'service_catalog_paused',
+        message: 'Service catalog changes are temporarily paused. Retry after the settings upgrade.' });
+    }
+    if (err?.code === 'PT409') {
+      return res.status(409).json({ success: false, error: 'service_catalog_writer_outdated',
+        message: 'Service catalog changes require the current settings API. Reload before saving.' });
+    }
     if (/^(toneConfig|tonePreset|responseLength|emojiUsage|formality|customToneInstructions)/.test(String(err?.message || ''))) {
       console.warn('[BusinessToneUpdate]', {
         category: 'validation_failed',
