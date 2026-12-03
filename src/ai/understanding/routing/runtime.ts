@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { decodeRoutingUnderstanding } from './contract';
+import { decodeRoutingUnderstanding, routingContractVersion } from './contract';
 import { decideRoute, type ClassifierOutcome, type LegacySignals, type RouteDecision, type RoutingContext } from './policy';
 
 export type SemanticRoutingMode = 'off' | 'shadow' | 'owner' | 'active';
@@ -150,7 +150,7 @@ export class SemanticRoutingRuntime {
       return { kind: 'unavailable', reason: controller.signal.aborted ? 'timeout' : 'provider_error' };
     } finally { clearTimeout(timer); }
     if (controller.signal.aborted) return { kind: 'unavailable', reason: 'timeout' };
-    const decoded = decodeRoutingUnderstanding(result.output, turn.message);
+    const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion());
     return decoded.ok ? { kind: 'ok', value: decoded.value } : { kind: 'unavailable', reason: 'invalid' };
   }
 }

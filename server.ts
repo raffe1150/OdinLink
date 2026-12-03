@@ -15,6 +15,8 @@ import {hierarchicalSearchEnabled} from './src/knowledge/hierarchical-search';
 import { installConfiguredKnowledgeBudgetOwner, refreshConfiguredKnowledgeBudgetOwner, knowledgeBudgetOwnerRefreshMs } from './src/ai/durable-knowledge-budget-owner';
 import { accuracyFirstEnabled, ACCURACY_FIRST_POLICY, accuracyFirstExtractionAllowance, continuityTestPlanningAllowance, durableExtendedExtractionAllowance, durableStageCapMs, nativeKnowledgeTiming, runAccuracyFirstNative, abortKnowledgeWork, runDetachedKnowledgeShadow } from './src/ai/knowledge-timing-policy';
 import { directServiceInformationPlan, hasConfiguredServiceAttributeAuthority } from './src/ai/direct-service-planning';
+import { bindConfiguredSemantic, boundConfiguredServicePlan, configuredSemanticCarriageEnabled, configuredSemanticShapeValid, sealConfiguredSemantic,
+  validateConfiguredSemantic, type BoundConfiguredRequest } from './src/ai/configured-service-semantics';
 import { observeAuthorityShadow, type AuthorityShadowDiagnostic } from './src/ai/obligation-authority-shadow';
 import { selectCandidateRetrievalPolicy, type CandidateFallback, type RetrievalObservation } from './src/knowledge/candidate-retrieval';
 import { directMixedSourceInformationPlan, mixedSourceInformationQuestion } from './src/ai/mixed-source-planning';
@@ -38,7 +40,7 @@ import { bindBusinessInformationTurnId } from './src/ai/business-information-tim
 import { DurableKnowledgeBudget } from './src/p2/durable-knowledge-budget';
 import { knowledgeDatabaseRead, knowledgeOperation } from './src/p2/knowledge-operation';
 import { durableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace';
-import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
+import { captureVerified, type KnowledgeInput, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
 import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
 import { brainV2ProductionWiring } from './src/ai/brain-v2-production-wiring';
@@ -5534,6 +5536,8 @@ type NativeKnowledgeEvent = {eventId:string;account:string;recipient:string;orde
 type KnowledgeTurnState = { /** Authenticated inbound event of a durable task (canonical per-message spend identity). */
   spendIdentity?: { channel: string; account: string; eventId: string; acceptedAt?: number | null }; readonly modelProfile?: KnowledgeModelProfile; readonly extractionProtocol?: KnowledgeExtractionProtocol; readonly verificationProtocol?: KnowledgeVerificationProtocol; nativeEvent?: NativeKnowledgeEvent; nativeAsync?: {runtime:NativeKnowledgeRuntime|null;admission:NativeKnowledgeAdmission|null;failed:boolean}; durableCheckpoint?: (stage: 'extraction') => Promise<void>; durableProgress?: Parameters<KnowledgeExecutor>[1]['progress']; durableCurrent?: () => Promise<boolean>; mixedRequest?: boolean; requiresReferenceResolution?: boolean; unresolvedReference?: boolean; referenceClarificationText?: string; migrated?: boolean; budget?: InformationBudget; facets?: Facet[]; oversized?: boolean; evidence?: Evidence[];
   ownsDurableLease?: () => Promise<boolean>;
+  /** Durable execution only: the configured-service request bound from this task's validated semantic contract (exact question text). */
+  configuredRequest?: Readonly<{ question: string; request: BoundConfiguredRequest }>;
   repairedDurableOversizedEmpty?: boolean;
   ownerAnswerSelection?: OwnerAnswerSelection;
   ownerAnswerPublication?: { text: string; requiresCurrentApproval: boolean };
@@ -5699,6 +5703,12 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
               documents: signal => new SupabaseKnowledgeStorage(supabase!).list(task.scope.businessId,{signal}),
               excluded: question => isExistingAppointmentLookupIntent(question) || isRecentCompletedBookingStatusQuestion(question) || isRescheduleIntent(question),
               configuredPolicy: question => configuredPolicyQuestion(question,tenantConfig),
+              configuredRequest: (t, catalog) => {
+                if (t.input.semantic === undefined) return null;
+                const v = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET || '', { businessId: t.scope.businessId, channel: t.scope.channel,
+                  account: t.scope.providerAccount, conversationId: t.scope.conversationId, eventId: t.eventId }, t.input, t.input.semantic, catalog);
+                return v.ok ? (v as { request: BoundConfiguredRequest }).request : null;
+              },
             },
           } : {}),
           diagnostic:event=>runOptionalDiagnostic(()=>console.info('[ReferenceKnowledge]',JSON.stringify(event)))});
@@ -5826,7 +5836,12 @@ function isMixedSourceInformationQuestion(question: string,businessConfig?:any):
   return mixedSourceInformationQuestion(question,Number(getBusinessIdFromConfig(businessConfig)),businessConfig?.services);
 }
 function directConfiguredServicePlan(question:string,businessConfig:any,referenceRequired=false) {
-  return directServiceInformationPlan(question, Number(getBusinessIdFromConfig(businessConfig)), businessConfig?.services, referenceRequired);
+  const literal = directServiceInformationPlan(question, Number(getBusinessIdFromConfig(businessConfig)), businessConfig?.services, referenceRequired);
+  if (literal || referenceRequired) return literal;
+  // One configured-service request contract for every durable consumer (entry, planning, catalog evidence capture, model profile): a
+  // request already bound from the task's validated semantic contract is the same request as a literal match, for exactly that text.
+  const bound = knowledgeTurnScope.getStore()?.configuredRequest;
+  return bound && !bound.request.otherNeeds && bound.question === String(question || '').trim() ? boundConfiguredServicePlan(bound.question) : null;
 }
 function directConfiguredMixedPlan(question:string,businessConfig:any,referenceRequired=false) {
   return directMixedSourceInformationPlan(question,Number(getBusinessIdFromConfig(businessConfig)),businessConfig?.services,referenceRequired);
@@ -5909,6 +5924,27 @@ function semanticInterpretation(question: string): string | undefined {
   const value = candidate?.trim();
   return value && value !== text && value.length <= 600 ? value : undefined;
 }
+/** Sol's routing-v3 configured-attribute proposal for exactly this whole knowledge-lane text (untrusted; bound before any use). */
+function semanticInformationProposal(question: string) {
+  const route = semanticRouteScope.getStore(), d = route?.decision;
+  return d?.lane === 'knowledge' && d.information && route!.text === normalizeConversationText(question) ? d.information : undefined;
+}
+/** Bind and seal the durable configured-service semantic contract for this attachment (carriage switch on only). Any binding refusal
+ * simply omits the field: the task then behaves exactly as before. */
+function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, input: KnowledgeInput, businessConfig: any) {
+  if (!configuredSemanticCarriageEnabled()) return undefined;
+  const proposal = semanticInformationProposal(input.question);
+  if (!proposal) return undefined;
+  const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services);
+  runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'bind', businessId: admission.scope.businessId,
+    channel: admission.scope.channel, outcome: bound.ok ? 'bound' : (bound as { reason: string }).reason, ...(bound.ok ? { attributes: bound.contract.attributes,
+      otherNeeds: bound.contract.otherNeeds, anchorSource: bound.contract.anchorSource } : {}) })));
+  if (!bound.ok || Number(getBusinessIdFromConfig(businessConfig)) !== admission.scope.businessId) return undefined;
+  const key = process.env.P2_CONVERSATION_KEY_SECRET || '';
+  if (!key) return undefined;
+  return sealConfiguredSemantic(key, { businessId: admission.scope.businessId, channel: admission.scope.channel, account: admission.scope.providerAccount,
+    conversationId: admission.scope.conversationId, eventId: admission.eventId }, input, (bound as Extract<typeof bound,{ok:true}>).contract);
+}
 /** Sol's structured booking intent for exactly this booking text (the whole turn on the booking lane, or the booking span of a semantic
  * mixed split). Null otherwise: existing deterministic understanding applies unchanged. Never authority over state, availability or
  * confirmation: it only replaces lexical intent/service extraction for the text Sol classified. */
@@ -5937,6 +5973,10 @@ function readOnlyCancellationKnowledgeRequest(question:string):boolean {
   return readOnlyCancellationProposalRequest(question) && !isExistingAppointmentLookupIntent(question);
 }
 function evidenceFirstEligible(question: string, businessConfig?:any,nativeChannel=knowledgeTurnScope.getStore()?.nativeChannel): boolean {
+  // Durable execution of a validated configured-only semantic contract: the same request for every consumer of this gate (entry, snapshot
+  // capture, answer path), for exactly this text. Lexical topic detectors below no longer refuse what was understood and bound.
+  const bound = knowledgeTurnScope.getStore()?.configuredRequest;
+  if (bound && !bound.request.otherNeeds && bound.question === String(question || '').trim()) return process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE === 'true';
   // New cancellation admission requires the existing tenant opt-in so retrieval,
   // verification and delivery share native accuracy-first deadline ownership.
   // Bare/referential prompts stay with their existing clarification path.
@@ -5972,7 +6012,10 @@ function configuredPolicyQuestion(question: string, businessConfig: any): boolea
 function referenceConfiguredPolicyDecision(task: Parameters<NonNullable<ReferenceExecutorDeps['configuredPolicyAuthority']>>[0],
   config: any, scope = process.env.ODINLINK_KNOWLEDGE_AUTHORITY_SHADOW_OWNER_CONVERSATION,
   emit: (event: AuthorityShadowDiagnostic) => unknown = event => console.info('[ObligationAuthorityShadow]', JSON.stringify(event))) {
-  const veto = configuredPolicyQuestion(task.input.question, config) || configuredPolicyQuestion(task.input.interpretation || '', config);
+  // A carried configured-service semantic contract names configured authority: the engine carrying the catalog answers it (its seal and
+  // catalog binding are validated there; an invalid contract fails closed there, never in the Reference Engine).
+  const veto = configuredPolicyQuestion(task.input.question, config) || configuredPolicyQuestion(task.input.interpretation || '', config) ||
+    configuredSemanticShapeValid(task.input.semantic);
   if (scope) runOptionalDiagnostic(() => observeAuthorityShadow(task, Number(config.id), config.services, veto,
     scope, isExistingAppointmentLookupIntent, emit));
   return veto;
@@ -6547,11 +6590,23 @@ export async function executeDurableKnowledgeTask(task: KnowledgeTask,
   context: Parameters<KnowledgeExecutor>[1], businessConfig: any,
   current: () => Promise<boolean>): Promise<VerifiedKnowledge | null> {
   const question = task.input.question.trim();
-  const reject = (reason: 'BUSINESS_SCOPE' | 'EVIDENCE_FIRST_ROUTE' | 'CANCELLED' | 'TURN_CONTEXT') => {
+  const reject = (reason: 'BUSINESS_SCOPE' | 'EVIDENCE_FIRST_ROUTE' | 'CANCELLED' | 'TURN_CONTEXT' | 'SEMANTIC_CONTRACT' | 'CONFIGURED_VALUE_MISSING') => {
     preflightRejected(task.turnId, task.scope.channel, 'execution_entry', reason); return null;
   };
   if (Number(getBusinessIdFromConfig(businessConfig)) !== task.scope.businessId) return reject('BUSINESS_SCOPE');
-  if (!evidenceFirstEligible(question,businessConfig)) return reject('EVIDENCE_FIRST_ROUTE');
+  // Configured-service semantic contract (absent on every task attached without carriage: identical behaviour). Present → it must be
+  // authentic for exactly this turn and input and still bind to the live catalog; otherwise refuse with the exact reason.
+  let configuredRequest: BoundConfiguredRequest | undefined;
+  if (task.input.semantic !== undefined) {
+    const validated = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET || '', { businessId: task.scope.businessId, channel: task.scope.channel,
+      account: task.scope.providerAccount, conversationId: task.scope.conversationId, eventId: task.eventId }, task.input, task.input.semantic, businessConfig?.services);
+    runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'validate', turnId: task.turnId, channel: task.scope.channel,
+      outcome: validated.ok ? 'bound' : (validated as { reason: string }).reason })));
+    if (!validated.ok) return reject((validated as { reason: string }).reason === 'VALUE_MISSING' ? 'CONFIGURED_VALUE_MISSING' : 'SEMANTIC_CONTRACT');
+    configuredRequest = (validated as { request: BoundConfiguredRequest }).request;
+  }
+  // A validated configured-only request is answerable by the configured catalog path; the lexical gate still governs everything else.
+  if (!(configuredRequest && !configuredRequest.otherNeeds) && !evidenceFirstEligible(question,businessConfig)) return reject('EVIDENCE_FIRST_ROUTE');
   if (context.signal.aborted) return reject('CANCELLED');
   if (!await current()) return reject('TURN_CONTEXT');
   const sessionId = `durable-knowledge:${task.turnId}:${task.fence}`;
@@ -6565,6 +6620,7 @@ export async function executeDurableKnowledgeTask(task: KnowledgeTask,
   const state: KnowledgeTurnState = { nativeChannel: task.scope.channel, sessionId, ...(naturalBypassed ? { naturalBypassed: true } : {}),
     spendIdentity: { channel: task.scope.channel, account: task.scope.providerAccount, eventId: task.eventId, acceptedAt: task.acceptedAt },
     budget, businessId: task.scope.businessId, question: question, history: structuredClone([...task.input.history]),
+    ...(configuredRequest ? { configuredRequest: Object.freeze({ question, request: configuredRequest }) } : {}),
     durableCheckpoint: context.checkpoint, durableProgress: context.progress, ownsDurableLease: context.ownsLease,
     durableCurrent: async () => !context.signal.aborted && budget.remaining() > 0 && await current() &&
       (!state.repairedDurableOversizedEmpty || await context.ownsLease?.() === true),
@@ -19488,8 +19544,10 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           const route = semanticRouteScope.getStore();
           const question = route?.decision?.lane === 'knowledge' && route.text === normalizeConversationText(inboundText) && route.text === informationQuestion
             ? inboundText.trim() : informationQuestion;
-          await nativeAsync.runtime.attach(nativeAsync.admission,{question,language:informationLanguage,
-            history:(knowledgeState?.history || []).filter(h=>['user','assistant'].includes(h.role)),...(interpretation?{interpretation}:{})});
+          const attachment:KnowledgeInput={question,language:informationLanguage,
+            history:(knowledgeState?.history || []).filter(h=>['user','assistant'].includes(h.role)),...(interpretation?{interpretation}:{})};
+          const semantic=configuredSemanticForAttachment(nativeAsync.admission,attachment,businessConfig);
+          await nativeAsync.runtime.attach(nativeAsync.admission,semantic?{...attachment,semantic}:attachment);
         } catch {
           runOptionalDiagnostic(()=>console.error('[AsyncKnowledge]',{stage:'attachment_outcome_unknown'}));
           if(nativeIntakeScope.getStore())throw new Error('knowledge_intake_attachment_uncertain');

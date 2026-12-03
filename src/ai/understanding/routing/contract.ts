@@ -7,6 +7,13 @@
  * rejects an information decision; any booking-lane decision still requires a matching quote for its intent (strict for actions).
  */
 export const ROUTING_UNDERSTANDING_VERSION = 'routing-v2' as const;
+/** routing-v3 = routing-v2 plus `informationRequest` (configured-service attribute understanding) in the SAME single Sol call. Selected only by
+ * ODINLINK_SEMANTIC_ROUTING_CONTRACT=routing-v3; otherwise the request body and decoding are byte-identical to routing-v2. */
+export const ROUTING_UNDERSTANDING_VERSION_V3 = 'routing-v3' as const;
+export type RoutingContractVersion = typeof ROUTING_UNDERSTANDING_VERSION | typeof ROUTING_UNDERSTANDING_VERSION_V3;
+export function routingContractVersion(env: Readonly<Record<string, string | undefined>> = process.env): RoutingContractVersion {
+  return env.ODINLINK_SEMANTIC_ROUTING_CONTRACT === ROUTING_UNDERSTANDING_VERSION_V3 ? ROUTING_UNDERSTANDING_VERSION_V3 : ROUTING_UNDERSTANDING_VERSION;
+}
 
 export const ROUTING_INTENTS = [
   'business_information', 'booking_policy_question', 'new_booking', 'availability',
@@ -21,7 +28,7 @@ export const MUTATION_INTENTS: ReadonlySet<RoutingIntent> = new Set(['new_bookin
 
 export type RoutingEvidence = Readonly<{ quote: string; intent: RoutingIntent }>;
 export type RoutingUnderstanding = Readonly<{
-  version: typeof ROUTING_UNDERSTANDING_VERSION;
+  version: RoutingContractVersion;
   primaryIntent: RoutingIntent;
   secondaryIntents: readonly RoutingIntent[];
   confidence: number;
@@ -45,6 +52,9 @@ export type RoutingUnderstanding = Readonly<{
    * requested service, verbatim from the latest message (the booking span for a mixed request), or null when no service is named.
    * Never authority: the Booking Engine still matches it against the configured catalog and owns availability and confirmation. */
   bookingRequest: null | Readonly<{ intent: RoutingIntent; serviceMention: string | null; affirmative: boolean }>;
+  /** routing-v3 only (null otherwise, or when unusable): Sol's proposal of the configured-service attributes asked about. Never authority:
+   * src/ai/configured-service-semantics.ts binds it to the current tenant catalog by stable id from the customer's own words. */
+  informationRequest?: null | Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean }>;
 }>;
 /** Mixed split coverage: at most this many non-whitespace characters of the normalized message may lie outside both spans (connectives
  * such as "and" / "okay, thanks"). More means a qualifier or condition was left out of the parts: the split is not usable. */
@@ -75,8 +85,35 @@ export const ROUTING_WIRE_SCHEMA = {
   },
 } as const;
 
+const INFORMATION_REQUEST_SCHEMA = { type: 'object', additionalProperties: false, required: ['serviceMention', 'attributes', 'otherNeeds'],
+  properties: { serviceMention: { type: 'string', maxLength: 200 }, attributes: { type: 'array', maxItems: 2, items: { type: 'string', enum: ['price', 'duration'] } },
+    otherNeeds: { type: 'boolean' } } } as const;
+export const ROUTING_WIRE_SCHEMA_V3 = { ...ROUTING_WIRE_SCHEMA, required: [...ROUTING_WIRE_SCHEMA.required, 'informationRequest'],
+  properties: { ...ROUTING_WIRE_SCHEMA.properties, informationRequest: INFORMATION_REQUEST_SCHEMA } } as const;
+export function routingWireSchema(version: RoutingContractVersion) { return version === ROUTING_UNDERSTANDING_VERSION_V3 ? ROUTING_WIRE_SCHEMA_V3 : ROUTING_WIRE_SCHEMA; }
+/** Appended to the routing instruction for routing-v3 only. */
+export const ROUTING_V3_INSTRUCTION = [
+  'informationRequest: describes only the informational part. attributes: which configured facts of ONE specific named service the customer asks',
+  'for: "price" (cost, fee, how much) and/or "duration" (how long, length of time), in any language or phrasing; empty array if none.',
+  'serviceMention: the exact words naming that one service, copied from the latest message, or from the latest earlier customer turn when the',
+  'latest message refers back to it ("it", "that one"); empty string if no single service is named. Never invent or translate a service name.',
+  'otherNeeds: true if the message also asks for anything else (for example parking, companions, accessibility, rules, availability), false otherwise.',
+  'For a non-informational turn: serviceMention empty string, attributes empty array, otherNeeds false.',
+].join('\n');
+
 export type RoutingDecodeFailure = 'not_object' | 'unexpected_field' | 'invalid_field' | 'invalid_evidence' | 'action_evidence_missing' | 'mixed_parts_invalid' | 'booking_request_invalid';
 const KEYS = new Set(Object.keys(ROUTING_WIRE_SCHEMA.properties));
+const KEYS_V3 = new Set(Object.keys(ROUTING_WIRE_SCHEMA_V3.properties));
+/** Malformed proposal content never rejects the routing decision: it is simply absent (no configured binding is attempted). */
+function decodeInformationRequest(raw: unknown): RoutingUnderstanding['informationRequest'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (Object.keys(r).sort().join() !== 'attributes,otherNeeds,serviceMention' || typeof r.serviceMention !== 'string' || r.serviceMention.length > 200 ||
+    typeof r.otherNeeds !== 'boolean' || !Array.isArray(r.attributes) || r.attributes.length > 2 ||
+    !r.attributes.every(a => a === 'price' || a === 'duration') || new Set(r.attributes).size !== r.attributes.length) return null;
+  if (!r.attributes.length || !r.serviceMention.trim()) return null;
+  return Object.freeze({ serviceMention: r.serviceMention.trim(), attributes: Object.freeze([...r.attributes as ('price' | 'duration')[]]), otherNeeds: r.otherNeeds });
+}
 const isIntent = (v: unknown): v is RoutingIntent => typeof v === 'string' && (ROUTING_INTENTS as readonly string[]).includes(v);
 
 /** Script-neutral normalization for quote inclusion: Unicode NFKC, case fold, Arabic/Persian tatweel and diacritics removed, all
@@ -91,11 +128,12 @@ export const quoteIncluded = (haystack: string, needle: string): boolean =>
   !!needle && haystack.replace(/ /gu, '').includes(needle.replace(/ /gu, ''));
 
 /** Strict on structure; tolerant on evidence formatting for information; strict on evidence for every booking-lane intent. */
-export function decodeRoutingUnderstanding(raw: unknown, message: string):
+export function decodeRoutingUnderstanding(raw: unknown, message: string, version: RoutingContractVersion = ROUTING_UNDERSTANDING_VERSION):
   { ok: true; value: RoutingUnderstanding } | { ok: false; reason: RoutingDecodeFailure } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'not_object' };
   const o = raw as Record<string, unknown>;
-  if (Object.keys(o).some(k => !KEYS.has(k)) || Object.keys(o).length !== KEYS.size) return { ok: false, reason: 'unexpected_field' };
+  const keys = version === ROUTING_UNDERSTANDING_VERSION_V3 ? KEYS_V3 : KEYS;
+  if (Object.keys(o).some(k => !keys.has(k)) || Object.keys(o).length !== keys.size) return { ok: false, reason: 'unexpected_field' };
   const { primaryIntent, secondaryIntents, confidence, requestsMutation, asksInformation, confirmation, continuesActiveBooking, language,
     resolvedQuestion, referencesResolved, languageSwitch, mixedParts, bookingRequest, evidence } = o;
   if (!isIntent(primaryIntent) || !Array.isArray(secondaryIntents) || secondaryIntents.length > 3 || !secondaryIntents.every(isIntent) ||
@@ -153,7 +191,8 @@ export function decodeRoutingUnderstanding(raw: unknown, message: string):
     if (mention && !quoteIncluded(parts ? normalizeForQuote(parts.bookingSpan) : haystack, mention)) return { ok: false, reason: 'booking_request_invalid' };
     booking = Object.freeze({ intent: bookingIntent, serviceMention: mention ? br.serviceMention.trim() : null, affirmative: br.affirmative });
   }
-  return { ok: true, value: Object.freeze({ version: ROUTING_UNDERSTANDING_VERSION, primaryIntent, secondaryIntents: Object.freeze([...secondaryIntents as RoutingIntent[]]),
+  return { ok: true, value: Object.freeze({ version, primaryIntent, secondaryIntents: Object.freeze([...secondaryIntents as RoutingIntent[]]),
     confidence, requestsMutation, asksInformation, confirmation: confirmation as RoutingUnderstanding['confirmation'], continuesActiveBooking, language,
-    resolvedQuestion: resolvedQuestion.trim(), referencesResolved, languageSwitch, evidence: Object.freeze(kept), droppedEvidence: dropped, mixedParts: parts, bookingRequest: booking }) };
+    resolvedQuestion: resolvedQuestion.trim(), referencesResolved, languageSwitch, evidence: Object.freeze(kept), droppedEvidence: dropped, mixedParts: parts, bookingRequest: booking,
+    ...(version === ROUTING_UNDERSTANDING_VERSION_V3 ? { informationRequest: decodeInformationRequest(o.informationRequest) } : {}) }) };
 }

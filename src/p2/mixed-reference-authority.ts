@@ -27,6 +27,9 @@ export type MixedAuthorityReader = Readonly<{
   documents?(signal: AbortSignal): Promise<readonly KnowledgeSource[]>;
   excluded(question: string): boolean;
   configuredPolicy(question: string): boolean;
+  /** Host-validated configured-service semantic contract of this task (seal + this exact catalog snapshot), or null. */
+  configuredRequest?(task: KnowledgeTask, catalog: unknown): Readonly<{ serviceId: string; serviceName: string;
+    attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean }> | null;
 }>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const normalize = (s: string) => s.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu, ' ');
@@ -38,10 +41,19 @@ const candidate = (s: unknown): s is Service => !!s && typeof s === 'object' && 
 const labels = (s: Service) => [s.name, ...(s.aliases ?? []), ...(s.serviceAliases ?? []), ...(s.service_aliases ?? [])];
 const probe = (s: string) => s.trim().replace(/[?؟]$/u, '') + '?';
 
-function matchLiteralOrContext(task: KnowledgeTask, clause: string, catalog: readonly Service[]) {
+type Bound = NonNullable<ReturnType<NonNullable<MixedAuthorityReader['configuredRequest']>>>;
+function matchLiteralOrContext(task: KnowledgeTask, clause: string, catalog: readonly Service[], bound?: Bound | null) {
   const tenant = task.scope.businessId;
   const direct = matchConfiguredServiceRequest(probe(clause), tenant, catalog, true);
   if (direct) return direct;
+  // Semantic binding (validated contract): the clause that names the bound service in the customer's own words carries Sol's attributes.
+  // Identity is the stable catalog id; any other configured service named in the clause makes it unusable (never guessed).
+  if (bound) {
+    const row = catalog.filter(r => r.active === true && r.id === bound.serviceId);
+    const named = catalog.filter(r => r.active === true && labels(r).some(label => label.trim() && hasServiceName(clause, label)));
+    if (row.length === 1 && named.length === 1 && named[0] === row[0])
+      return { outcome: 'matched' as const, service: row[0], attributes: bound.attributes };
+  }
   const normalized = normalize(clause);
   const hits = catalog.filter(row => row.active === true && labels(row).some(label => label.trim() && hasServiceName(normalized,label)));
   if (hits.length > 1) return null;
@@ -79,12 +91,16 @@ export function prepareMixedAuthority(task: KnowledgeTask, raw: unknown, generat
   // catalogue prefixes separately, so a conjunction in a service name or
   // combined price/duration grammar does not become an artificial split.
   const inputs = question.trim().split(/(?<=[?؟])\s+|\n+/u).filter(Boolean);
+  const bound = reader.configuredRequest?.(task, raw) ?? null;
   if (!inputs.length || inputs.length > 6) return null;
   const found: { service: Service; attributes: readonly ('price'|'duration')[] }[] = [];
   const docs: string[] = [];
   for (const clause of inputs) {
     if (operational(clause)) return null;
-    const direct = matchLiteralOrContext(task,clause,raw);
+    // A whole clause binds semantically only when it has no internal information-clause boundary: a clause such as "price of X and can I
+    // park" must be split (prefix probes below), never consumed whole, so no documentary need is silently dropped.
+    const atomic = ![...informationClauseBoundaries(clause)].length && !/[,،]/u.test(clause);
+    const direct = matchLiteralOrContext(task,clause,raw,atomic ? bound : null);
     if (direct?.outcome === 'matched') {
       found.push(direct);
       continue;
@@ -96,7 +112,11 @@ export function prepareMixedAuthority(task: KnowledgeTask, raw: unknown, generat
     const probes = [...boundaries,...clause.slice(0,240).matchAll(/\s+/gu)];
     for (const cut of probes.sort((a,b) => b.index! - a.index!)) {
       if (cut.index! > 240) continue;
-      const first = matchLiteralOrContext(task,clause.slice(0,cut.index),raw);
+      // Semantic binding only at a genuine clause boundary, for an atomic prefix: an arbitrary whitespace cut ("… service and where can I")
+      // would otherwise consume part of the documentary clause. Whitespace probes keep the exact literal grammar only.
+      const prefix = clause.slice(0,cut.index);
+      const prefixAtomic = boundaries.includes(cut) && ![...informationClauseBoundaries(prefix)].length && !/[,،]/u.test(prefix);
+      const first = matchLiteralOrContext(task,prefix,raw,prefixAtomic ? bound : null);
       const rest = clause.slice(cut.index! + cut[0].length).trim();
       if (first?.outcome !== 'matched' || !isBusinessInformationQuestion(rest)) continue;
       if (operational(rest) || reader.configuredPolicy(rest)) return null;

@@ -25,6 +25,8 @@ export type RouteDecision = Readonly<{
   /** Knowledge lane only: Sol's standalone restatement (references resolved from history) when it differs from the message. An aid for
    * the Reference Engine; the customer's original words always travel with it and prevail. */
   interpretation?: string;
+  /** Knowledge lane, routing-v3 only: Sol's configured-attribute proposal (untrusted; bound deterministically before any use). */
+  information?: Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean }>;
 }>;
 
 /** Necessary, never sufficient: structural and contextual checks must also pass. */
@@ -67,7 +69,7 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
     if (!u.asksInformation) return legacy('information_without_question');
     // The caller compares it with the exact question text and carries it only when it differs.
     return Object.freeze({ ...decision('knowledge', 'admit', true, ['knowledge'], active ? 'information_interruption_preserving_booking' : 'information'),
-      ...(u.resolvedQuestion ? { interpretation: u.resolvedQuestion } : {}) });
+      ...(u.resolvedQuestion ? { interpretation: u.resolvedQuestion } : {}), ...(u.informationRequest ? { information: u.informationRequest } : {}) });
   }
   if (u.primaryIntent === 'confirmation') {
     if (u.confirmation === 'none' || !active?.awaitingConfirmation) return decision('clarify', 'deny', true, [], 'confirmation_without_pending_confirmation');

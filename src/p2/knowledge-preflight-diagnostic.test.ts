@@ -54,7 +54,7 @@ test('provider exceptions preserve original identity rather than becoming false 
 test('event serialization and sync/async observers are optional; schema excludes sensitive data and bounds revision',async t=>{
   const old=process.env.RENDER_GIT_COMMIT;process.env.RENDER_GIT_COMMIT='DO_NOT_LOG_SECRET';t.after(()=>{if(old===undefined)delete process.env.RENDER_GIT_COMMIT;else process.env.RENDER_GIT_COMMIT=old;});
   const events:any[]=[];for(const reason of entryRejections)preflightRejected(turnId,'whatsapp','execution_entry',reason,e=>events.push(e));
-  assert.equal(events.length,4);assert.ok(events.every(e=>e.revision==='unknown'&&e.instance===events[0].instance&&e.turnId===turnId));
+  assert.equal(events.length,6);assert.deepEqual(events.map(e=>e.reason),[...entryRejections]);assert.ok(events.every(e=>e.revision==='unknown'&&e.instance===events[0].instance&&e.turnId===turnId));
   assert.deepEqual(Object.keys(events[0]).sort(),['stage','gate','reason','turnId','channel','instance','revision'].sort());
   preflightRejected(turnId,'whatsapp','execution_entry','CANCELLED',()=>{throw Error('observer');});
   preflightRejected(turnId,'whatsapp','execution_entry','CANCELLED',()=>Promise.reject(Error('observer')));

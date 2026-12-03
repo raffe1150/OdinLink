@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ConfiguredResult } from './configured-result-envelope';
+import { configuredSemanticShapeValid, type ConfiguredSemanticContract } from '../ai/configured-semantic-shape';
 
 /** An inactive persistence contract. No runner, provider, Booking or transport imports. */
 export const KNOWLEDGE_LIFECYCLE_VERSION = 1;
@@ -13,6 +14,9 @@ export type KnowledgeInput = Readonly<{
   /** Optional Sol Understanding V2 restatement (references resolved). Carried only when the database input allowlist accepts it
    * (ODINLINK_KNOWLEDGE_INTERPRETATION_CARRIAGE); never replaces the customer's words in `question`. */
   interpretation?: string;
+  /** Optional sealed configured-service semantic contract (src/ai/configured-service-semantics.ts). Attached only with
+   * ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE=true after the reviewed durable input allowlist migration; validated again at execution. */
+  semantic?: ConfiguredSemanticContract;
 }>;
 export type ProcessingState = 'ACCEPTED' | 'RUNNING' | 'VERIFIED' | 'FINALIZED' | 'FAILED' | 'EXPIRED' | 'SUPERSEDED';
 export type DeliveryState = 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'EXPIRED' | 'SUPERSEDED' | 'UNCERTAIN';
@@ -125,10 +129,14 @@ export function captureInput(input: KnowledgeInput): KnowledgeInput {
     throw new Error('knowledge_invalid_input');
   // Reconstruct only allowlisted fields. No config, credentials or arbitrary metadata.
   if (input.interpretation !== undefined) text(input.interpretation, 600);
+  if (input.semantic !== undefined && !configuredSemanticShapeValid(input.semantic)) throw new Error('knowledge_invalid_input');
   return snapshot({ question: input.question, language: input.language, history: input.history.map(h => {
     if (!['user', 'assistant'].includes(h.role)) throw new Error('knowledge_invalid_history');
     text(h.content, 1200); return { role: h.role, content: h.content };
-  }), ...(input.interpretation !== undefined ? { interpretation: input.interpretation } : {}) });
+  }), ...(input.interpretation !== undefined ? { interpretation: input.interpretation } : {}),
+    ...(input.semantic !== undefined ? { semantic: { v: input.semantic.v, serviceId: input.semantic.serviceId, anchor: input.semantic.anchor,
+      anchorSource: input.semantic.anchorSource, attributes: [...input.semantic.attributes], otherNeeds: input.semantic.otherNeeds,
+      catalogRevision: input.semantic.catalogRevision, seal: input.semantic.seal } } : {}) });
 }
 export function captureVerified(result: VerifiedKnowledge): VerifiedKnowledge {
   if (result.protocol === 'safe-unavailable-v1') {

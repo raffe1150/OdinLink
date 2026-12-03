@@ -6,7 +6,7 @@ export const providerRejections = ['BINDING_OR_CONNECTION', 'CONNECTION_CHANGED'
   'WHATSAPP_APP_CONFIGURATION', 'WHATSAPP_TOKEN_APP', 'WHATSAPP_TOKEN_VALIDITY', 'WHATSAPP_TOKEN_SCOPE', 'WHATSAPP_TOKEN_EXPIRY', 'WHATSAPP_GRANULAR_SCOPE', 'WHATSAPP_WABA_IDENTITY', 'WHATSAPP_WABA_ASSIGNMENT', 'WHATSAPP_PHONE_MEMBERSHIP', 'WHATSAPP_PHONE_HEALTH_OR_WINDOW',
   'META_SAVED_SCOPE', 'META_IDENTITY', 'META_CONVERSATION_OR_WINDOW'] as const;
 export type ProviderRejection = typeof providerRejections[number];
-export const entryRejections = ['BUSINESS_SCOPE', 'EVIDENCE_FIRST_ROUTE', 'CANCELLED', 'TURN_CONTEXT'] as const;
+export const entryRejections = ['BUSINESS_SCOPE', 'EVIDENCE_FIRST_ROUTE', 'CANCELLED', 'TURN_CONTEXT', 'SEMANTIC_CONTRACT', 'CONFIGURED_VALUE_MISSING'] as const;
 type EntryRejection = typeof entryRejections[number];
 const instance = randomUUID(); // Per-process opaque identity; no hostname/account/environment dump.
 export type TelegramPreflightMethod = 'getMe' | 'getChat' | 'getChatMember';

@@ -1,0 +1,152 @@
+/**
+ * Configured-service semantic contract v1 (hybrid: Sol understands, deterministic code binds).
+ *
+ * Sol's existing routing stage (routing-v3 wire contract, same single call) proposes WHICH configured attributes the customer asks about and
+ * the customer's exact words naming the service. That proposal is never authority. This module:
+ *   1. binds the proposal deterministically to exactly one ACTIVE service of the CURRENT tenant catalog, by its stable id, only when the
+ *      customer's own words (the latest message, or the latest prior customer turn for a referential follow-up) name that service;
+ *   2. seals the bound contract to the durable turn identity (tenant, channel, account, conversation, inbound event), the exact
+ *      customer input and the catalog revision with a server-side HMAC, so a stored contract cannot be forged, replayed onto another turn or
+ *      reused after the catalog changed;
+ *   3. re-validates it at execution against the live catalog.
+ * It never supplies a configured value (values come only from the current catalog evidence the existing answer path captures and pins),
+ * never replaces the customer's words, and never authorizes publication: extraction, entailment verification, completeness and
+ * finalization authority are unchanged.
+ */
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { hasServiceName } from './source-aware-service-proposal';
+import { configuredServiceEvidence } from './configured-service-evidence';
+import { hasConversationReference } from './conversation-intent-continuity';
+import { normalizeForQuote, quoteIncluded } from './understanding/routing/contract';
+import { hasCancellationInformationTopic } from './cancellation-information';
+import { isExplicitBusinessActionRequest } from './business-information';
+
+import { CONFIGURED_ATTRIBUTES, CONFIGURED_SEMANTIC_VERSION, configuredSemanticShapeValid, type ConfiguredAttribute,
+  type ConfiguredSemanticContract } from './configured-semantic-shape';
+export { CONFIGURED_ATTRIBUTES, CONFIGURED_SEMANTIC_VERSION, configuredSemanticShapeValid, type ConfiguredAttribute, type ConfiguredSemanticContract };
+/** Sol's proposal as decoded from the routing stage (untrusted). */
+export type InformationProposal = Readonly<{ serviceMention: string; attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean }>;
+/** The authenticated inbound message the durable task was accepted for (provider event within its tenant/channel/account/conversation).
+ * Known identically at attachment and at execution; the database deduplicates on it, so one contract belongs to exactly one turn. */
+export type SemanticTurnIdentity = Readonly<{ businessId: number; channel: string; account: string; conversationId: string; eventId: string }>;
+type Input = Readonly<{ question: string; language: string; history: readonly Readonly<{ role: string; content: string }>[] }>;
+type Service = Readonly<{ id?: unknown; name?: unknown; active?: unknown; price?: unknown; currency?: unknown;
+  durationMinutes?: unknown; duration_minutes?: unknown; duration?: unknown; businessId?: unknown; business_id?: unknown }>;
+export type BindRefusal = 'NO_PROPOSAL' | 'NO_ATTRIBUTES' | 'ANCHOR_NOT_CUSTOMER_WORDS' | 'UNKNOWN_SERVICE' | 'AMBIGUOUS_SERVICE' |
+  'FOREIGN_CATALOG' | 'NO_STABLE_ID' | 'NO_CATALOG' | 'OPERATIONAL';
+export type ValidationRefusal = 'MALFORMED' | 'SEAL' | 'STALE_CATALOG' | 'SERVICE_GONE' | 'ANCHOR' | 'VALUE_MISSING' | 'OPERATIONAL';
+/** Booking/operational and cancellation authority stays with the deterministic engines that own it: a message containing an explicit
+ * business action or a cancellation topic never carries (or honours) a configured-value contract, whatever Sol proposed. */
+const operationalOrCancellation = (question: string) => isExplicitBusinessActionRequest(question) || hasCancellationInformationTopic(question);
+export type BoundConfiguredRequest = Readonly<{ serviceId: string; serviceName: string; attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean }>;
+
+const ID = /^[A-Za-z0-9:_-]{1,160}$/u;
+const sha = (v: string) => createHash('sha256').update(v).digest('hex');
+const frame = (values: readonly unknown[]) => values.map(v => { const s = String(v); return `${Buffer.byteLength(s)}:${s}`; }).join('');
+
+function activeServices(businessId: number, services: unknown): Service[] | 'FOREIGN_CATALOG' | null {
+  if (!Array.isArray(services)) return null;
+  if (services.some(s => s && typeof s === 'object' && [(s as Service).businessId, (s as Service).business_id]
+    .some(owner => owner != null && String(owner) !== String(businessId)))) return 'FOREIGN_CATALOG';
+  return services.filter((s): s is Service => !!s && typeof s === 'object' && (s as Service).active !== false &&
+    typeof (s as Service).name === 'string' && !!String((s as Service).name).trim() && String((s as Service).name).length <= 128);
+}
+/** The customer's own words that may supply the service anchor: the latest message, or (referential follow-up only) the latest prior
+ * customer turn. Assistant turns and model restatements never supply identity. */
+function anchorText(input: Input, source: 'question' | 'history'): string | null {
+  if (source === 'question') return input.question;
+  if (!hasConversationReference(input.question)) return null;
+  return input.history.filter(h => h.role === 'user').at(-1)?.content ?? null;
+}
+/** Exactly one active service whose label is named in BOTH the anchored customer words and Sol's mention. */
+function bindService(rows: readonly Service[], words: string, mention: string): Service | 'UNKNOWN_SERVICE' | 'AMBIGUOUS_SERVICE' {
+  const named = rows.filter(s => hasServiceName(words, String(s.name)));
+  const proposed = named.filter(s => hasServiceName(mention, String(s.name)));
+  // A longer label containing a shorter one ("video for tiktok" vs a hypothetical "video") binds to the longest label only.
+  const maximal = proposed.filter(s => !proposed.some(o => o !== s && String(o.name).length > String(s.name).length &&
+    hasServiceName(String(o.name), String(s.name))));
+  if (!maximal.length) return 'UNKNOWN_SERVICE';
+  const others = named.filter(s => !maximal.includes(s) && !maximal.some(m => hasServiceName(String(m.name), String(s.name))));
+  if (maximal.length > 1 || others.length) return 'AMBIGUOUS_SERVICE';
+  return maximal[0];
+}
+const durationOf = (s: Service) => s.durationMinutes ?? s.duration_minutes ?? s.duration;
+function valuePresent(s: Service, attribute: ConfiguredAttribute): boolean {
+  if (attribute === 'price') return typeof s.price === 'number' && Number.isFinite(s.price) && s.price >= 0 &&
+    typeof s.currency === 'string' && /^[A-Z]{3}$/u.test(s.currency);
+  const d = durationOf(s);
+  return typeof d === 'number' && Number.isFinite(d) && d > 0;
+}
+function sealOf(key: string, identity: SemanticTurnIdentity, input: Input, c: Omit<ConfiguredSemanticContract, 'seal'>): string {
+  const material = frame([`odinlink-configured-semantic-v${c.v}`, identity.businessId, identity.channel, identity.account, identity.conversationId,
+    identity.eventId, input.question, input.language,
+    sha(frame(input.history.flatMap(h => [h.role, h.content]))), c.serviceId, c.anchor, c.anchorSource, c.attributes.join(','),
+    c.otherNeeds ? 1 : 0, c.catalogRevision]);
+  return createHmac('sha256', createHmac('sha256', key).update('odinlink-configured-semantic-key-v1').digest()).update(material).digest('hex');
+}
+
+/** Foreground, after Sol's routing decision and before durable attachment. Pure; no I/O. */
+export function bindConfiguredSemantic(input: Input, proposal: InformationProposal | null | undefined, businessId: number,
+  services: unknown): { ok: true; contract: Omit<ConfiguredSemanticContract, 'seal'> } | { ok: false; reason: BindRefusal } {
+  if (!proposal) return { ok: false, reason: 'NO_PROPOSAL' };
+  if (operationalOrCancellation(input.question)) return { ok: false, reason: 'OPERATIONAL' };
+  const attributes = CONFIGURED_ATTRIBUTES.filter(a => proposal.attributes.includes(a));
+  if (!attributes.length) return { ok: false, reason: 'NO_ATTRIBUTES' };
+  const mention = proposal.serviceMention.trim();
+  const rows = activeServices(businessId, services);
+  if (rows === 'FOREIGN_CATALOG') return { ok: false, reason: 'FOREIGN_CATALOG' };
+  if (!rows?.length) return { ok: false, reason: 'NO_CATALOG' };
+  const evidence = configuredServiceEvidence(businessId, services);
+  if (!evidence) return { ok: false, reason: 'NO_CATALOG' };
+  for (const source of ['question', 'history'] as const) {
+    const words = anchorText(input, source);
+    // Sol's mention must be the customer's own words (normalized inclusion, script neutral), never a model paraphrase.
+    if (!words || !mention || !quoteIncluded(normalizeForQuote(words), normalizeForQuote(mention))) continue;
+    const bound = bindService(rows, words, mention);
+    if (bound === 'UNKNOWN_SERVICE') continue;
+    if (bound === 'AMBIGUOUS_SERVICE') return { ok: false, reason: bound };
+    if (typeof bound.id !== 'string' || !ID.test(bound.id) || rows.filter(s => s.id === bound.id).length !== 1) return { ok: false, reason: 'NO_STABLE_ID' };
+    return { ok: true, contract: Object.freeze({ v: CONFIGURED_SEMANTIC_VERSION, serviceId: bound.id, anchor: String(bound.name),
+      anchorSource: source, attributes: Object.freeze([...attributes]), otherNeeds: proposal.otherNeeds === true, catalogRevision: evidence.version }) };
+  }
+  return { ok: false, reason: mention && !quoteIncluded(normalizeForQuote(input.question), normalizeForQuote(mention)) &&
+    !input.history.some(h => h.role === 'user' && quoteIncluded(normalizeForQuote(h.content), normalizeForQuote(mention)))
+    ? 'ANCHOR_NOT_CUSTOMER_WORDS' : 'UNKNOWN_SERVICE' };
+}
+export function sealConfiguredSemantic(key: string, identity: SemanticTurnIdentity, input: Input,
+  contract: Omit<ConfiguredSemanticContract, 'seal'>): ConfiguredSemanticContract {
+  if (!key) throw new Error('configured_semantic_key_missing');
+  return Object.freeze({ ...contract, seal: sealOf(key, identity, input, contract) });
+}
+/** Worker, at execution entry: the live tenant catalog is authoritative. Any mismatch refuses with an exact reason. */
+export function validateConfiguredSemantic(key: string, identity: SemanticTurnIdentity, input: Input, value: unknown,
+  services: unknown): { ok: true; request: BoundConfiguredRequest } | { ok: false; reason: ValidationRefusal } {
+  if (!configuredSemanticShapeValid(value)) return { ok: false, reason: 'MALFORMED' };
+  const { seal, ...contract } = value;
+  const expected = key ? sealOf(key, identity, input, contract) : '';
+  if (!expected || !timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(seal, 'hex'))) return { ok: false, reason: 'SEAL' };
+  if (operationalOrCancellation(input.question)) return { ok: false, reason: 'OPERATIONAL' };
+  const current = configuredServiceEvidence(identity.businessId, services);
+  if (!current || current.version !== contract.catalogRevision) return { ok: false, reason: 'STALE_CATALOG' };
+  const rows = activeServices(identity.businessId, services);
+  if (!Array.isArray(rows)) return { ok: false, reason: 'SERVICE_GONE' };
+  const row = rows.filter(s => s.id === contract.serviceId);
+  if (row.length !== 1 || String(row[0].name) !== contract.anchor) return { ok: false, reason: 'SERVICE_GONE' };
+  const words = anchorText(input, contract.anchorSource);
+  if (!words || bindService(rows, words, contract.anchor) !== row[0]) return { ok: false, reason: 'ANCHOR' };
+  if (!contract.attributes.every(a => valuePresent(row[0], a))) return { ok: false, reason: 'VALUE_MISSING' };
+  return { ok: true, request: Object.freeze({ serviceId: contract.serviceId, serviceName: contract.anchor,
+    attributes: contract.attributes, otherNeeds: contract.otherNeeds }) };
+}
+/** The single configured-service request plan used by every durable consumer once a request is bound (legacy grammar or semantic):
+ * identical to the existing direct plan (the customer's complete words as the obligation; verification still checks the whole request). */
+export function boundConfiguredServicePlan(question: string) {
+  const text = question.trim();
+  return { canonicalMeaning: text, queries: [text], queryLanguages: {}, requestKind: 'BUSINESS_INFORMATION', referenceResolution: 'NOT_REQUIRED' as const,
+    requestedFacets: [{ subject: 'customer request', attribute: text, questionType: 'description', obligations: [{ description: text, questionType: 'description' }] }] };
+}
+/** Durable carriage switch (default OFF). Requires the reviewed durable input allowlist migration
+ * (docs/designs/configured-semantic-carriage-package); without it the attachment must not carry the field. */
+export function configuredSemanticCarriageEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return env.ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE === 'true';
+}
