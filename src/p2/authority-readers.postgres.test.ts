@@ -9,6 +9,8 @@ import { coverageRow } from '../../tests/architecture/configured-result-envelope
 import { captureVerified, type KnowledgeScope, type KnowledgeTask, resultDigest, safeUnavailableKnowledge } from './knowledge-lifecycle';
 import { NativeKnowledgeRuntime } from './native-knowledge-runtime';
 import { createKnowledgeAuthority } from './knowledge-authority';
+import { configuredServiceEvidence } from '../ai/configured-service-evidence';
+import { deliverKnowledge } from './knowledge-runner';
 import { configureDurablePublicationScope } from './durable-publication-scope';
 import { SupabaseOrderedKnowledgeRepository } from './supabase-ordered-knowledge-repository';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
@@ -199,6 +201,68 @@ test('reader-first migration over the actual checked-in lifecycle, Knowledge and
   assert.equal(await repo.verified(legacy.task.scope,legacy.token,unavailable),true);
   assert.equal((await repo.get(legacy.task.scope,legacy.task.id))?.resultDigest,resultDigest(unavailable));
   assert.ok(await repo.finalize(legacy.task.scope,legacy.token));
+
+  const catalogEvidence = configuredServiceEvidence(3, [service]);
+  assert.ok(catalogEvidence);
+  const verifiedPrice = captureVerified({
+    protocol: 'evidence-first-v2',
+    text: 'Video Consultation costs 700 SEK.',
+    independentlyVerified: true,
+    completeRequiredFacts: true,
+    sources: [{ id: catalogEvidence.sourceId, revision: catalogEvidence.version }],
+  });
+  const providerTexts: string[] = [];
+  const transport: Parameters<typeof deliverKnowledge>[1] = {
+    authorize: authority,
+    resolve: async task => ({ ...task.scope, taskId: task.id, recipient: 'local-recipient' }),
+    eligible: async () => true,
+    send: async (_target, reply) => {
+      providerTexts.push(reply);
+      return { kind: 'API_ACCEPTED', providerMessageId: randomUUID() };
+    },
+  };
+  const currentPrice = await running();
+  assert.equal(await repo.verified(currentPrice.task.scope, currentPrice.token, verifiedPrice), true);
+  const currentDelivery = await repo.finalize(currentPrice.task.scope, currentPrice.token);
+  assert.ok(currentDelivery);
+  assert.equal(currentDelivery.text, verifiedPrice.text);
+  assert.equal((await repo.get(currentPrice.task.scope, currentPrice.task.id))?.resultDigest, resultDigest(verifiedPrice));
+  assert.equal((await deliverKnowledge(repo, transport, currentPrice.task.scope, currentPrice.task.id, currentDelivery.id, 'sender'))?.settled, true);
+  assert.equal(await deliverKnowledge(repo, transport, currentPrice.task.scope, currentPrice.task.id, currentDelivery.id, 'duplicate'), null);
+  assert.deepEqual(providerTexts, [verifiedPrice.text]);
+
+  const racedPrice = await running();
+  assert.equal(await repo.verified(racedPrice.task.scope, racedPrice.token, verifiedPrice), true);
+  const releasePriceWrite = await pg.holdTransaction(catalog(709, revisions(pg).catalog_generation), 'COMMIT');
+  let committedPriceWrite: Promise<void> | undefined;
+  const commitPriceWrite = () => committedPriceWrite ??= releasePriceWrite();
+  const racingRepo = new SupabaseOrderedKnowledgeRepository(pg.db, async scope => key(scope), async (task, phase) => {
+    const allowed = await authority(task, phase);
+    if (task.id === racedPrice.task.id && phase === 'finalize' && task.result?.protocol === 'evidence-first-v2') {
+      await commitPriceWrite();
+      assert.equal(allowed, true);
+    }
+    return allowed;
+  }, true);
+  let racedDelivery;
+  try {
+    racedDelivery = await racingRepo.finalize(racedPrice.task.scope, racedPrice.token);
+  } finally {
+    await commitPriceWrite();
+  }
+  // The legacy receipt is not an atomic catalog check. Delivery must recheck.
+  assert.ok(racedDelivery);
+  assert.equal(racedDelivery.text, verifiedPrice.text);
+  const stalePrice = await running();
+  assert.equal(await repo.verified(stalePrice.task.scope, stalePrice.token, verifiedPrice), true);
+  assert.equal((await repo.finalize(stalePrice.task.scope, stalePrice.token))?.text, unavailable.text);
+  assert.equal((await deliverKnowledge(repo, transport, racedPrice.task.scope, racedPrice.task.id, racedDelivery.id, 'sender'))?.settled, true);
+  assert.deepEqual(providerTexts, [verifiedPrice.text, unavailable.text]);
+  assert.deepEqual(JSON.parse(pg.sql(`SELECT knowledge_withdrawn_result FROM public.odin_tasks WHERE id=${literal(racedPrice.task.id)};`)),
+    {result:verifiedPrice,digest:resultDigest(verifiedPrice)});
+  pg.sql(catalog(700, revisions(pg).catalog_generation));
+  assert.equal((await repo.get(racedPrice.task.scope, racedPrice.task.id))?.resultDigest, resultDigest(unavailable));
+  assert.equal(await deliverKnowledge(repo, transport, racedPrice.task.scope, racedPrice.task.id, racedDelivery.id, 'duplicate'), null);
 
   const typed=await running();
   await assert.rejects(repo.verified(typed.task.scope,typed.token,storedResult(typed.task) as never),/knowledge_unverified_result/u);

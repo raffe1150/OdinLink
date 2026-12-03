@@ -1,26 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createKnowledgeAuthority } from './knowledge-authority';
+import { configuredServiceEvidence } from '../ai/configured-service-evidence';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
-import { resultDigest, type KnowledgeTask } from './knowledge-lifecycle';
+import { resultDigest, type KnowledgeTask, type VerifiedKnowledge } from './knowledge-lifecycle';
 const source: KnowledgeSource = { id: 'doc', businessId: 77, type: 'document', title: 'Synthetic', status: 'ready',
   content: 'Parking nearby.', createdAt: 'synthetic', updatedAt: 'synthetic', metadata: { segments: [{ text: 'Parking nearby.' }] } };
+const service = { id: 'consultation', name: 'Consultation', price: 1200, currency: 'SEK',
+  duration_minutes: 60, description: 'Synthetic consultation.', active: true };
 function fixture(duringEligibility?:()=>void) {
   let row: any = { conversation_key: 'canonical', knowledge_channel: 'whatsapp', knowledge_account: 'account', knowledge_sequence: 1 };
   let current = structuredClone(source); let eligible = true;
+  let catalog: { id: number; services: unknown } | null = { id: 77, services: [service] };
+  let catalogError: Error | null = null;
+  let catalogReads = 0, documentReads = 0;
   const result = { protocol: 'evidence-first-v2' as const, independentlyVerified: true as const, completeRequiredFacts: true as const,
     text: 'Parking nearby.', sources: [{ id: 'doc', revision: knowledgeSourceRevision(source) }] };
   const task: KnowledgeTask = { id: 'task', turnId: 'turn', eventId: 'event', acceptedAt: Date.now(), expiresAt: Date.now() + 40000,
     input: { question: 'Parking?', language: 'en', history: [] }, state: 'VERIFIED', revision: 1, fence: 1, lease: null,
     runAttempts: 1, maxRunAttempts: 3, modelAttempts: 2, maxModelAttempts: 4, checkpoint: 'extraction', scope: { businessId: 77, conversationId: 'conversation', channel: 'whatsapp', providerAccount: 'account' },
     sequence: 1, result, resultDigest: resultDigest(result) };
-  const db = { rpc: () => assert.fail('No writes'), from: () => {
-    const query: any = { select: () => query, eq: (name: string, value: any) => { assert.ok(['id', 'business_id'].includes(name)); return query; },
-      maybeSingle: async () => ({ data: row, error: null }) }; return query;
+  const db = { rpc: () => assert.fail('No writes'), from: (table: string) => {
+    assert.ok(['odin_conversations','businesses'].includes(table));
+    const query = {
+      select: (columns: string) => { if (table==='businesses') assert.equal(columns,'id,services'); return query; },
+      eq: (name: string, value: unknown) => {
+        if (table==='businesses') assert.deepEqual([name,value],['id',77]);
+        return query;
+      },
+      maybeSingle: async () => {
+        if (table==='businesses') {
+          catalogReads++;
+          return { data: catalog, error: catalogError };
+        }
+        return { data: row, error: null };
+      },
+    };
+    return query;
   } };
-  const authority = createKnowledgeAuthority(db, { list: async id => { assert.equal(id, 77); return [current]; } },
+  const authority = createKnowledgeAuthority(db, { list: async id => { assert.equal(id, 77); documentReads++; return [current]; } },
     { canonicalConversationKey: async () => 'canonical', eligible: async () => {duringEligibility?.();return eligible;} });
-  return { task, authority, change: (patch: Partial<KnowledgeSource>) => { current = { ...current, ...patch }; },
+  return { task, authority, catalog: (entry: typeof catalog) => { catalog = entry; },
+    failCatalog: () => { catalogError = Error('synthetic unavailable'); },
+    reads: () => ({ catalogReads,documentReads }),
+    change: (patch: Partial<KnowledgeSource>) => { current = { ...current, ...patch }; },
     revoke: () => { eligible = false; }, supersede: () => { row.knowledge_sequence++; }, rebind: () => { row.knowledge_account = 'other'; } };
 }
 test('stored verification flags require current exact source revision and provider/turn authority', async () => {
@@ -48,4 +71,81 @@ test('revoked provider eligibility also prevents creation of a final outbound en
 test('revocation while provider eligibility is pending is detected by a fresh source read',async()=>{
   const f=fixture(()=>f.change({status:'disabled'}));
   assert.equal(await f.authority(f.task,'send'),false);
+});
+
+const projected = configuredServiceEvidence(77, [service])!;
+const catalogPin = {id:projected.sourceId,revision:projected.version};
+function verifiedCatalog(task: KnowledgeTask, text: string, pins: readonly {id:string;revision:string}[] = [catalogPin]): KnowledgeTask {
+  const result: VerifiedKnowledge = {protocol:'evidence-first-v2',independentlyVerified:true,completeRequiredFacts:true,text,sources:pins};
+  return {...task,result,resultDigest:resultDigest(result)};
+}
+
+test('configured price, currency, duration and combined attributes validate unchanged catalog at both boundaries',async()=>{
+  for (const [language,text] of [
+    ['en','Consultation costs 1200 SEK.'], ['sv','En konsultation tar 60 minuter.'],
+    ['de','Der Preis ist in SEK angegeben.'], ['es','La consulta cuesta 1200 SEK y dura 60 minutos.'],
+    ['fa','هزینه مشاوره ۱۲۰۰ کرون است.'], ['ar','مدة الاستشارة ٦٠ دقيقة.'],
+  ]) {
+    const f=fixture();
+    const t=verifiedCatalog({...f.task,input:{...f.task.input,language}},text);
+    assert.equal(await f.authority(t,'finalize'),true);
+    assert.equal(await f.authority(t,'send'),true);
+    assert.deepEqual(f.reads(),{catalogReads:2,documentReads:0});
+  }
+});
+
+test('both authenticated boundaries reject changed or missing configured evidence',async()=>{
+  for (const entry of [
+    {id:77,services:[{...service,price:1210}]},
+    {id:77,services:[{...service,duration_minutes:30}]},
+    {id:77,services:[{...service,currency:'EUR'}]},
+    {id:77,services:[{...service,active:false}]},
+    {id:77,services:[]},
+    {id:77,services:null},
+    {id:88,services:[service]},
+    null,
+  ]) {
+    const f=fixture(), t=verifiedCatalog(f.task,'Consultation costs 1200 SEK.');
+    f.catalog(entry);
+    assert.equal(await f.authority(t,'finalize'),false);
+    assert.equal(await f.authority(t,'send'),false);
+  }
+  const f=fixture();
+  f.failCatalog();
+  assert.equal(await f.authority(verifiedCatalog(f.task,'Consultation costs 1200 SEK.'),'send'),false);
+});
+
+test('catalog pins reject forged revisions, cross-tenant IDs and unsupported namespaces',async()=>{
+  for (const id of ['configured-services:88','configured-services:077','configured-services:77:other','unknown:77']) {
+    const f=fixture();
+    assert.equal(await f.authority(verifiedCatalog(f.task,'Consultation costs 1200 SEK.',[{...catalogPin,id}]),'finalize'),false);
+    assert.deepEqual(f.reads(),{catalogReads:0,documentReads:0});
+  }
+  for (const revision of ['', 'not-a-hash','0'.repeat(64)]) {
+    const f=fixture(), result={...verifiedCatalog(f.task,'Consultation costs 1200 SEK.').result!,sources:[{...catalogPin,revision}]};
+    // An empty revision is rejected by the persisted codec before any lookup.
+    const resultDigestForTest = revision ? resultDigest(result as VerifiedKnowledge) : f.task.resultDigest;
+    assert.equal(await f.authority({...f.task,result,resultDigest:resultDigestForTest},'send'),false);
+  }
+});
+
+test('legacy catalog plus documentary evidence requires both authorities',async()=>{
+  const f=fixture(), t=verifiedCatalog(f.task,'Consultation costs 1200 SEK. Parking nearby.',
+    [catalogPin,{id:source.id,revision:knowledgeSourceRevision(source)}]);
+  assert.equal(await f.authority(t,'finalize'),true);
+  f.change({content:'Different parking policy.'});
+  assert.equal(await f.authority(t,'send'),false);
+});
+
+test('a change during provider eligibility is detected by the new catalog read',async()=>{
+  const f=fixture(()=>f.catalog({id:77,services:[{...service,price:1210}]}));
+  assert.equal(await f.authority(verifiedCatalog(f.task,'Consultation costs 1200 SEK.'),'send'),false);
+});
+
+test('legacy catalog snapshot retains content semantics after edit and restore',async()=>{
+  const f=fixture(), t=verifiedCatalog(f.task,'Consultation costs 1200 SEK.');
+  f.catalog({id:77,services:[{...service,price:1210}]});
+  assert.equal(await f.authority(t,'send'),false);
+  f.catalog({id:77,services:[{...service}]});
+  assert.equal(await f.authority(t,'send'),true);
 });

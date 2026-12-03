@@ -78,7 +78,7 @@ export class DisposableNativeKnowledgeDatabase {
       catch(error){return {data:null,error};}
     },
     from:(table:string)=>{
-      assert.ok(['odin_conversations','odin_inbox','odin_tasks','odin_outbox'].includes(table));let fields='*',where:string[]=[],order='',limit=1000,single=false,insert:any=null;
+      assert.ok(['businesses','odin_conversations','odin_inbox','odin_tasks','odin_outbox'].includes(table));let fields='*',where:string[]=[],order='',limit=1000,single=false,insert:any=null;
       const q:any={select:(v:string)=>{fields=v==='*'?'*':v.split(',').map(identifier).join(',');return q;},
         eq:(k:string,v:any)=>{where.push(identifier(k)+'='+literal(v));return q;},
         in:(k:string,v:any[])=>{where.push(identifier(k)+' IN ('+v.map(literal).join(',')+')');return q;},

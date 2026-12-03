@@ -1,6 +1,7 @@
 import { configuredResultBound, configuredResultProtocol, envelopeDigest, inventoryRevision } from './configured-result-envelope';
 import { knowledgeDatabaseRead, knowledgeOperation } from './knowledge-operation';
 import { knowledgeSourceRevision, SupabaseKnowledgeStorage, type KnowledgeService } from '../../knowledge';
+import { configuredServiceEvidence } from '../ai/configured-service-evidence';
 import { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, isReservedPin, snapshotRevision } from './reference-snapshot';
 import { safeUnavailableKnowledge, type KnowledgeAuthority, type KnowledgeTask } from './knowledge-lifecycle';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
@@ -40,7 +41,17 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
     if (!await read()) return false;
     if (!await provider.eligible(task)) return false;
     if (task.result.protocol === 'safe-unavailable-v1' && task.result.text !== safeUnavailableKnowledge(task.input.language).text) return false;
-    const live = task.result.sources.length ? await knowledgeOperation(()=>sources.list(scope.businessId)) : [];
+    const snapshotPin = task.result.sources.find(s => s.id === SNAPSHOT_PIN_ID);
+    const corpusPin = task.result.sources.find(s => s.id === CORPUS_PIN_ID);
+    const catalogId = `configured-services:${scope.businessId}`;
+    const catalogPin = task.result.sources.find(s => s.id === catalogId);
+    const cited = task.result.sources.filter(s => !isReservedPin(s.id) && s.id !== catalogId);
+    if (snapshotPin && corpusPin || cited.some(s => s.id.includes(':'))) return false;
+    // The virtual catalog pin belongs only to Evidence First. Reference
+    // snapshot pins and typed configured results keep their own contracts.
+    if (catalogPin && (typed || snapshotPin || corpusPin || !/^[a-f0-9]{64}$/u.test(catalogPin.revision))) return false;
+    const live = typed || snapshotPin || corpusPin || cited.length
+      ? await knowledgeOperation(()=>sources.list(scope.businessId)) : [];
     // Complete-snapshot results (Reference Knowledge verified absence / partial) carry the reserved pin SNAPSHOT_PIN_ID whose revision
     // is the digest of the exact source membership. Exact comparison, no timestamps: the tenant's live membership must be exactly the
     // pinned ready set (nothing added, removed, modified, newly ready, or still being extracted). Results without the pin: unchanged.
@@ -54,10 +65,6 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
       }));
       if (error || data !== true) return false;
     }
-    const snapshotPin = task.result.sources.find(s => s.id === SNAPSHOT_PIN_ID);
-    const corpusPin = task.result.sources.find(s => s.id === CORPUS_PIN_ID);
-    const cited = task.result.sources.filter(s => !isReservedPin(s.id));
-    if (snapshotPin && corpusPin) return false;
     if (corpusPin) {
       // Complete answers: cited sources stay exact (loop below) AND the whole ready corpus must be the one the answer was derived from.
       const tenant = live.filter(s => s.businessId === scope.businessId);
@@ -75,6 +82,13 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
     for (const source of cited) {
       const matches = live.filter(s => s.id === source.id && s.businessId === scope.businessId && s.status === 'ready');
       if (matches.length !== 1 || knowledgeSourceRevision(matches[0]) !== source.revision) return false;
+    }
+    if (catalogPin) {
+      const { data, error } = await knowledgeDatabaseRead(db.from('businesses')
+        .select('id,services').eq('id', scope.businessId).maybeSingle());
+      if (error || !data || Number(data.id) !== scope.businessId) return false;
+      const current = configuredServiceEvidence(scope.businessId, data.services);
+      if (current?.sourceId !== catalogPin.id || current.version !== catalogPin.revision) return false;
     }
     // Source checks follow provider I/O; do not reuse a preflight source snapshot.
     // Recheck after async evidence/provider reads. SQL then atomically rechecks
