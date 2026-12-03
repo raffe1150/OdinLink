@@ -1,3 +1,4 @@
+import { configuredResultProtocol, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeOperation, knowledgeOperationSignal, knowledgeExecutionDeadline, KNOWLEDGE_OPERATION_LIMITS } from './knowledge-operation';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
 import { durableTiming, durableTraceFor, emitDurableTiming, inDurableTrace, timeDurableWork } from './durable-knowledge-trace';
@@ -19,7 +20,7 @@ export type KnowledgeExecutor = (task: KnowledgeTask, context: Readonly<{
   ownsLease?(): Promise<boolean>;
   reserveModelAttempt(): Promise<void>;
   checkpoint(stage: Checkpoint): Promise<void>;
-}>) => Promise<VerifiedKnowledge | null>;
+}>) => Promise<VerifiedKnowledge | ConfiguredResult | null>;
 export type RunnerEvent = Readonly<{ turnId: string; channel: KnowledgeScope['channel'];
   fence: number; attempt: number;
   stage: 'claimed' | 'execution_error' | 'lease_lost' | 'failed' | 'verified' | 'finalized' | 'stopped' | 'send_claimed' | 'transport_result' | 'settlement_failed' | 'settled';
@@ -112,7 +113,7 @@ export class KnowledgeRunner {
           // even if its configured model or financial owner has since changed.
           const priorAttempt = claimed.runAttempts > 1 && claimed.modelAttempts > 0;
           if (claimed.publicationV2 && priorAttempt) durableTiming('recovery_final_only', { priorModelAttempts: claimed.modelAttempts });
-          let result: VerifiedKnowledge | null;
+          let result: VerifiedKnowledge | ConfiguredResult | null;
           try {
             result = claimed.publicationV2 && (claimed.finalOnly || priorAttempt || Date.now() >= deadlineAt) ? fallback()
               : await knowledgeOperation(executionSignal=>this.execute(claimed, { signal: executionSignal, expiresAt: claimed.expiresAt, deadlineAt,
@@ -156,8 +157,12 @@ export class KnowledgeRunner {
           result ??= fallback();
           current();
           if (!result) { this.event(claimed, await knowledgeOperation(()=>this.repository.fail(scope, token),{signal}) ? 'failed' : 'lease_lost'); return null; }
-          if (!await timeDurableWork('persist_result', () => knowledgeOperation(()=>this.repository.verified(scope, token, captureVerified(result)),{signal}),
-            { independentlyVerified: result.independentlyVerified })) return null;
+          const typed = result.protocol === configuredResultProtocol;
+          const accepted = await timeDurableWork('persist_result', () => knowledgeOperation(
+            ()=>this.repository.verified(scope, token, result.protocol === configuredResultProtocol ? result : captureVerified(result)),{signal}),
+            { independentlyVerified: result.independentlyVerified });
+          if (!accepted && (!typed || !claimed.publicationV2 || !await knowledgeOperation(
+            ()=>this.repository.verified(scope, token, safeUnavailableKnowledge(claimed.input.language)),{signal}))) return null;
           this.event(claimed, 'verified');
         }
         current();

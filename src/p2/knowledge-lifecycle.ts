@@ -84,7 +84,7 @@ export interface KnowledgeLifecycleRepository {
   ownsLease?(scope: KnowledgeScope, token: TaskToken): Promise<boolean>;
   reserveModelAttempt(scope: KnowledgeScope, token: TaskToken): Promise<boolean>;
   checkpoint(scope: KnowledgeScope, token: TaskToken, checkpoint: Checkpoint): Promise<boolean>;
-  verified(scope: KnowledgeScope, token: TaskToken, result: VerifiedKnowledge): Promise<boolean>;
+  verified(scope: KnowledgeScope, token: TaskToken, result: VerifiedKnowledge | ConfiguredResult): Promise<boolean>;
   fail(scope: KnowledgeScope, token: TaskToken): Promise<boolean>;
   interrupt?(scope:KnowledgeScope,token:TaskToken):Promise<boolean>;
   deferDelivery?(scope: KnowledgeScope, taskId: string, deliveryId: string): Promise<boolean>;

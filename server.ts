@@ -1,3 +1,4 @@
+import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
 import { isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
 import { classifyKnowledgeFallback, contextualKnowledgeFallback, previousAssistantReply } from './src/ai/knowledge-fallback';
@@ -5682,6 +5683,24 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
           configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
+          ...(mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION) ? {
+            mixedAuthority: {
+              generation: async signal => {
+                if (!mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION)) return null;
+                const { data, error } = await knowledgeDatabaseRead(supabase!.rpc('odin_mixed_authority_generation_v1',
+                  { p_business: task.scope.businessId }).abortSignal(signal));
+                return !error && Number.isSafeInteger(data) && data > 0 ? data : null;
+              },
+              services: async signal => {
+                const { data, error } = await knowledgeDatabaseRead(supabase!.from('businesses').select('services')
+                  .eq('id',task.scope.businessId).abortSignal(signal).maybeSingle());
+                return error ? null : data?.services;
+              },
+              documents: signal => new SupabaseKnowledgeStorage(supabase!).list(task.scope.businessId,{signal}),
+              excluded: question => isExistingAppointmentLookupIntent(question) || isRecentCompletedBookingStatusQuestion(question) || isRescheduleIntent(question),
+              configuredPolicy: question => configuredPolicyQuestion(question,tenantConfig),
+            },
+          } : {}),
           diagnostic:event=>runOptionalDiagnostic(()=>console.info('[ReferenceKnowledge]',JSON.stringify(event)))});
         if(reference.admitted) return reference.result;
       }

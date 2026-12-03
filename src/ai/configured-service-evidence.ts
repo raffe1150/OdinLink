@@ -2,13 +2,19 @@ import { createHash } from 'node:crypto';
 import { type AnswerUnit, type Evidence } from './business-information-answer-plan';
 /** Structured service data is a separate authority, never a document revision.
  * Unknown fields and credentials cannot enter the model evidence envelope. */
-export function configuredServiceEvidence(businessId:number, services:unknown): Evidence | null {
- if (!Number.isSafeInteger(businessId) || businessId<=0 || !Array.isArray(services)) return null;
- const catalog=services.filter(s=>s && typeof s.name==='string' && s.name.trim() && s.active!==false).map(s=>({
+export function configuredServiceFacts(services: unknown): readonly Readonly<{
+ name:string; description?:string; price?:number; currency?:string; durationMinutes?:number;
+}>[] {
+ if (!Array.isArray(services)) return [];
+ return services.filter(s=>s && typeof s.name==='string' && s.name.trim() && s.active!==false).map(s=>({
   name:s.name, ...(typeof s.description==='string'?{description:s.description}:{}),
   ...(Number.isFinite(s.price)?{price:s.price}:{}), ...(typeof s.currency==='string'?{currency:s.currency}:{}),
   ...(Number.isFinite(s.durationMinutes??s.duration_minutes??s.duration)?{durationMinutes:s.durationMinutes??s.duration_minutes??s.duration}:{}),
  }));
+}
+export function configuredServiceEvidence(businessId:number, services:unknown): Evidence | null {
+ if (!Number.isSafeInteger(businessId) || businessId<=0) return null;
+ const catalog=configuredServiceFacts(services);
  if(!catalog.length)return null;
  const text=JSON.stringify({authority:'structured_services',services:catalog});
  const version=createHash('sha256').update(text).digest('hex');

@@ -379,3 +379,66 @@ for (const channel of incidentChannels) for (const language of Object.keys(quest
     nextEvent++;
   });
 }
+
+for (const channel of incidentChannels) test(`${channel}: actual native intake reaches the owner-gated mixed Reference producer once`,async t=>{
+  const {mixedReferenceSelected,prepareMixedAuthority} = await import('../../../p2/mixed-reference-authority');
+  const f = fixture(t,channel,'en');
+  const service = {id:'initial',name:'Initial Assessment',active:true,price:700,currency:'SEK',durationMinutes:45};
+  const config = {...incidentConfig,services:[service]};
+  const eventId = String(nextEvent++);
+  const question = 'How much does Initial Assessment cost? Where can I park?';
+  await nativeInbound(channel,question,eventId);
+  await nativeInbound(channel,question,eventId);
+  assert.equal(f.attached.length,1);
+  assert.equal(f.attached[0].question,question);
+  const scope = {businessId:incidentConfig.id,channel,providerAccount:f.scopes.get(eventId)!.account,conversationId:shadowConversation};
+  const task: KnowledgeTask = {id:'fixture-task',turnId:'fixture-turn',eventId,scope,input:f.attached[0],acceptedAt:1,expiresAt:75_001,
+    state:'RUNNING',publicationV2:true,revision:1,sequence:1,fence:1,runAttempts:1,modelAttempts:0,maxRunAttempts:3,maxModelAttempts:4,
+    checkpoint:null,result:null,resultDigest:null,lease:null};
+  const reader = {generation:async()=>2,services:async()=>[service],excluded:()=>false,
+    configuredPolicy:(q:string)=>boundary.configuredPolicyQuestionForTest(q,config)};
+  assert.equal(mixedReferenceSelected(task,`${scope.businessId}:${channel}:${shadowConversation}`),true);
+  const plan=prepareMixedAuthority(task,[service],2,reader);
+  assert.ok(plan);
+  const document: KnowledgeSource = {id:'parking',businessId:scope.businessId,type:'text',title:'Parking',status:'ready',
+    content:'Parking is in the north garage.',metadata:{},createdAt:'',updatedAt:''};
+  const corpus = pinCorpus(scope.businessId,[{...document,revision:knowledgeSourceRevision(document)},...plan.sources]).corpus!;
+  const texts = ['The Initial Assessment costs 700 SEK.','You can park in the north garage.'];
+  const descriptions = [...plan.configuredIdentities,JSON.stringify([0,'Where can I park?','location',[]])];
+  const answers: AnswerOutput = {language:'en',draft:'',obligations:descriptions.map((description,i)=>({id:'o'+i,description,status:'answered'})),
+    units:texts.map((text,i)=>({id:'u'+i,text,modality:'descriptive',conditions:[],citations:[],addresses:['o'+i],
+      evidence:[corpus.evidence.passages.find(p=>p.sourceId===(i===0?plan.sources[0].id:document.id))!.ref]}))};
+  const calls: ProviderRequest[] = [];
+  const provider = scriptedProvider({answer:answers,verifier:approvingVerifier(sent=>descriptions.map((description,i)=>({
+    id:'v'+i,description,kind:'information',availableInSources:true,sourcesConflict:false,status:'complete',
+    coveredByUnits:sent.slice(i,i+1).map(u=>u.id),missingInformation:[],
+  })))},calls);
+  const moneyStages:string[]=[];
+  const result=await executeReferenceKnowledgeTask(task,{signal:new AbortController().signal,expiresAt:task.expiresAt,
+    reserveModelAttempt:async()=>{},checkpoint:async()=>{}},async()=>true,{
+    mixedAuthority:reader,configuredPolicyAuthority:t=>boundary.referenceConfiguredPolicyDecisionForTest(t,config,undefined,()=>{}),
+    listSources:async()=>[document],remainingMs:()=>60_000,now:()=>1,
+    owner:()=>({id:'fixture',approvalReference:'test',providerProjectId:'proj_test',businessIds:[scope.businessId],
+      maximumRequestNanoUsd:300_000_000,maximumTurnNanoUsd:900_000_000,reserve:async q=>{
+        assert.equal(q.requestKey,inboundMessageSpendKey({businessId:scope.businessId,channel,account:scope.providerAccount,eventId}));
+        moneyStages.push(q.stage);return {id:q.stage,reservationKey:q.reservationKey,maximumNanoUsd:q.maximumNanoUsd};
+      },settle:async()=>{},retainUnknown:async()=>assert.fail('unexpected uncertain hold')}),
+    transport:async (value,signal,_project,deadlineAt)=>{
+      assert.equal(deadlineAt,20_001);
+      const body=value as {input:string;instructions:string;max_output_tokens:number;text:{format:{name:string;schema:Record<string,unknown>}}};
+      const role=body.text.format.name.includes('answer')?'answer':'verifier';
+      const response=await provider({role,signal,deadlineAt,input:body.input,instructions:body.instructions,
+        schemaName:body.text.format.name,schema:body.text.format.schema,maxOutputTokens:body.max_output_tokens});
+      return {status:200,json:{id:'resp_'+role,model:'gpt-6.1-sol',status:'completed',output:[{content:[{type:'output_text',text:response.text}]}],
+        usage:{input_tokens:300,output_tokens:100}}};
+    },
+  });
+  assert.ok(result.admitted && result.result?.protocol==='configured-evidence-v1');
+  assert.match(result.result.text,/700 SEK/);
+  assert.match(result.result.text,/north garage/);
+  assert.equal(calls.length,2);
+  assert.equal(f.reservations.length,1);
+  assert.deepEqual(moneyStages,['extraction','verification']);
+  assert.deepEqual(f.sends,[]);
+  assert.deepEqual(f.forbiddenCalls,[]);
+});

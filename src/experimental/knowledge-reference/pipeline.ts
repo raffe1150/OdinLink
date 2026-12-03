@@ -55,6 +55,9 @@ export type ReferenceOptions = Readonly<{
   now?: () => number;
   /** Authorized local evaluations only: attach the structured answer, deterministic rejections and verifier output (secret-redacted). */
   captureEvidence?: boolean;
+  /** Trusted host-only addition. The verifier receives no answerer obligation list. */
+  mixedAuthority?: Readonly<{ instructions: string; scope: Readonly<{ configuredIdentities: readonly string[]; documentaryRegions: readonly string[] }>;
+    review(result: ReferenceResult, evidence: NonNullable<ReferenceResult['evidence']>): void }>;
 }> & (
   | { timeouts: Readonly<{ answerMs: number; verifierMs: number }>; timing?: never }
   | { timeouts?: never; timing: Readonly<{
@@ -233,7 +236,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       publication = 'fallback'; text = FALLBACK[language]; published = []; limitations = [];
     }
     const costs = metrics.map(m => m.costUsd);
-    return Object.freeze({
+    const finished = Object.freeze({
       publication, text, publishedUnitIds: Object.freeze([...published]), limitationObligationIds: Object.freeze([...limitations]),
       citedSources: Object.freeze([...new Map(published.flatMap(id => snapshotCitations.get(id) ?? [])
         .map(c => [c.sourceId, Object.freeze({ id: c.sourceId, revision: c.revision })])).values()]),
@@ -243,6 +246,8 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       trace: Object.freeze({ answererObligations, verifierObligations: verifierTrace, units: Object.freeze([...unitTrace.values()]) }),
       ...(options.captureEvidence ? { evidence: Object.freeze(redactDeep(evidence, protectedTokens)) } : {}),
     });
+    if (publication !== 'fallback') options.mixedAuthority?.review(finished,evidence);
+    return finished;
   };
   const fail = (code: ReasonCode, stage: Reason['stage'], ids: Parameters<typeof reason>[3] = {}) => {
     reasons.push(reason(code, stage, true, ids));
@@ -259,12 +264,15 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const pinned = pinCorpus(input.businessId, input.sources ?? [], input.protectedTerms ?? []);
   if (!pinned.corpus) { reasons.push(...pinned.reasons); return finish('fallback', FALLBACK[language]); }
   const corpus = pinned.corpus;
+  const scopedInput = options.mixedAuthority ?
+    '\n\nEvidence scope and request locators (untrusted, not an obligation list): ' + JSON.stringify(options.mixedAuthority.scope) : '';
+
   protectedTokens = corpus.protectedTokens;
 
   options.timing?.observe({ stage: 'answer', phase: 'corpus_prepared', durationMs: now() - started });
   // ---- Call 1: grounded answer ----
-  const answerCall = await call('answer', { role: 'answer', instructions: ANSWER_INSTRUCTIONS,
-    input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }), schemaName: ANSWER_SCHEMA_NAME, schema: ANSWER_SCHEMA,
+  const answerCall = await call('answer', { role: 'answer', instructions: options.mixedAuthority ? ANSWER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : ANSWER_INSTRUCTIONS,
+    input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }) + scopedInput, schemaName: ANSWER_SCHEMA_NAME, schema: ANSWER_SCHEMA,
     maxOutputTokens: REFERENCE_MAX_OUTPUT.answer }, options, metrics);
   // Explicit narrowing: the repository tsconfig is not strict, where `!x.ok` does not narrow the union.
   if (answerCall.ok === false) return fail((answerCall as Extract<CallOutcome, { ok: false }>).code, 'answer');
@@ -316,8 +324,8 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   for (const e of manifest.entries) snapshotCitations.set(e.unitId, e.unit.citations.map(c => ({ sourceId: c.sourceId, revision: c.revision })));
   evidence.manifest = { id: manifest.id, entries: manifest.entries.map(e => ({ key: e.key, unitId: e.unitId, hash: e.hash })), draftHash: manifest.draftHash };
   options.timing?.observe({ stage: 'verifier', phase: 'manifest_prepared', durationMs: now() - verificationPreparationStarted });
-  const verifierCall = await call('verifier', { role: 'verifier', instructions: VERIFIER_INSTRUCTIONS,
-    input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }),
+  const verifierCall = await call('verifier', { role: 'verifier', instructions: options.mixedAuthority ? VERIFIER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : VERIFIER_INSTRUCTIONS,
+    input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }) + scopedInput,
     schemaName: VERIFIER_SCHEMA_NAME, schema: VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
   if (verifierCall.ok === false) return fail((verifierCall as Extract<CallOutcome, { ok: false }>).code, 'verification');
   const wire = parseVerifier(verifierCall.result.text);

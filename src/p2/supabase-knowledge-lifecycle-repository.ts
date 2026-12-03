@@ -1,4 +1,4 @@
-import { configuredResultBound, configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
+import { configuredResultBound, configuredResultBytes, configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
 import { knowledgeDatabaseRead } from './knowledge-operation';
 import {
   boundedInteger, captureInput, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, requireProviderId, snapshot, validateScope,
@@ -52,7 +52,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
       .eq('business_id', s.businessId).eq('conversation_id', s.conversationId).eq('channel', s.channel)
       .eq('provider_scope', s.providerAccount).eq('id', row.knowledge_inbox_id).maybeSingle());
     if (!inbox) throw new Error('knowledge_database_ingress_missing');
-    const binding = { scope: s, turnId: row.knowledge_turn_id, eventId: inbox.provider_event_id, sequence: Number(row.knowledge_sequence) };
+    const binding = { scope: s, turnId: row.knowledge_turn_id, eventId: inbox.provider_event_id, sequence: Number(row.knowledge_sequence), input: captureInput(row.payload) };
     let stored: KnowledgeTask['result'] = null;
     if (row.knowledge_result) {
       try {
@@ -65,7 +65,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
     }
     return snapshot({ id: row.id, turnId: row.knowledge_turn_id, eventId: inbox.provider_event_id, scope: s,
       sequence: Number(row.knowledge_sequence), acceptedAt: date(row.knowledge_accepted_at), expiresAt: date(row.knowledge_expires_at),
-      input: captureInput(row.payload), state: row.knowledge_state, revision: Number(row.task_revision), fence: Number(row.knowledge_fence),
+      input: binding.input, state: row.knowledge_state, revision: Number(row.task_revision), fence: Number(row.knowledge_fence),
       lease: row.knowledge_owner && row.knowledge_lease_until ? { owner: row.knowledge_owner, fence: Number(row.knowledge_fence), until: date(row.knowledge_lease_until) } : null,
       runAttempts: row.knowledge_run_attempts, maxRunAttempts: row.knowledge_max_runs,
       modelAttempts: row.knowledge_model_attempts, maxModelAttempts: row.knowledge_max_models,
@@ -168,6 +168,14 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
   async reserveModelAttempt(s: KnowledgeScope, t: TaskToken) { return Boolean(await this.transition(s, t.taskId, 'model_attempt', this.token(t))); }
   async checkpoint(s: KnowledgeScope, t: TaskToken, checkpoint: Checkpoint) { return Boolean(await this.transition(s, t.taskId, 'checkpoint', { ...this.token(t), checkpoint })); }
   async verified(s: KnowledgeScope, t: TaskToken, result: Parameters<KnowledgeLifecycleRepository['verified']>[2]) {
+    if (result.protocol === configuredResultProtocol) {
+      if (!this.authorityReaders || !this.lifecycleV2) return false;
+      const parsed = readStoredKnowledgeResult(result);
+      if (parsed.protocol !== configuredResultProtocol || !Array.isArray(parsed.configured)) throw Error('knowledge_unverified_result');
+      return Boolean(await this.transition(s,t.taskId,'verified',{
+        ...this.token(t), result: parsed, configuredResultBytes: configuredResultBytes(parsed), resultReaderVersion: 1,
+      }));
+    }
     return Boolean(await this.transition(s, t.taskId, 'verified', { ...this.token(t), result: captureVerified(result) }));
   }
   async fail(s: KnowledgeScope, t: TaskToken) { return Boolean(await this.transition(s, t.taskId, 'fail', this.token(t))); }

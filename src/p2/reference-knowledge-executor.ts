@@ -16,6 +16,8 @@
  * retained, never released. The provider transport is injected; none is installed by this file.
  */
 import { createHash } from 'node:crypto';
+import { MIXED_REFERENCE_INSTRUCTIONS, mixedReferenceResult, prepareMixedAuthority, type MixedAuthorityReader } from './mixed-reference-authority';
+import type { ConfiguredResult } from './configured-result-envelope';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './knowledge-lifecycle';
 import { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
@@ -24,6 +26,7 @@ import type { KnowledgeExecutor } from './knowledge-runner';
 import { knowledgeExecutionDeadline } from './knowledge-operation';
 import { trackDurableProviderWork } from './durable-knowledge-trace';
 import { canonicalMessageSpendActive, inboundMessageSpendKey, KNOWLEDGE_SOL_RATES, type KnowledgeBudgetOwner, type KnowledgeCostQuote, type KnowledgeUsage } from '../ai/knowledge-model-policy';
+import { numbersIn } from '../experimental/knowledge-reference/text-checks';
 import { runReferenceAnswer, responsesBody, REFERENCE_MAX_OUTPUT, type ProviderRequest, type ProviderResult, type ReferenceProvider,
   type ReferenceResult, type SourceRecord } from '../experimental/knowledge-reference/index';
 
@@ -368,43 +371,75 @@ export type ReferenceExecutorDeps = Readonly<{
    * (cancellation, configured catalog/prices, opening hours). Such tasks are never admitted: the existing engine answers them with the
    * configured policy as authoritative evidence, so an uploaded document cannot override it. */
   configuredPolicyAuthority?: (task: KnowledgeTask) => boolean;
+  mixedAuthority?: MixedAuthorityReader;
   diagnostic?: (event: Readonly<Record<string, unknown>>) => void;
 }>;
 
 /** Pre-execution admission happens BEFORE any provider call; a refusal returns `{ admitted: false }` so the host can keep using its
  * existing engine. After admission, any failure yields null (safe unavailable), never the old engine. */
 export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context: Parameters<KnowledgeExecutor>[1],
-  current: () => Promise<boolean>, deps: ReferenceExecutorDeps): Promise<{ admitted: false; refusal: AdmissionRefusal } | { admitted: true; result: VerifiedKnowledge | null }> {
+  current: () => Promise<boolean>, deps: ReferenceExecutorDeps): Promise<{ admitted: false; refusal: AdmissionRefusal } | { admitted: true; result: VerifiedKnowledge | ConfiguredResult | null }> {
   const emit = (e: Record<string, unknown>) => { try { deps.diagnostic?.({ turnId: task.turnId, ...e }); } catch { /* diagnostics never affect results */ } };
   // Recovery after interruption: once any model attempt was reserved for this task (or the runner marked it final-only), the reference
   // engine never calls a provider again; the task ends with the fixed safe-unavailable reply (no repeated spend, no old engine).
   if (task.finalOnly || task.modelAttempts > 0) { emit({ stage: 'recovery', outcome: 'final_only' }); return { admitted: true, result: null }; }
-  if (deps.configuredPolicyAuthority?.(task)) { emit({ stage: 'admission', refusal: 'CONFIGURED_POLICY_AUTHORITY' }); return { admitted: false, refusal: 'CONFIGURED_POLICY_AUTHORITY' }; }
+  const veto = deps.configuredPolicyAuthority?.(task) === true;
+  const refused = () => {
+    emit({ stage: 'admission', refusal: 'CONFIGURED_POLICY_AUTHORITY' });
+    return { admitted: false, refusal: 'CONFIGURED_POLICY_AUTHORITY' } as const;
+  };
+  if (veto && !deps.mixedAuthority) return refused();
   const owner = deps.owner(task.scope.businessId);
   if (!owner || !owner.businessIds.includes(task.scope.businessId)) { emit({ stage: 'admission', refusal: 'NO_MONEY_OWNER' }); return { admitted: false, refusal: 'NO_MONEY_OWNER' }; }
   const now = deps.now ?? Date.now;
   const preparationStarted = now();
-  emit({ stage: 'preparation', phase: 'sources_started' });
-  const listed = await deps.listSources(task.scope.businessId, context.signal);
-  // The worker's compute deadline also bounds the Reference preparation work.
   const deadlineAt = context.deadlineAt ?? knowledgeExecutionDeadline(task);
+  emit({ stage: 'preparation', phase: 'sources_started' });
+  // Bracket independent catalog and document reads with the SAME monotonic
+  // generation. A commit between them invalidates the snapshot, including ABA.
+  const reader = deps.mixedAuthority;
+  const epoch = reader ? await reader.generation(context.signal).catch(() => null) : null;
+  const mixed = epoch && reader ? prepareMixedAuthority(task,
+    await reader.services(context.signal).catch(() => null),epoch,reader) : null;
+  if (veto && !mixed) return refused();
+  const listed = await (mixed && reader?.documents ? reader.documents(context.signal) : deps.listSources(task.scope.businessId, context.signal));
+  const mixedCurrent = async () => !!mixed && !!reader &&
+    !context.signal.aborted && await reader.generation(context.signal).catch(() => null) === mixed.generation;
+  if (mixed && (!await mixedCurrent() || listed.some(s => s.status !== 'deleted' && s.status !== 'ready'))) return refused();
   emit({ stage: 'preparation', phase: 'sources_listed', durationMs: now() - preparationStarted, remainingMs: deadlineAt - now() });
   const remainingMs = Math.min(deps.remainingMs(task), deadlineAt - now());
   const a = admit(task, listed, { remainingMs, maximumRequestNanoUsd: owner.maximumRequestNanoUsd, maximumTurnNanoUsd: owner.maximumTurnNanoUsd });
   if (!a.records) { emit({ stage: 'admission', refusal: a.refusal, estimate: a.estimate }); return { admitted: false, refusal: a.refusal! }; }
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };
   const pinned = a.records.map(r => ({ id: r.id, revision: r.revision! }));
+  const records = mixed ? [...a.records, ...mixed.sources] : a.records;
+  if (mixed) {
+    const added = bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify([mixed.configuredIdentities,mixed.regions]));
+    const extra = worstNano(added) - worstNano(0);
+    if (a.estimate!.answerNano + extra > owner.maximumRequestNanoUsd ||
+        a.estimate!.verifierNano + extra > owner.maximumRequestNanoUsd ||
+        a.estimate!.answerNano + a.estimate!.verifierNano + 2 * extra > owner.maximumTurnNanoUsd)
+      return { admitted: false, refusal: 'COST_ABOVE_OWNER_LIMIT' };
+    emit({ stage: 'preparation', phase: 'mixed_sources', additionalBytes: added });
+  }
   const revalidate = async (businessId: number, ids: readonly string[]) => {
+    if (mixed) return businessId === task.scope.businessId && await mixedCurrent() ?
+      new Map(records.filter(s => ids.includes(s.id)).map(s => [s.id,s.revision!])) : new Map<string,string>();
     const live = await deps.listSources(businessId, context.signal);
     return new Map(live.filter(s => s.businessId === businessId && s.status === 'ready' && ids.includes(s.id)).map(s => [s.id, knowledgeSourceRevision(s)]));
   };
   const adaptive = deps.adaptiveExtraction?.(task) === true;
   let extractionExtended = false;
+  let typed: ConfiguredResult | null = null;
   const result = await runReferenceAnswer({ businessId: task.scope.businessId, question: task.input.question, language: a.language!,
-    history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: a.records,
+    history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: records,
     ...(task.input.interpretation ? { interpretation: task.input.interpretation } : {}) },
   { provider: moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
-      current, now, observe: emit }), revalidate, now,
+      current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now,
+    ...(mixed ? {mixedAuthority: { instructions: MIXED_REFERENCE_INSTRUCTIONS, scope: { configuredIdentities:mixed.configuredIdentities, documentaryRegions:mixed.regions },
+      review: (published, evidence) => {
+        typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value)=>numbersIn(text,[a.language!]).has(value));
+      } }} : {}),
     timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: emit, stageDeadline: (role, startedAt) => {
       const remaining = deadlineAt - startedAt;
       const baseline = referenceStageBudgetMs(role, remaining);
@@ -425,6 +460,11 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     } } });
   emit({ stage: 'result', publication: result.publication, reasons: result.reasons.map(r => r.code), totalMs: result.metrics.totalMs });
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };   // lease/turn lost: never publish
+  if (mixed) {
+    const fresh = await mixedCurrent();
+    emit({ stage: 'publication', outcome: !fresh ? 'mixed_snapshot_stale' : typed ? 'mixed_verified' : 'mixed_coverage_refused' });
+    return { admitted: true, result: fresh ? typed : null };
+  }
   const complete = result.publication === 'complete_draft' || result.publication === 'complete_units';
   if (!complete && result.publication !== 'fallback') {
     // A verified absence is relative to the WHOLE snapshot: the tenant's ready set must be exactly what was pinned.

@@ -4,7 +4,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DisposableNativeKnowledgeDatabase } from '../../tests/helpers/disposable-native-knowledge-db';
-import { readStoredKnowledgeResult, envelopeDigest, configuredResultProtocol, inventoryRevision } from './configured-result-envelope';
+import { readStoredKnowledgeResult, envelopeDigest, configuredInputRevision, configuredResultBytes, configuredResultProtocol, inventoryRevision, obligationIdentity, pinKey, type ConfiguredPin, type ConfiguredResult } from './configured-result-envelope';
 import { coverageRow } from '../../tests/architecture/configured-result-envelope';
 import { captureVerified, type KnowledgeScope, type KnowledgeTask, resultDigest, safeUnavailableKnowledge } from './knowledge-lifecycle';
 import { NativeKnowledgeRuntime } from './native-knowledge-runtime';
@@ -331,4 +331,76 @@ test('reader-first migration over the actual checked-in lifecycle, Knowledge and
   const recreated=revisions(pg,newTenant);
   assert.ok(recreated.authority_epoch>tombstone.authority_epoch);
   assert.equal(recreated.catalog_generation,2);
+  // Exercise the new migrated acceptance path using the same real repository,
+  // tasks and money schema. All rows and the candidate reply are synthetic.
+  const producer = file(migrations+'20261203090000_odin_mixed_reference_producer.sql');
+  pg.sql(producer);
+  assert.equal(pg.sql("SELECT has_function_privilege('authenticated','public.odin_mixed_authority_generation_v1(bigint)','execute');"),'f');
+  assert.equal(pg.sql(asService+'SELECT public.odin_mixed_authority_generation_v1(3);'),String(revisions(pg).authority_epoch));
+  assert.equal(pg.sql('BEGIN; ALTER TABLE public.knowledge_sources DISABLE TRIGGER z_odin_document_revision; '+
+    asService+'SELECT public.odin_mixed_authority_generation_v1(3); ROLLBACK;'),'');
+
+  pg.sql(asService+`DELETE FROM public.knowledge_sources WHERE business_id=3 AND id<>${literal(sourceId)};`);
+  pg.sql(catalog(700,revisions(pg).catalog_generation));
+  const livePin = {id:sourceId,revision:knowledgeSourceRevision(JSON.parse(pg.sql(sourceSql)))};
+  async function forAcceptance() {
+    const row = await running();
+    assert.equal(await repo.reserveModelAttempt(row.task.scope,row.token),true);
+    assert.equal(await repo.reserveModelAttempt(row.task.scope,row.token),true);
+    return row;
+  }
+  function mixedResult(task:KnowledgeTask): ConfiguredResult & {configured: readonly ConfiguredPin[]} {
+    const shared = {businessId:3,serviceId:service.id,scope:'current_tenant_catalog' as const,
+      revision:'a'.repeat(64),catalogRevision:'b'.repeat(64)};
+    return {protocol:configuredResultProtocol,text:'Video Consultation costs 700 SEK, and lasts 45 minutes. Parking is nearby.',
+      independentlyVerified:true,completeRequiredFacts:true,binding:{
+        scope:task.scope,eventId:task.eventId,turnId:task.turnId,sequence:task.sequence,inputRevision:configuredInputRevision(task.input),
+      },
+      configured:[{...shared,attribute:'price',value:700,currency:'SEK'},{...shared,attribute:'duration',value:service.durationMinutes,unit:'minutes'}],
+      sources:[livePin],inventory:{revision:inventoryRevision([livePin]),catalogRevision:shared.catalogRevision,generation:revisions(pg).authority_epoch},
+      coverage:[
+        {identity:obligationIdentity({subject:service.id,attribute:'price',scope:shared.scope,qualifiers:['currency'],authority:'configured'}),
+         pins:[pinKey(service.id+':price','configured')],state:'verified',reason:'none'},
+        {identity:obligationIdentity({subject:service.id,attribute:'duration',scope:shared.scope,qualifiers:['minutes'],authority:'configured'}),
+         pins:[pinKey(service.id+':duration','configured')],state:'verified',reason:'none'},
+        {identity:obligationIdentity({subject:'Parking',attribute:'location',scope:'visit',qualifiers:[],authority:'documentary'}),
+         pins:[pinKey(livePin.id,'documentary')],state:'verified',reason:'none'},
+      ]};
+  }
+  const fresh = await forAcceptance();
+  const mixed = mixedResult(fresh.task);
+  const bytes = configuredResultBytes(mixed);
+  const accept = (r:ConfiguredResult, payload = configuredResultBytes(r))=>command(fresh.task,'verified',{
+    ...fresh.token,result:r,configuredResultBytes:payload,resultReaderVersion:1,
+  });
+  assert.equal(pg.sql(accept(mixed,bytes.replace('700 SEK','701 SEK'))),'');
+  assert.equal(pg.sql(accept({...mixed,binding:{...mixed.binding,inputRevision:'0'.repeat(64)}})),'');
+  assert.equal(pg.sql(accept({...mixed,binding:{...mixed.binding,eventId:'other-event'}})),'');
+  const duration = mixed.configured[1];
+  assert.equal(pg.sql(accept({...mixed,configured:[mixed.configured[0],{...duration,value:55}]})),'');
+  assert.equal(await repo.verified(fresh.task.scope,fresh.token,mixed),true);
+  assert.equal(await repo.verified(fresh.task.scope,fresh.token,mixed),false);
+  assert.equal((await repo.get(fresh.task.scope,fresh.task.id))?.resultDigest,envelopeDigest(mixed));
+  const mixedDelivery=await repo.finalize(fresh.task.scope,fresh.token);
+  assert.equal(mixedDelivery?.text,mixed.text);
+  assert.ok(mixedDelivery);
+  const claimedMixed=await repo.claimDelivery(fresh.task.scope,mixedDelivery.id,'sender',15000);
+  assert.ok(claimedMixed);
+  const mixedSend={deliveryId:mixedDelivery.id,owner:'sender',fence:claimedMixed.fence};
+  assert.equal(await repo.consumeConfiguredDispatch(fresh.task.scope,mixedSend,fresh.task.id,envelopeDigest(mixed)),true);
+  assert.equal(await repo.consumeConfiguredDispatch(fresh.task.scope,mixedSend,fresh.task.id,envelopeDigest(mixed)),false);
+  assert.equal(await repo.settleDelivery(fresh.task.scope,mixedSend,{kind:'API_ACCEPTED',providerMessageId:'mixed-fixture'}),true);
+
+  const changed=await forAcceptance(), staleTyped=mixedResult(changed.task);
+  const catalogWriter=await pg.holdTransaction(catalog(710,revisions(pg).catalog_generation),'COMMIT');
+  const competingAccept=command(changed.task,'verified',{...changed.token,result:staleTyped,
+    configuredResultBytes:configuredResultBytes(staleTyped),resultReaderVersion:1});
+  try { await assert.rejects(pg.sqlAsync(competingAccept,'odin_mixed_accept_waiter'),/lock timeout/u); }
+  finally { await catalogWriter(); }
+  pg.sql(catalog(700,revisions(pg).catalog_generation));
+  assert.equal(await repo.verified(changed.task.scope,changed.token,staleTyped),false);
+  assert.equal(await repo.verified(changed.task.scope,changed.token,unavailable),true);
+  assert.equal((await repo.get(changed.task.scope,changed.task.id))?.resultDigest,resultDigest(unavailable));
+  assert.equal(pg.sql('SELECT md5(coalesce(string_agg(r::text,\'|\' ORDER BY r::text),\'\')) FROM ai_money.reservations r;'),priorMoney);
+
 });
