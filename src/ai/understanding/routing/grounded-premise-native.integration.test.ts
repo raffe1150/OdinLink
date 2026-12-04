@@ -7,6 +7,9 @@ import { normalizeConversationText } from '../../booking-intelligence';
 import { configureCanonicalMessageSpend } from '../../knowledge-model-policy';
 import type { KnowledgeInput } from '../../../p2/knowledge-lifecycle';
 import { validateConfiguredSemantic } from '../../configured-service-semantics';
+import { withOwnerCanarySpend } from '../../owner-canary-spend';
+import { generateWithOpenAi } from '../../providers/openai';
+import { embedWithConfiguredProvider, transcribeWithConfiguredProvider } from '../../providers/router';
 import { createAccountedRoutingClassifier } from './money';
 import { SemanticRoutingRuntime, readSemanticRoutingConfig, type RoutingClassifierInput } from './runtime';
 
@@ -42,7 +45,7 @@ async function nativeInbound(channel: IncidentChannel, text: string, _label: str
   return channel === 'instagram' ? boundary.instagramInbound(event, config) : boundary.messengerInbound(event, config);
 }
 
-function fixture(t: TestContext, language: Lang, env: Record<string, string>, proposal: unknown, override: (message: string) => object = () => ({})) {
+function fixture(t: TestContext, language: Lang, env: Record<string, string>, proposal: unknown, override: (message: string) => object = () => ({}), ownerCanary = false) {
   const saved = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
   Object.assign(process.env, env);
   boundary.reset();
@@ -65,10 +68,14 @@ function fixture(t: TestContext, language: Lang, env: Record<string, string>, pr
     attach: async (admission: any, input: KnowledgeInput) => { attached.push({ scope: admission.scope, eventId: admission.eventId, input }); return { attached: true }; },
   };
   const forbidden = async () => { forbiddenCalls.push('foreground'); throw Error('Unexpected foreground effect'); };
+  let languageCalls = 0;
   boundary.configure({
     nativeKnowledgeRuntime: runtime as never,
     semanticRoutingRuntime: new SemanticRoutingRuntime({
-      config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'active', ODINLINK_BRAIN_V2_TENANT_AUTHORITY: 'ai-money-entitlements' }),
+      config: readSemanticRoutingConfig(ownerCanary
+        ? { ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(config.id),
+            ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${config.id}:telegram:${recipient}` }
+        : { ODINLINK_SEMANTIC_ROUTING_MODE: 'active', ODINLINK_BRAIN_V2_TENANT_AUTHORITY: 'ai-money-entitlements' }),
       tenantAuthorized: id => id === config.id, observe: o => lanes.push(String(o.lane)),
       classifier: createAccountedRoutingClassifier({
         authority: id => id === config.id ? { id: 'owner', approvalReference: 'test', providerProjectId: 'proj_test', maximumRequestNanoUsd: 100_000_000,
@@ -89,14 +96,14 @@ function fixture(t: TestContext, language: Lang, env: Record<string, string>, pr
         },
       }),
     }),
-    semanticLanguageResolver: async () => ({ language, confidence: 1 }), postProcess: async () => {},
+    semanticLanguageResolver: async () => { languageCalls++; return { language, confidence: 1 }; }, postProcess: async () => {},
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }), knowledgeSearch: forbidden,
     semanticKnowledgeSearch: forbidden, openaiGenerate: forbidden, geminiGenerate: forbidden,
     calendarAdapter: { getCalendarId: () => 's', getEvents: forbidden, checkSlots: forbidden, insertAppointment: forbidden,
       cancelAppointment: forbidden, updateAppointment: forbidden },
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as Parameters<typeof boundary.configure>[0]);
-  return { attached, sends, bodies, reservations, forbiddenCalls, lanes };
+  return { attached, sends, bodies, reservations, forbiddenCalls, lanes, get languageCalls() { return languageCalls; } };
 }
 const V4 = { ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v4', ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: 'true', ODINLINK_KNOWLEDGE_GROUNDED_REASONING: 'true' };
 const proposalFor = (language: Lang) => ({ serviceMention: 'Reklam', attributes: ['duration'], otherNeeds: false,
@@ -164,4 +171,62 @@ test('routing-v4 reservation stays inside the unchanged per-request routing allo
   const q4 = v4.reservations[0];
   assert.ok(q3 > 0 && q4 > q3 && q4 < 100_000_000, JSON.stringify({ q3, q4 }));
   process.stdout.write(`[Phase2Measure] ${JSON.stringify({ routingReservationNanoUsd: { v3: q3, v4: q4, delta: q4 - q3 } })}\n`);
+});
+
+
+for (const language of Object.keys(questions) as Lang[]) {
+  test(`owner Telegram canary attaches ${language} without a separate language call`, async t => {
+    const f = fixture(t, language, V4, proposalFor(language), undefined, true);
+    await nativeInbound('telegram', questions[language], 'owner language');
+    assert.equal(f.languageCalls, 0);
+    assert.equal(f.bodies.length, 1);
+    assert.equal(f.attached.length, 1);
+    assert.equal(f.attached[0].input.language, language);
+    assert.deepEqual(f.attached[0].input.semantic?.premise, proposalFor(language).premise);
+  });
+}
+
+test('owner canary retains deterministic explicit language switching over router language', async t => {
+  const f = fixture(t, 'en', V4, proposalFor('en'), undefined, true);
+  await nativeInbound('telegram', 'Please reply in Persian. How long does Reklam take?', 'explicit language');
+  assert.equal(f.languageCalls, 0);
+  assert.equal(f.attached[0]?.input.language, 'fa');
+});
+
+test('owner canary preserves conversation language on a short ambiguous reply', async t => {
+  const f = fixture(t, 'de', V4, proposalFor('de'),
+    text => text === 'OK' ? { primaryIntent: 'general_conversation', asksInformation: false, language: 'en', informationRequest: null } : {}, true);
+  await nativeInbound('telegram', questions.de, 'establish language');
+  await nativeInbound('telegram', 'OK', 'ambiguous reply');
+  assert.equal(f.languageCalls, 0);
+  assert.equal(f.attached.length, 1);
+  assert.deepEqual(f.forbiddenCalls, []);
+});
+
+test('owner canary with v3 and grounded reasoning disabled uses existing language resolver', async t => {
+  const f = fixture(t, 'fa', { ...V4, ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v3',
+    ODINLINK_KNOWLEDGE_GROUNDED_REASONING: 'false' }, { serviceMention: 'Reklam', attributes: ['duration'], otherNeeds: false }, undefined, true);
+  await nativeInbound('telegram', questions.fa, 'default off');
+  assert.ok(f.languageCalls > 0);
+  assert.equal(f.attached[0]?.input.semantic?.premise, undefined);
+});
+
+test('owner canary budget refusal cannot spill into a paid fallback', async t => {
+  const f = fixture(t, 'fa', V4, proposalFor('fa'), undefined, true);
+  configureCanonicalMessageSpend(null);
+  await nativeInbound('telegram', questions.fa, 'no spend key');
+  assert.equal(f.languageCalls, 0);
+  assert.equal(f.bodies.length, 0);
+  assert.equal(f.reservations.length, 0);
+  assert.deepEqual(f.forbiddenCalls, []);
+});
+
+test('owner canary refuses unmanaged generation, embedding and transcription at the provider boundary', async () => {
+  await withOwnerCanarySpend(async () => {
+    await assert.rejects(generateWithOpenAi({ messages: [{ role: 'user', content: 'hello' }] }), /owner_canary_unmanaged_ai/);
+    await assert.rejects(embedWithConfiguredProvider(['hello'], {
+      embedDocuments: async () => assert.fail('Embedding dispatch'),
+    }), /owner_canary_unmanaged_ai/);
+    await assert.rejects(transcribeWithConfiguredProvider({} as never), /owner_canary_unmanaged_ai/);
+  });
 });

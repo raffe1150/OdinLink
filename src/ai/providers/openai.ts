@@ -1,3 +1,4 @@
+import { requireManagedOwnerCanarySpend } from '../owner-canary-spend';
 import {trialEnforced,assertTrialProvider,denyTrialAction,controlledTrialSource,controlledTrialSignal} from '../../runtime/controlled-knowledge-trial';
 import {executeTrialRequest} from '../controlled-trial-admission';
 import OpenAI, { toFile } from "openai";
@@ -170,6 +171,7 @@ function providerReceiptOf(response: any): { providerReceipt?: NonNullable<Unifi
 export async function generateWithOpenAi(
   request: UnifiedAiGenerationRequest,
 ): Promise<UnifiedAiGenerationResponse> {
+  requireManagedOwnerCanarySpend(Boolean(request.knowledgeExecution));
   // Tier B: no single-use pre-dispatch admission => no dispatch (checked before
   // credentials, trial routing or any SDK construction; never retried).
   const naturalQuote = request.naturalComposerAdmission || (request.routingStage && RESERVATION_REQUIRED_STAGES.has(request.routingStage)) ? consumeNaturalAdmission(request) : undefined;

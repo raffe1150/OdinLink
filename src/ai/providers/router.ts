@@ -1,3 +1,4 @@
+import { requireManagedOwnerCanarySpend } from '../owner-canary-spend';
 import {denyTrialAction} from '../../runtime/controlled-knowledge-trial';
 import type { EmbeddingProvider, EmbeddingVector } from "../embeddings";
 import type {
@@ -95,6 +96,7 @@ export async function generateWithConfiguredProvider(
 export async function transcribeWithConfiguredProvider(
   request: Parameters<NonNullable<AiProviderAdapter["transcribe"]>>[0],
 ): Promise<Awaited<ReturnType<NonNullable<AiProviderAdapter["transcribe"]>>>> {
+  requireManagedOwnerCanarySpend();
   const provider = getConfiguredAiProvider();
   const adapter = getAiProviderAdapter(provider);
 
@@ -115,6 +117,7 @@ export async function embedWithConfiguredProvider(
   options?: import("../embeddings").EmbeddingRequestOptions,
 ): Promise<EmbeddingVector[]> {
   const provider = getConfiguredAiProvider();
+  requireManagedOwnerCanarySpend();
   if (provider === "gemini") {denyTrialAction();return gemini.embedDocuments(texts);}
   const adapter = getAiProviderAdapter(provider);
   if (!adapter?.embed) throw new Error("Configured provider does not support embeddings.");

@@ -1,3 +1,4 @@
+import { ownerCanarySpendActive, requireManagedOwnerCanarySpend, withOwnerCanarySpend } from './src/ai/owner-canary-spend';
 import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
 import { evidenceIntegrityEnabled, isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
@@ -954,6 +955,7 @@ async function generateContentWithFallback(ai: GoogleGenAI | null, options: {
   };
 }): Promise<any> {
   const scopedTiming = nativeKnowledgeTiming();
+  requireManagedOwnerCanarySpend(Boolean(options.knowledgeExecution));
   if (options.informationBudget instanceof DurableKnowledgeBudget && options.informationBudget.publicationV2 &&
       !options.knowledgeExecution && !(process.env.NODE_ENV === 'test' && priority1hTestDependencies?.geminiGenerate && getConfiguredAiProvider() === 'gemini'))
     throw new Error('knowledge_durable_paid_stage_unavailable');
@@ -5579,6 +5581,10 @@ function verifiedTenantTimingBusinessId(
 
 
 const knowledgeTurnScope = new AsyncLocalStorage<KnowledgeTurnState>();
+function ownerTelegramCanaryEnabled(): boolean {
+  return groundedReasoningEnabled() && routingContractVersion() === 'routing-v4' && semanticRoutingRuntime().mode === 'owner';
+}
+
 function runUnifiedConversationRequest<T>(work: () => Promise<T>, nativeChannel:KnowledgeTurnState['nativeChannel'], nativeEvent?:NativeKnowledgeEvent,
   written?: { text: string; config: any }): Promise<T | undefined> {
   const naturalRequested=process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE==='true'&&process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES==='true';
@@ -5630,10 +5636,15 @@ function runUnifiedConversationRequest<T>(work: () => Promise<T>, nativeChannel:
           await sendCustomerMessage(nativeChannel,nativeEvent.recipient,knowledgeUnavailableReply(language),timingConfig,'conversation');
         }, event => runOptionalDiagnostic(() => console.info('[KnowledgeTimingPolicy]', event)), Number(timingBusinessId)) : work())), nativeChannel);
   };
-  // Semantic routing (default OFF): OFF keeps the exact synchronous path above with no extra work.
-  if (semanticRoutingRuntime().mode === 'off' || !written?.text || !nativeEvent || !nativeChannel || !Number.isSafeInteger(Number(timingBusinessId))) return start();
-  return nativeSemanticRoute(nativeChannel, nativeEvent, written.text, timingConfig, Number(timingBusinessId))
-    .then(route => route ? semanticRouteScope.run({ ...route, native: true }, start) : start(), () => start());
+  const routeAndStart = () => {
+    if (semanticRoutingRuntime().mode === 'off' || !written?.text || !nativeEvent || !nativeChannel || !Number.isSafeInteger(Number(timingBusinessId))) return start();
+    return nativeSemanticRoute(nativeChannel, nativeEvent, written.text, timingConfig, Number(timingBusinessId))
+      .then(route => route ? semanticRouteScope.run({ ...route, native: true }, start) : start(), () => start());
+  };
+  if (nativeChannel === 'telegram' && nativeEvent && ownerTelegramCanaryEnabled() &&
+    semanticRoutingRuntime().eligible({ businessId: Number(timingBusinessId), channel: nativeChannel, conversationId: nativeEvent.recipient }))
+    return withOwnerCanarySpend(routeAndStart);
+  return routeAndStart();
 }
 /** Conversation context for semantic understanding: the session's own (tenant/channel/customer-scoped) published history, the
  * authoritative booking state and the stored conversation language. Passed to the model as untrusted data, never as instructions. */
@@ -5668,7 +5679,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   if (!routed || routed.outcome === 'skipped') return null;
-  return { text: routedText, decision: routed.applied };
+  return { text: routedText, decision: routed.applied, currentLanguage: routed.currentLanguage };
 }
 
 const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean}>();
@@ -5682,6 +5693,7 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
     brainV2Tenant:brainV2DynamicTenant,
     diagnostic:event=>console.log('[AsyncKnowledge]',event),
     execute:async(task,context,current)=>{
+      const execute = async () => {
       const {data,error}=await knowledgeDatabaseRead(supabase!.from('businesses').select('*').eq('id',task.scope.businessId).maybeSingle());
       if(error || !data || Number(data.id)!==task.scope.businessId) throw new Error('knowledge_business_scope_unavailable');
       // Reference Knowledge Engine: default OFF (src/p2/reference-knowledge-executor.ts). Inert until a money owner accessor and a
@@ -5723,6 +5735,15 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
         if(reference.admitted) return reference.result;
       } else engineSelected();
       return executeDurableKnowledgeTask(task,context,normalizeBusinessConfig(data),current);
+      };
+      if (task.scope.channel !== 'telegram' || !ownerTelegramCanaryEnabled()) return execute();
+      const resolved = await hostedNativeKnowledge!.bindings.resolve(task.scope);
+      if (!resolved) return null;
+      if (!semanticRoutingRuntime().eligible({ businessId: task.scope.businessId, channel: task.scope.channel, conversationId: resolved.binding.recipient }))
+        return execute();
+      if (!task.publicationV2 || !canonicalInboundSpendKey({ businessId: task.scope.businessId, channel: task.scope.channel,
+        account: task.scope.providerAccount, eventId: task.eventId, acceptedAt: task.acceptedAt })) return null;
+      return withOwnerCanarySpend(execute);
     }});
   return hostedNativeKnowledge;
 }
@@ -5856,6 +5877,7 @@ function directConfiguredMixedPlan(question:string,businessConfig:any,referenceR
 }
 // Semantic routing (default OFF). Applies only to the exact turn text it classified.
 type SemanticRouteState = { text: string; decision: RouteDecision | null; native?: boolean;
+  currentLanguage?: string;
   /** Clause-level semantic overrides for a semantically split mixed turn (information span -> admit; booking span -> deny). */
   clauses?: Map<string, 'admit' | 'deny'>;
   /** Set only while the Booking Engine processes a semantic FRAGMENT (the booking span of a split mixed turn). A fragment is a routing
@@ -5895,7 +5917,7 @@ function inboundAcceptedAt(businessId: number, channel: string, account: string,
 /** Routing spend key. SHADOW/OWNER (single pilot tenant): unchanged. ACTIVE: only a canonical message (by its own durable acceptance time)
  * has one; otherwise undefined, so the runtime refuses before any hold and the turn keeps legacy routing. */
 function routingSpendKey(i: Readonly<{ businessId: number; channel: string; account: string; eventId: string }>): string | undefined {
-  if (semanticRoutingRuntime().mode === 'active') return canonicalInboundSpendKey({ ...i, acceptedAt: inboundAcceptedAt(i.businessId, i.channel, i.account, i.eventId) });
+  if (ownerCanarySpendActive() || semanticRoutingRuntime().mode === 'active') return canonicalInboundSpendKey({ ...i, acceptedAt: inboundAcceptedAt(i.businessId, i.channel, i.account, i.eventId) });
   try { return inboundMessageSpendKey(i); } catch { return undefined; }
 }
 function semanticRoutingRuntime(): SemanticRoutingRuntime {
@@ -6668,7 +6690,7 @@ export async function executeDurableKnowledgeTask(task: KnowledgeTask,
         if (sources.has(item.sourceId) && sources.get(item.sourceId) !== item.version) return null;
         sources.set(item.sourceId, item.version);
       }
-      const natural = state.repairedDurableOversizedEmpty ? undefined : await durableNaturalPublication({ state, manifest, budget, businessConfig, channel: task.scope.channel,
+      const natural = state.repairedDurableOversizedEmpty || ownerCanarySpendActive() ? undefined : await durableNaturalPublication({ state, manifest, budget, businessConfig, channel: task.scope.channel,
         attemptsLeft: () => budget.maxAttempts - reservedAttempts, reserveAttempt });
       if (state.manifest !== manifest || state.freshnessFailure || !budget.remaining()) return null;
       if (natural && (!await knowledgeEvidenceCurrent() || state.manifest !== manifest || !await current())) return null;
@@ -27204,7 +27226,7 @@ async function sendTelegramPreferredReply(params: {
   if (turnSequence !== undefined && !isCurrentConversationTurn(sessionId, turnSequence)) return { sent: false, delivery: "none" };
   const preference = telegramReplyPreferences[sessionId] ||
     updateTelegramReplyPreference(sessionId, inputMode, "");
-  const delivery = nativeKnowledgeTiming() || trialEnforced() ? "text" : selectTelegramDeliveryMode(preference, inputMode);
+  const delivery = nativeKnowledgeTiming() || trialEnforced() || ownerCanarySpendActive() ? "text" : selectTelegramDeliveryMode(preference, inputMode);
   if (delivery === "text") {
     const sent = await sendCustomerMessage("telegram", chatId, reply, config, "conversation");
     if (sent && turnSequence !== undefined) {
@@ -27370,7 +27392,14 @@ async function processTelegramUpdate(
 }
 
 async function processTelegramUpdateClaimed(update: any, config: any, platform: string = "telegram-polling") {
-  return runUnifiedConversationRequest(() => processTelegramUpdateClaimedInternal(update, config, platform), 'telegram', {eventId:String(update.update_id),account:String(config?.telegramToken||'').split(':')[0],recipient:String(update.message?.chat?.id||''),order:nativeKnowledgeOrder('telegram',update)}, !update.message?.voice && !update.message?.audio && typeof update.message?.text==='string' ? {text:update.message.text,config} : undefined);
+  const event = { eventId: String(update.update_id), account: String(config?.telegramToken || '').split(':')[0],
+    recipient: String(update.message?.chat?.id || ''), order: nativeKnowledgeOrder('telegram', update) };
+  const written = !update.message?.voice && !update.message?.audio && typeof update.message?.text === 'string'
+    ? { text: update.message.text, config } : undefined;
+  if (!written && ownerTelegramCanaryEnabled() && semanticRoutingRuntime().eligible({
+    businessId: Number(getBusinessIdFromConfig(config)), channel: 'telegram', conversationId: event.recipient,
+  })) return;
+  return runUnifiedConversationRequest(() => processTelegramUpdateClaimedInternal(update, config, platform), 'telegram', event, written);
 }
 
 async function processTelegramUpdateClaimedInternal(
@@ -27687,6 +27716,12 @@ async function processTelegramUpdateClaimedInternal(
       return;
     }
 
+    if (ownerCanarySpendActive()) {
+      await sendTelegramPreferredReply({ sessionId: telegramSessionId, chatId: chatId.toString(),
+        reply: knowledgeUnavailableReply(inboundUsageLanguage), inputMode: 'text', config,
+        source: 'owner_canary_unmanaged_fallback', turnSequence: telegramTurnSequence });
+      return;
+    }
     const messages = buildRecentConversationHistory(history);
     messages.push({ role: "user", content: userMessageContent });
     
@@ -28704,6 +28739,23 @@ async function resolveConversationLanguageForTurn(
   ) {
     chatLanguages[chatId] = bookingLanguage;
     return bookingLanguage;
+  }
+
+  if (ownerCanarySpendActive()) {
+    // The accounted router identifies the language of these exact words, not
+    // a requested reply language. Keep deterministic switch and short-reply
+    // authority above any reuse, and leave the established fallback in charge
+    // when the route is absent, ambiguous, or conflicts with strong evidence.
+    const route = semanticRouteScope.getStore();
+    const routedLanguage = route?.native && route.text === normalizeConversationText(text)
+      ? normalizeSupportedConversationLanguage(route.currentLanguage) : null;
+    if (routedLanguage && !strongDeterministic && isMeaningfulLanguageMessage(languageEvidence) &&
+      !isAmbiguousShortReply(text) && !messageMentionsAnySupportedLanguage(languageEvidence)) {
+      chatLanguages[chatId] = routedLanguage;
+      updateActiveFlowLanguage(chatId, routedLanguage);
+      return routedLanguage;
+    }
+    return getConversationLanguage(chatId, text, businessConfig);
   }
 
   // A message can be written in one language while requesting replies

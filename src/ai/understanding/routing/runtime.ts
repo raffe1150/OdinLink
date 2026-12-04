@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { decodeRoutingUnderstanding, routingContractVersion } from './contract';
+import { decodeRoutingUnderstanding, routingContractVersion, ROUTING_UNDERSTANDING_VERSION_V4 } from './contract';
 import { decideRoute, type ClassifierOutcome, type LegacySignals, type RouteDecision, type RoutingContext } from './policy';
 
 export type SemanticRoutingMode = 'off' | 'shadow' | 'owner' | 'active';
@@ -79,7 +79,7 @@ export type RoutingTurn = Readonly<{
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
   legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number }>;
-export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped' }>;
+export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string }>;
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
 const SKIP: RoutingResult = Object.freeze({ applied: null, decision: null, outcome: 'skipped' });
@@ -127,7 +127,10 @@ export class SemanticRoutingRuntime {
         legacyKnowledge: turn.legacy.knowledgeAdmitted, semanticKnowledge: decision.knowledge,
         agreement: decision.knowledge === null || (decision.knowledge === 'admit') === turn.legacy.knowledgeAdmitted, latencyMs: Math.max(0, now() - started) }));
     } catch { /* observation never changes routing */ }
-    return Object.freeze({ applied, decision, outcome: outcome.kind });
+    const currentLanguage = this.mode === 'owner' && applied && outcome.kind === 'ok' &&
+      outcome.value.version === ROUTING_UNDERSTANDING_VERSION_V4 && outcome.value.confidence >= 0.85
+      ? outcome.value.language : undefined;
+    return Object.freeze({ applied, decision, outcome: outcome.kind, ...(currentLanguage ? { currentLanguage } : {}) });
   }
 
   private async classify(turn: RoutingTurn): Promise<ClassifierOutcome> {
