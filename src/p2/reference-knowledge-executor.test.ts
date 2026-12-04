@@ -428,6 +428,12 @@ test('one absolute deadline includes attempts, reservation and settlement', asyn
     }[delay], delay);
     assert.ok(diagnostics.some(e => e.phase === 'stage_stopped' && e.origin === 'stage_ceiling'), delay);
     assert.ok(diagnostics.some(e => Array.isArray(e.reasons) && e.reasons.includes('ANSWER_PROVIDER_TIMEOUT')), delay);
+    // Work Package A: the content-free summary follows the result and names the failing stage.
+    const summary = diagnostics.find(e => e.stage === 'summary') as any;
+    assert.ok(summary, delay);
+    assert.equal(summary.failingStage, 'answer', delay); assert.equal(summary.failingReason, 'ANSWER_PROVIDER_TIMEOUT', delay);
+    assert.equal(summary.publication, 'fallback', delay);
+    assert.ok(diagnostics.indexOf(summary) > diagnostics.findIndex(e => e.stage === 'result'), delay);
   }
 });
 

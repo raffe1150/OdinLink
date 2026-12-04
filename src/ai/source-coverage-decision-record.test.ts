@@ -12,6 +12,7 @@ import {
   assessSourceCoverageDetailed, boundSourceCoverageRecord, describeSourceCoverageDecision, describeSourceCoveragePrecondition, emitSourceCoverageAccepted,
   sourceCoverageField, GUARD_04_CHECKS, RECORD_INCOMPLETENESS, RECORD_MODALITIES, RECORD_QUESTION_TYPES, RECORD_RELATIONS, SOURCE_COVERAGE_CHECKS,
   SOURCE_COVERAGE_DECISION_MAX_BYTES, SOURCE_COVERAGE_DECISION_SCHEMA, SOURCE_COVERAGE_GUARDS, type SourceCoverageDecisionRecord,
+  OMISSION_OFFSET_MAX, RECORD_OMISSION_CLASSIFICATIONS,
 } from './source-coverage-decision-record';
 
 const capture = JSON.parse(readFileSync(new URL('../../tests/fixtures/genuine-luna-cancellation-coverage-20261102.json', import.meta.url), 'utf8'));
@@ -55,13 +56,15 @@ function legacyGuard(t: any, c: Ctx): string | null {
 const ALLOWED = new Set<string>([SOURCE_COVERAGE_DECISION_SCHEMA, SOURCE_EXHAUSTIVE_PROTOCOL, SOURCE_EXHAUSTIVE_V2_PROTOCOL, 'unsupported',
   'COMPLETE', 'SCOPED_PARTIAL', 'DENIED', ...SOURCE_COVERAGE_GUARDS, ...SOURCE_COVERAGE_CHECKS, ...SOURCE_COVERAGE_STATES,
   ...RECORD_QUESTION_TYPES, 'other', 'COVERED', 'UNRESOLVED', ...RECORD_INCOMPLETENESS, 'ABSENT', 'DUPLICATE', 'INVALID', 'PRESENT',
-  'BLOCKED', 'PASSED', 'NOT_REACHED', 'OWNER_PROPOSAL_REQUIRES_COMPLETE']);
+  'BLOCKED', 'PASSED', 'NOT_REACHED', 'OWNER_PROPOSAL_REQUIRES_COMPLETE', ...RECORD_OMISSION_CLASSIFICATIONS, 'configured', 'document', 'unknown']);
+// Span offsets locate an omitted fact inside an evidence item (bounded by its 2,400-character limit); every other number is a small count.
+const OFFSET_FIELD = /\.omissions\.records\[\d+\]\.(quoteStart|quoteLength)$/u;
 function assertPrivate(record: SourceCoverageDecisionRecord, forbidden: readonly string[] = []) {
   const json = JSON.stringify(record);
   assert.ok(Buffer.byteLength(json, 'utf8') <= SOURCE_COVERAGE_DECISION_MAX_BYTES, `record ${json.length} bytes`);
   const walk = (v: unknown, path: string) => {
     if (typeof v === 'string') assert.ok(ALLOWED.has(v), `non-enum string at ${path}`);
-    else if (typeof v === 'number') assert.ok(Number.isInteger(v) && v >= 0 && v <= 99, `unbounded number at ${path}`);
+    else if (typeof v === 'number') assert.ok(Number.isInteger(v) && v >= 0 && v <= (OFFSET_FIELD.test(path) ? OMISSION_OFFSET_MAX : 99), `unbounded number at ${path}`);
     else if (Array.isArray(v)) { assert.ok(v.length <= 32, `unbounded array at ${path}`); v.forEach((x, i) => walk(x, `${path}[${i}]`)); }
     else if (v && typeof v === 'object') { assert.ok(!('businessId' in v)); for (const [k, x] of Object.entries(v)) walk(x, `${path}.${k}`); }
     else assert.ok(v === null || typeof v === 'boolean' || v === undefined, `unexpected ${typeof v} at ${path}`);
@@ -308,4 +311,63 @@ test('pipeline: a failing diagnostic sink for the new record cannot change the a
     sink: e => { if (e.reason === 'SOURCE_COVERAGE_ACCEPTED') throw Error('telemetry sink down'); } });
   assert.equal(publicView(failing.manifest), publicView(baseline.manifest));
   assert.deepEqual(failing.stages, baseline.stages); assert.equal(failing.attempts, baseline.attempts);
+});
+
+// ---------------------------------------------------------------- Work Package A: omission observability
+/** v2 context with a TEST-ONLY omission certificate. */
+function withOmissions(records: any[], complete = true): Ctx {
+  const c = partial();
+  c.protocol = SOURCE_EXHAUSTIVE_V2_PROTOCOL; c.raw.sourceCoverage.protocol = SOURCE_EXHAUSTIVE_V2_PROTOCOL;
+  c.raw.sourceCoverage.availableMaterialFactsComplete = false;
+  c.raw.sourceCoverage.omissions = { complete, records };
+  return c;
+}
+
+test('omissions: a documented omitted span is located by position and offsets only, never copied', () => {
+  const base = partial(), item = base.evidence[0], quote = item.text.slice(5, 45).trim();
+  const start = item.text.indexOf(quote);
+  const c = withOmissions([{ obligationId: base.facets[0].obligations[0].id, requestedAspect: 'how long does the visit take overall',
+    evidenceId: item.id, exactQuote: quote, classification: 'LINKED', affectedUnitIds: [base.units[0].id] }]);
+  const d = detailed(c);
+  assert.deepEqual(d.assessment, original(c), 'the authoritative assessment is unchanged');
+  const o = d.record.omissions!;
+  assert.equal(o.present, true); assert.equal(o.complete, true); assert.equal(o.invalidRecords, 0);
+  assert.deepEqual(o.records[0], { facet: 0, obligation: 0, evidence: 0, evidenceKind: item.id === 'configured-services' ? 'configured' : 'document',
+    classification: 'LINKED', quoteLocated: true, quoteStart: start, quoteLength: quote.length, quoteOverlapsUnit: o.records[0].quoteOverlapsUnit,
+    affectedUnits: 1, aspectLength: 'how long does the visit take overall'.length });
+  assert.equal(item.text.slice(start, start + quote.length), quote, 'offsets recover the exact span from the tenant source');
+  assertPrivate(d.record, [...contentOf(c), quote, 'how long does the visit take overall', base.facets[0].obligations[0].id]);
+});
+
+test('omissions: an omission that is not a source span (e.g. a derived conclusion) reports quoteLocated=false', () => {
+  const base = partial();
+  const c = withOmissions([{ obligationId: base.facets[0].obligations[0].id, requestedAspect: 'does it fit into thirty minutes',
+    evidenceId: base.evidence[0].id, exactQuote: 'The service fits into your thirty free minutes.', classification: 'INDEPENDENT', affectedUnitIds: [] }]);
+  const r = detailed(c).record.omissions!.records[0];
+  assert.equal(r.quoteLocated, false); assert.equal(r.quoteStart, null); assert.equal(r.quoteOverlapsUnit, null);
+  assert.equal(r.classification, 'INDEPENDENT'); assert.equal(r.evidence, 0);
+});
+
+test('omissions: unresolved references, invalid enums and excess records are reported without copying', () => {
+  const base = partial();
+  const bogus = { obligationId: 'planner-secret-id', requestedAspect: 'x'.repeat(20), evidenceId: 'not-in-turn', exactQuote: 'zzzz', classification: 'MAYBE', affectedUnitIds: 'u1' };
+  const c = withOmissions([bogus, 'junk', ...Array(6).fill(bogus)], false);
+  const d = detailed(c), o = d.record.omissions!;
+  assert.deepEqual(d.assessment, original(c));
+  assert.equal(o.complete, false); assert.equal(o.records.length, 5); assert.equal(o.invalidRecords, 3);
+  assert.deepEqual([o.records[0].facet, o.records[0].obligation, o.records[0].evidence, o.records[0].evidenceKind, o.records[0].classification, o.records[0].quoteLocated, o.records[0].affectedUnits],
+    [null, null, null, 'unknown', 'INVALID', null, 0]);
+  assertPrivate(d.record, [...contentOf(c), 'planner-secret-id', 'not-in-turn']);
+});
+
+test('omissions: absent on certificates without an omission object; dropped first under the size cap', () => {
+  assert.equal(detailed(partial()).record.omissions, undefined);
+  const base = partial();
+  const c = withOmissions(Array(6).fill(0).map(() => ({ obligationId: base.facets[0].obligations[0].id, requestedAspect: 'what else applies here',
+    evidenceId: base.evidence[0].id, exactQuote: base.evidence[0].text.slice(0, 30), classification: 'UNKNOWN', affectedUnitIds: [] })));
+  const record = detailed(c).record;
+  const huge = boundSourceCoverageRecord({ ...record, omissions: { ...record.omissions!, records: Array(64).fill(record.omissions!.records[0]) },
+    obligations: Array(64).fill(record.obligations[0]) });
+  assert.equal(huge.truncated, true); assert.deepEqual(huge.omissions!.records, []); assert.equal(huge.omissions!.present, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(huge)) <= SOURCE_COVERAGE_DECISION_MAX_BYTES);
 });

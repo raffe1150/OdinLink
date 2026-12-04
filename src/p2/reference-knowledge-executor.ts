@@ -25,6 +25,7 @@ export { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-sn
 import type { KnowledgeExecutor } from './knowledge-runner';
 import { knowledgeExecutionDeadline } from './knowledge-operation';
 import { trackDurableProviderWork } from './durable-knowledge-trace';
+import { referenceResultSummary } from './knowledge-diagnostics';
 import { canonicalMessageSpendActive, inboundMessageSpendKey, KNOWLEDGE_SOL_RATES, type KnowledgeBudgetOwner, type KnowledgeCostQuote, type KnowledgeUsage } from '../ai/knowledge-model-policy';
 import { numbersIn } from '../experimental/knowledge-reference/text-checks';
 import { runReferenceAnswer, responsesBody, REFERENCE_MAX_OUTPUT, type ProviderRequest, type ProviderResult, type ReferenceProvider,
@@ -459,6 +460,8 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       return { deadlineAt: startedAt + baseline, origin: baseline === cap ? 'stage_ceiling' : 'compute_headroom' };
     } } });
   emit({ stage: 'result', publication: result.publication, reasons: result.reasons.map(r => r.code), totalMs: result.metrics.totalMs });
+  // Content-free outcome detail (first failing stage, positional reasons, obligation shapes, provider stage outcomes). Observability only.
+  try { emit(referenceResultSummary(result)); } catch { /* diagnostics never affect results */ }
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };   // lease/turn lost: never publish
   if (mixed) {
     const fresh = await mixedCurrent();

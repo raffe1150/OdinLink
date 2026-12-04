@@ -1,7 +1,7 @@
 import { configuredResultProtocol, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeOperation, knowledgeOperationSignal, knowledgeExecutionDeadline, KNOWLEDGE_OPERATION_LIMITS } from './knowledge-operation';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
-import { durableTiming, durableTraceFor, emitDurableTiming, inDurableTrace, timeDurableWork } from './durable-knowledge-trace';
+import { durableTiming, durableTraceFor, emitDurableExecutionSummary, emitDurableTiming, inDurableTrace, timeDurableWork } from './durable-knowledge-trace';
 import { boundedInteger, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, snapshot, type Checkpoint, type DeliveryOutcome, type DeliveryToken,
   type KnowledgeAuthority, type KnowledgeDelivery, type KnowledgeLifecycleRepository, type KnowledgeScope, type KnowledgeTask,
   type TaskToken, type VerifiedKnowledge } from './knowledge-lifecycle';
@@ -194,6 +194,8 @@ export class KnowledgeRunner {
       if (heartbeat) clearInterval(heartbeat);
       abort.abort();
       await renewal;
+      // Content-free per-turn counters (database operations, checkpoints, renewals, reservations). Never throws.
+      if (trace) emitDurableExecutionSummary(trace, { failed: primaryFailure !== undefined });
       // The host's shutdown grace bounds this wait. Let in-flight managed calls
       // record an authentic receipt or retain their hold before process exit.
       if (this.stopped && trace) await this.drainProviderWork();

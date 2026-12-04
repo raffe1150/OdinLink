@@ -40,6 +40,8 @@ import { bindBusinessInformationTurnId } from './src/ai/business-information-tim
 import { DurableKnowledgeBudget } from './src/p2/durable-knowledge-budget';
 import { knowledgeDatabaseRead, knowledgeOperation } from './src/p2/knowledge-operation';
 import { durableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace';
+import { knowledgeEngineSelection, semanticAuthorityWiring } from './src/p2/knowledge-diagnostics';
+import { routingContractVersion } from './src/ai/understanding/routing/contract';
 import { captureVerified, type KnowledgeInput, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
 import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
@@ -63,6 +65,7 @@ configureCanonicalMessageSpend(brainV2.canonicalSpend);
 configureDurablePublicationScope({ attestation: brainV2.durablePublicationAttestation,
   entitled: businessId => knowledgeReferenceMoneyAuthority(businessId) !== undefined });
 console.info('[BrainV2Wiring]', JSON.stringify({ ...brainV2.status, durablePublicationScope: durablePublicationTenantGeneral() ? 'tenant-general-v1' : 'pre-migration' }));
+runOptionalDiagnostic(() => console.info('[SemanticAuthorityWiring]', JSON.stringify(semanticAuthorityWiring(process.env, routingContractVersion(), configuredSemanticCarriageEnabled()))));
 const referenceKnowledgeBinding: Pick<ReferenceExecutorDeps, 'owner' | 'transport' | 'remainingMs'> | undefined = brainV2.referenceBinding;
 import type { KnowledgeExecutor } from './src/p2/knowledge-runner';
 import { prepareLiteralTurn, type SharedTurnExecutionResult, hasConversationReference, hasExternalConversationReference, continuesReferenceClarification, referenceClarificationReply, mixedActionClarificationReply } from './src/ai/conversation-intent-continuity';
@@ -5682,7 +5685,10 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
       if(error || !data || Number(data.id)!==task.scope.businessId) throw new Error('knowledge_business_scope_unavailable');
       // Reference Knowledge Engine: default OFF (src/p2/reference-knowledge-executor.ts). Inert until a money owner accessor and a
       // provider transport are separately approved and installed; any pre-execution refusal keeps the existing engine.
-      if(referenceKnowledgeBinding && referenceEngineSelected(task,referenceEngineConfig(),businessId=>!!referenceKnowledgeBinding.owner(businessId))){
+      const referenceSelected=!!referenceKnowledgeBinding && referenceEngineSelected(task,referenceEngineConfig(),businessId=>!!referenceKnowledgeBinding!.owner(businessId));
+      const engineSelected=(admitted?:boolean,refusal?:string)=>runOptionalDiagnostic(()=>durableTiming('engine_selected',knowledgeEngineSelection({
+        referenceBound:!!referenceKnowledgeBinding,referenceSelected,admitted,refusal,semanticCarried:task.input.semantic!==undefined})));
+      if(referenceKnowledgeBinding && referenceSelected){
         const tenantConfig=normalizeBusinessConfig(data);
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
@@ -5712,8 +5718,9 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
             },
           } : {}),
           diagnostic:event=>runOptionalDiagnostic(()=>console.info('[ReferenceKnowledge]',JSON.stringify(event)))});
+        engineSelected(reference.admitted,'refusal' in reference?reference.refusal:undefined);
         if(reference.admitted) return reference.result;
-      }
+      } else engineSelected();
       return executeDurableKnowledgeTask(task,context,normalizeBusinessConfig(data),current);
     }});
   return hostedNativeKnowledge;

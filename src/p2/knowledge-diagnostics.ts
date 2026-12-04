@@ -1,0 +1,74 @@
+/**
+ * Knowledge diagnostic precision (Brain V2 Phase 1, Work Package A). Observability only.
+ *
+ * Pure builders for structured, content-free diagnostic records. Nothing here participates in routing, answer generation,
+ * verification, publication, booking or financial decisions: callers emit the returned objects and discard them.
+ *
+ * Privacy contract:
+ * - enums, booleans, bounded counts, durations and positional indices only;
+ * - no customer text, source text, model output, model- or planner-chosen identifiers, secrets or headers;
+ * - unrecognised values are reported as 'other' rather than copied.
+ */
+import type { ReferenceResult } from '../experimental/knowledge-reference/types';
+
+const LABEL = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/u;
+const label = (value: unknown): string => typeof value === 'string' && LABEL.test(value) ? value : 'other';
+const count = (n: unknown, max = 9999): number => typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(max, Math.floor(n))) : 0;
+const LIMITS = Object.freeze({ obligations: 8, units: 12, reasons: 16, stages: 4 });
+
+/** Which flags shape semantic authority in this process. Values are the switches' effective meaning, never raw environment text. */
+export function semanticAuthorityWiring(env: Readonly<Record<string, string | undefined>>, routingContract: string, carriageEnabled: boolean) {
+  return Object.freeze({
+    routingContract: label(routingContract),
+    semanticCarriage: carriageEnabled,
+    evidenceFirstKnowledge: env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE === 'true',
+    groundedNaturalResponses: env.ODINLINK_GROUNDED_NATURAL_RESPONSES === 'true',
+    mixedReferenceOwnerScoped: Boolean(env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION),
+    conversationKeyConfigured: Boolean(env.P2_CONVERSATION_KEY_SECRET),
+  });
+}
+
+export type KnowledgeEngine = 'reference' | 'evidence_first_v2';
+/** The engine that actually executed a durable task, and why. `referenceRefusal` is the Reference Engine's own refusal code. */
+export function knowledgeEngineSelection(input: Readonly<{ referenceBound: boolean; referenceSelected: boolean;
+  admitted?: boolean; refusal?: string; semanticCarried: boolean }>) {
+  const engine: KnowledgeEngine = input.referenceSelected && input.admitted === true ? 'reference' : 'evidence_first_v2';
+  return Object.freeze({
+    engine,
+    referenceRefusal: engine === 'reference' ? 'NONE' : !input.referenceBound ? 'NOT_BOUND' : !input.referenceSelected ? 'NOT_SELECTED' : label(input.refusal),
+    semanticCarried: input.semanticCarried,
+  });
+}
+
+/** Content-free Reference Engine outcome: the first failing stage, every reason with positional references, the verifier's obligation
+ * shapes, the per-unit decisions and the provider stage outcomes. Model-chosen obligation and unit IDs become positions. */
+export function referenceResultSummary(result: ReferenceResult) {
+  const obligations = result.trace?.verifierObligations ?? [];
+  const units = result.trace?.units ?? [];
+  const position = (list: readonly { id: string }[], id: unknown) => typeof id === 'string' ? list.findIndex(x => x.id === id) : -1;
+  const reasons = result.reasons.slice(0, LIMITS.reasons).map(r => Object.freeze({
+    code: label(r.code), stage: label(r.stage), fatal: r.fatal === true,
+    ...(r.obligationId !== undefined ? { obligation: position(obligations, r.obligationId) } : {}),
+    ...(r.unitId !== undefined ? { unit: position(units, r.unitId) } : {}),
+  }));
+  const fatal = result.reasons.find(r => r.fatal === true);
+  return Object.freeze({
+    stage: 'summary',
+    publication: label(result.publication),
+    failingStage: fatal ? label(fatal.stage) : 'none',
+    failingReason: fatal ? label(fatal.code) : 'NONE',
+    reasons: Object.freeze(reasons),
+    reasonsTruncated: result.reasons.length > LIMITS.reasons,
+    answererObligations: count(result.trace?.answererObligations, 99),
+    obligations: Object.freeze(obligations.slice(0, LIMITS.obligations).map(o => Object.freeze({
+      kind: label(o.kind), status: label(o.status), availableInSources: o.availableInSources === true, approvedUnits: count(o.approvedUnits, 99) }))),
+    units: Object.freeze(units.slice(0, LIMITS.units).map(u => Object.freeze({
+      modality: label(u.modality), deterministic: u.deterministic === 'pass' ? 'pass' : 'fail', verifier: u.verifier === undefined ? 'none' : label(u.verifier),
+      approved: u.approved === true }))),
+    published: count(result.publishedUnitIds.length, 99),
+    limitations: count(result.limitationObligationIds.length, 99),
+    providerStages: Object.freeze((result.metrics?.stages ?? []).slice(0, LIMITS.stages).map(s => Object.freeze({
+      role: label(s.role), outcome: label(s.outcome), latencyMs: count(s.latencyMs, 600_000), requestBytes: count(s.requestBytes, 10_000_000) }))),
+    totalMs: count(result.metrics?.totalMs, 600_000),
+  });
+}

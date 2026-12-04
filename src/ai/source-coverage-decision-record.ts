@@ -69,6 +69,20 @@ export type SourceCoverageLegacyRecord = Readonly<{
   facet: number; row: RowState<'PRESENT'>; requestAligned: Tri; materialFactsComplete: Tri;
   incompletenessReason: RowState<typeof RECORD_INCOMPLETENESS[number]>;
 }>;
+/** The verifier's material-omission records, described without content. Positions refer to the turn's own facet/obligation and evidence
+ * order; `quote*` locate the omitted span inside the supplied evidence item (character offsets only, never text) so an operator can read
+ * the omitted fact from the tenant's own source. `quoteLocated=false` means the claimed omission is not a contiguous span of that evidence,
+ * e.g. a derived conclusion rather than a documented fact. */
+export const RECORD_OMISSION_CLASSIFICATIONS = ['INDEPENDENT', 'LINKED', 'UNKNOWN'] as const;
+export type SourceCoverageOmissionRecord = Readonly<{
+  /** null when the verifier's reference does not resolve to this turn's obligations / evidence. */
+  facet: number | null; obligation: number | null; evidence: number | null; evidenceKind: 'configured' | 'document' | 'unknown';
+  classification: typeof RECORD_OMISSION_CLASSIFICATIONS[number] | 'INVALID';
+  quoteLocated: Tri; quoteStart: number | null; quoteLength: number | null;
+  /** Whether an accepted unit already cites a quote overlapping the omitted span. */
+  quoteOverlapsUnit: Tri; affectedUnits: number; aspectLength: number | null;
+}>;
+export type SourceCoverageOmissions = Readonly<{ present: boolean; complete: Tri; records: readonly SourceCoverageOmissionRecord[]; invalidRecords: number }>;
 export type SourceCoverageDecisionRecord = Readonly<{
   schema: typeof SOURCE_COVERAGE_DECISION_SCHEMA;
   protocol: SourceExhaustiveProtocol | 'unsupported';
@@ -82,6 +96,8 @@ export type SourceCoverageDecisionRecord = Readonly<{
   evidenceInventory: SourceCoverageInventory | null;
   unitInventory: SourceCoverageInventory | null;
   obligations: readonly SourceCoverageObligationRecord[];
+  /** Optional: absent on records built before omission observability or when the certificate carries no omission object. */
+  omissions?: SourceCoverageOmissions;
   legacyCoverage: readonly SourceCoverageLegacyRecord[];
   unitModalities: Readonly<Record<typeof RECORD_MODALITIES[number] | 'other', number>>;
   decisionRelations: Readonly<Record<typeof RECORD_RELATIONS[number] | 'INVALID', number>> | null;
@@ -229,7 +245,9 @@ function details(raw: any, facets: readonly Facet[], units: readonly AnswerUnit[
   }
   for (const k of Object.keys(unitModalities) as (keyof typeof unitModalities)[]) unitModalities[k] = cap(unitModalities[k]);
   const nonDescriptive = units.some(u => u.modality !== 'descriptive');
+  const omissions = describeOmissions(s, facets, units, evidence);
   return {
+    ...(omissions ? { omissions } : {}),
     certificate: Object.freeze({ present: !!s, shapeValid: sourceCoverageShapeValid(s, protocol), protocolMatches: s ? s.protocol === protocol : null,
       requestAligned: s ? tri(s.requestAligned) : null, availableMaterialFactsComplete: s ? tri(s.availableMaterialFactsComplete) : null,
       conditionsPreserved: s ? tri(s.conditionsPreserved) : null, conflictsAbsent: s ? tri(s.conflictsAbsent) : null }),
@@ -241,10 +259,47 @@ function details(raw: any, facets: readonly Facet[], units: readonly AnswerUnit[
   };
 }
 
+const OMISSION_RECORDS = 6;
+/** Content-free view of sourceCoverage.omissions. Model-chosen IDs are resolved to positions and never copied; text is never copied. */
+function describeOmissions(s: any, facets: readonly Facet[], units: readonly AnswerUnit[], evidence: readonly Evidence[]): SourceCoverageOmissions | undefined {
+  if (!s || !object(s.omissions)) return undefined;
+  const raw = s.omissions, rows = Array.isArray(raw.records) ? raw.records as unknown[] : [];
+  const positions = facets.slice(0, MAX_FACETS).flatMap((f, facet) => f.obligations.slice(0, MAX_OBLIGATIONS_PER_FACET).map((o, obligation) => ({ id: o.id, facet, obligation })));
+  const records: SourceCoverageOmissionRecord[] = [];
+  let invalidRecords = 0;
+  for (const row of rows.slice(0, OMISSION_RECORDS)) {
+    if (!object(row)) { invalidRecords++; continue; }
+    const r = row as any;
+    const at = positions.find(p => p.id === r.obligationId);
+    const evidenceIndex = evidence.findIndex(e => e.id === r.evidenceId);
+    const item = evidenceIndex >= 0 ? evidence[evidenceIndex] : undefined;
+    const quote = typeof r.exactQuote === 'string' && r.exactQuote.length > 0 ? r.exactQuote as string : undefined;
+    const start = item && quote ? item.text.indexOf(quote) : -1;
+    const located = item && quote ? start >= 0 : null;
+    const overlaps = located ? units.some(u => u.evidenceRefs.some(ref => {
+      if (ref.evidenceId !== item!.id || typeof ref.exactQuote !== 'string' || !ref.exactQuote) return false;
+      const refStart = item!.text.indexOf(ref.exactQuote);
+      return refStart >= 0 && refStart < start + quote!.length && start < refStart + ref.exactQuote.length;
+    })) : null;
+    records.push(Object.freeze({ facet: at ? at.facet : null, obligation: at ? at.obligation : null, evidence: evidenceIndex >= 0 ? evidenceIndex : null,
+      evidenceKind: !item ? 'unknown' : item.id === 'configured-services' ? 'configured' : 'document',
+      classification: member(RECORD_OMISSION_CLASSIFICATIONS, r.classification) ? r.classification : 'INVALID',
+      quoteLocated: located, quoteStart: located ? offset(start) : null, quoteLength: quote ? offset(quote.length) : null,
+      quoteOverlapsUnit: overlaps, affectedUnits: Array.isArray(r.affectedUnitIds) ? cap(r.affectedUnitIds.length) : 0,
+      aspectLength: typeof r.requestedAspect === 'string' ? cap(r.requestedAspect.length) : null }));
+  }
+  return Object.freeze({ present: true, complete: tri(raw.complete), records: Object.freeze(records),
+    invalidRecords: cap(invalidRecords + Math.max(0, rows.length - OMISSION_RECORDS)) });
+}
+/** Character offsets are bounded by the evidence item limit (2,400 characters); they locate a span and carry no content. */
+export const OMISSION_OFFSET_MAX = 2400;
+const offset = (n: number) => Math.max(0, Math.min(OMISSION_OFFSET_MAX, Math.floor(n)));
+
 const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), 'utf8');
 /** Enforces the documented size cap. Drops detail arrays before summary fields. */
 export function boundSourceCoverageRecord(record: SourceCoverageDecisionRecord): SourceCoverageDecisionRecord {
   let r = record;
+  if (r.omissions && bytes(r) > SOURCE_COVERAGE_DECISION_MAX_BYTES) r = { ...r, omissions: Object.freeze({ ...r.omissions, records: Object.freeze([]) }), truncated: true };
   if (bytes(r) > SOURCE_COVERAGE_DECISION_MAX_BYTES) r = { ...r, legacyCoverage: Object.freeze([]), truncated: true };
   if (bytes(r) > SOURCE_COVERAGE_DECISION_MAX_BYTES) r = { ...r, obligations: Object.freeze([]), truncated: true };
   if (bytes(r) > SOURCE_COVERAGE_DECISION_MAX_BYTES) r = { ...r, failedChecks: Object.freeze(r.failedChecks.slice(0, 4)), truncated: true };
@@ -278,7 +333,7 @@ export function describeSourceCoverageDecision(assessment: SourceCoverageAssessm
     return boundSourceCoverageRecord({ schema: SOURCE_COVERAGE_DECISION_SCHEMA, protocol: protocolLabel(protocol), state: assessment.state,
       guard: consistent ? c.guard : 'UNCLASSIFIED', failedChecks: Object.freeze(consistent ? c.failedChecks : []), consistent,
       certificate: d.certificate, evidenceInventory: d.evidenceInventory, unitInventory: d.unitInventory,
-      obligations: d.obligations, legacyCoverage: d.legacyCoverage, unitModalities: d.unitModalities, decisionRelations: d.decisionRelations,
+      obligations: d.obligations, ...(d.omissions ? { omissions: d.omissions } : {}), legacyCoverage: d.legacyCoverage, unitModalities: d.unitModalities, decisionRelations: d.decisionRelations,
       counts: emptyCounts(facets, units, evidence, assessment.unavailable.length),
       guard12: !consistent || !c.reached12 ? 'NOT_REACHED' : c.guard === 'GUARD_12' ? 'BLOCKED' : 'PASSED',
       guard12Latent: d.guard12Latent, truncated: false });
@@ -309,7 +364,7 @@ export function describeSourceCoveragePrecondition(input: { kind: 'EARLY_STOP' |
     return boundSourceCoverageRecord({ schema: SOURCE_COVERAGE_DECISION_SCHEMA, protocol: protocolLabel(input.protocol), state: 'DENIED',
       guard: input.kind, failedChecks: Object.freeze(failedChecks), consistent: failedChecks.length > 0,
       certificate: d.certificate, evidenceInventory: d.evidenceInventory, unitInventory: d.unitInventory,
-      obligations: d.obligations, legacyCoverage: d.legacyCoverage, unitModalities: d.unitModalities, decisionRelations: d.decisionRelations,
+      obligations: d.obligations, ...(d.omissions ? { omissions: d.omissions } : {}), legacyCoverage: d.legacyCoverage, unitModalities: d.unitModalities, decisionRelations: d.decisionRelations,
       counts: emptyCounts(input.facets, input.units, input.evidence), guard12: 'NOT_REACHED', guard12Latent: d.guard12Latent, truncated: false });
   } catch { return errorRecord('DENIED', input.protocol); }
 }
