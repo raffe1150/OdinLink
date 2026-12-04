@@ -193,7 +193,11 @@ export function knowledgeSchemaOptionsFromWire(stage: string, data: unknown): Kn
 const groundedChecksSchema = (ids: readonly string[]) => ({ type: 'array', minItems: ids.length, maxItems: ids.length, items: object({
   conclusionId: enumeration(ids), unitId: str, premiseReadingCorrect: bool, comparisonMatchesQuestion: bool, conclusionFaithful: bool,
   limitationsRespected: bool }) });
-const withProperty = (schema: any, key: string, value: unknown) => ({ ...schema, properties: { ...schema.properties, [key]: value }, required: [...schema.required, key] });
+const withProperty = (schema: any, key: string, value: unknown) => ({
+  ...schema,
+  properties: { ...schema.properties, [key]: value },
+  required: schema.required.includes(key) ? schema.required : [...schema.required, key],
+});
 export function knowledgeStructuredOutput(stage: keyof typeof schemas|'presentation_verification', natural=false,
   allowedFacetIds?: readonly string[], maximumUnits=6, verificationProtocol?: KnowledgeVerificationProtocol,
   extractionProtocol:KnowledgeExtractionProtocol='v2',canonicalConfiguration?:CanonicalConfigurationProducer,
