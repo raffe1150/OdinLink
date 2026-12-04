@@ -20,7 +20,9 @@ test('startup wiring reports effective switches only, never raw secrets', () => 
     P2_CONVERSATION_KEY_SECRET: SECRET, ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: 'owner-conversation-ref', OPENAI_API_KEY: 'sk-live-xyz' };
   const w = semanticAuthorityWiring(env, 'routing-v3', true);
   assert.deepEqual(w, { routingContract: 'routing-v3', semanticCarriage: true, evidenceFirstKnowledge: true, groundedNaturalResponses: false,
-    mixedReferenceOwnerScoped: true, conversationKeyConfigured: true });
+    mixedReferenceOwnerScoped: true, conversationKeyConfigured: true, groundedReasoning: false, evidenceIntegrity: false });
+  const phase2 = semanticAuthorityWiring({ ODINLINK_KNOWLEDGE_GROUNDED_REASONING: 'true', ODINLINK_KNOWLEDGE_EVIDENCE_INTEGRITY: 'true' }, 'routing-v4', false);
+  assert.equal(phase2.groundedReasoning, true); assert.equal(phase2.evidenceIntegrity, true);
   const json = JSON.stringify(w);
   for (const value of [SECRET, 'sk-live-xyz', 'owner-conversation-ref']) assert.ok(!json.includes(value));
   assert.equal(semanticAuthorityWiring({}, 'routing-v2', false).routingContract, 'routing-v2');

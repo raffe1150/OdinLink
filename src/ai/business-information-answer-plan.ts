@@ -4,9 +4,13 @@ import { nativeKnowledgeTiming, type NativeKnowledgeTiming } from './knowledge-t
 import { cancellationConfigurationProposals, cancellationRecoveryEligible, cancellationSourceLimitations, isReportedCancellationPremiseClause } from './cancellation-answer-recovery';
 import { selectCanonicalConfigurationProducer, captureCanonicalConfigurationProducer, canonicalConfigurationOutputValid,
   CANONICAL_CONFIG_INSTRUCTION, SOURCE_PARTITIONED_PRODUCER, SOURCE_PARTITIONED_INSTRUCTION, type CanonicalConfigurationProducer } from './canonical-configuration-propositions';
-import { isSourceExhaustiveProtocol, scopedPartialModalityBlocked, sourceExhaustiveInstruction, SOURCE_EXHAUSTIVE_V2_EVIDENCE_REVIEW } from './source-exhaustive-coverage';
+import { isSourceExhaustiveProtocol, scopedPartialModalityBlocked, sourceExhaustiveInstruction, SOURCE_EXHAUSTIVE_V2_EVIDENCE_REVIEW, EVIDENCE_INTEGRITY_GUIDANCE } from './source-exhaustive-coverage';
 import { assessSourceCoverageDetailed, describeSourceCoveragePrecondition, emitSourceCoverageAccepted, sourceCoverageField,
-  withOwnerCompleteVeto } from './source-coverage-decision-record';
+  withOwnerCompleteVeto, withGroundedConclusionVeto } from './source-coverage-decision-record';
+import { buildDurationApplicabilityFrame, conclusionCorrespondence, conclusionQuantitiesValid, configuredDurationFact, groundedConclusionIds, groundedWire,
+  GROUNDED_EXTRACTION_GUIDANCE, GROUNDED_VERIFICATION_GUIDANCE, GROUNDED_REASONING_VERSION, premiseDerivable, validateCustomerPremise,
+  type GroundedQuantity, type ReasoningFrame } from './grounded-reasoning';
+import { EVIDENCE_INTEGRITY_CONTRACT } from './knowledge-answer-protocol';
 import { createHash } from 'node:crypto';
 import { packDocumentEvidence } from '../knowledge/document-evidence-packing';
 import { numericalConstraintSafe, assessNumericalConstraint, hasMatchingExactnessRecoveryAnchor, numericalAmbiguityReasons, numericalComparisonShapes, numericalRejectionShape, numericalRepresentationRepair, citedQuantitiesSupported, NUMERICAL_DIRECTION_GUIDANCE } from './numerical-constraints';
@@ -57,6 +61,10 @@ export type AnswerUnit = Readonly<{
   verification: 'PROPOSED' | 'ENTAILED';
   modality: Modality; negation: boolean; scope: string; qualifiers: readonly string[];
   language: string; text: string; evidenceRefs: readonly Readonly<{ evidenceId: string; sourceId: string; chunkId: string; version: string; exactQuote: string }>[];
+  /** grounded-reasoning-v1: the (at most one) backend-derived conclusion this unit states. Absent on every factual unit. */
+  conclusionIds?: readonly string[];
+  /** grounded-reasoning-v1 conclusion units only: the role-bound declaration of every quantity the text states. */
+  quantities?: readonly GroundedQuantity[];
 }>;
 export type ObligationOutcome = Readonly<{ obligationId: string; status: 'COVERED' | 'UNRESOLVED'; unitIds: readonly string[] }>;
 export type FacetOutcome = Readonly<{ facetId: string; status: 'VERIFIED' | 'PARTIAL' | 'NO_EVIDENCE' | 'CONFLICT' | 'UNAVAILABLE'; unitIds: readonly string[];
@@ -328,7 +336,7 @@ export function parseAnswerUnits(raw: unknown, facets: readonly Facet[], evidenc
   diagnostic: (event: KnowledgeDecision) => void = () => {}, citationScope: 'quotation' | 'whole_source' = 'quotation',
   privateDiagnosticScope?: {businessId?:number;question:string;language:string},
   conditionalCitationScope?: {businessId:number;protocol:'source-exhaustive-v2'},
-  ownerProposalIndex?: number, reExtractionTally?: ReExtractionTally): { units: AnswerUnit[]; oversized: boolean } {
+  ownerProposalIndex?: number, reExtractionTally?: ReExtractionTally, grounded?: ReasoningFrame): { units: AnswerUnit[]; oversized: boolean } {
   if (!object(raw) || !Array.isArray(raw.units)) { diagnostic({ stage:'extraction', reason:'MALFORMED_ARRAY' }); return { units: [], oversized: false }; }
   if (raw.units.length > ANSWER_LIMITS.units) { diagnostic({ stage:'extraction', reason:'LIMIT_EXCEEDED' }); return { units: [], oversized: true }; }
   // Do not infer the request tenant from model refs or a possibly mixed inventory.
@@ -350,6 +358,16 @@ export function parseAnswerUnits(raw: unknown, facets: readonly Facet[], evidenc
     if (!object(u) || !short(u.subject) || !short(u.predicate) || !short(u.value,600) || !short(u.scope,400) ||
         !strings(u.qualifiers,8,300) || typeof u.negation !== 'boolean' || !MODALITIES.includes(u.modality) || !short(u.text,800)) { reject('INVALID_FIELDS'); continue; }
     if (!strings(u.facetIds,ANSWER_LIMITS.facets,8) || !u.facetIds.length || !u.facetIds.every((id:string)=>facets.some(f=>f.id===id))) { reject('INVALID_FACET'); continue; }
+    // grounded-reasoning-v1: a conclusion ID must name a conclusion the backend derived for this turn; nothing else can be a conclusion.
+    const conclusionIds: unknown = u.conclusionIds === undefined ? [] : u.conclusionIds;
+    if (!Array.isArray(conclusionIds) || conclusionIds.length > 1 || !conclusionIds.every(id => typeof id === 'string')) { reject('INVALID_FIELDS'); continue; }
+    const conclusionId = conclusionIds[0] as string | undefined;
+    // A factual unit declares no quantities (the field exists only on the grounded schema, where factual units send []).
+    if (conclusionId === undefined && u.quantities !== undefined && !(Array.isArray(u.quantities) && u.quantities.length === 0)) { reject('INVALID_FIELDS'); continue; }
+    if (conclusionId !== undefined && (index === ownerProposalIndex || !grounded || !groundedConclusionIds(grounded).includes(conclusionId))) {
+      diagnostic({ stage:'extraction', unitId:`u${index+1}`, reason:'GROUNDED_CONCLUSION_REJECTED', grounded:{ version:GROUNDED_REASONING_VERSION, rejection:'UNKNOWN_CONCLUSION' } });
+      continue;
+    }
     if (u.language !== language) { reject('LANGUAGE_LABEL'); continue; }
     if (/[?؟？]\s*$/u.test(u.text)) { reject('QUESTION_TEXT'); continue; }
     if (containsUnverifiedBookingSuccessClaim(u.text) || containsWebOperationSuccess(u.text)) { reject('OPERATION_CLAIM'); continue; }
@@ -367,11 +385,28 @@ export function parseAnswerUnits(raw: unknown, facets: readonly Facet[], evidenc
       refs.push(Object.freeze({ evidenceId: e.id, sourceId: e.sourceId, chunkId: e.chunkId, version: e.version, exactQuote: citation.quote }));
     }
     if (refs.length !== u.evidenceRefs.length) { reject('INVALID_CITATION'); continue; }
-    if (index !== ownerProposalIndex && conditionalCitationScope?.protocol==='source-exhaustive-v2' && citationScope==='quotation') {
+    if (conclusionId === undefined && index !== ownerProposalIndex && conditionalCitationScope?.protocol==='source-exhaustive-v2' && citationScope==='quotation') {
       refs=[...completeConditionalCitations({text:u.text,modality:u.modality,negation:u.negation},refs,evidence,conditionalCitationScope.businessId)];
     }
     if (!configuredServiceScopeSupported({text:u.text,subject:u.subject,predicate:u.predicate,value:u.value,
       scope:u.scope,qualifiers:u.qualifiers,evidenceRefs:refs},evidence)) { reject('SOURCE_SCOPE'); continue; }
+    if (conclusionId !== undefined) {
+      // A conclusion unit states the backend-derived relation between ONE cited configured fact and the customer's premise. It cites exactly
+      // that fact's provenance; its quantities are the frame's own values (checked here instead of the source-constraint matcher, which
+      // would read the customer's premise as an uncited business constraint). Meaning is still judged by the independent verifier.
+      const fact = grounded!.facts.find(f => grounded!.conclusions.find(c => c.id === conclusionId)!.inputs.factIds.includes(f.id));
+      const rejection = !fact ? 'FACT_MISSING' : u.facetIds.length !== 1 || u.modality !== 'descriptive' || u.negation !== false ? 'UNIT_SHAPE'
+        : refs.length !== 1 || refs[0].evidenceId !== fact.provenance.evidenceId || refs[0].sourceId !== fact.provenance.sourceId ||
+          refs[0].version !== fact.provenance.revision || refs[0].exactQuote !== fact.provenance.quote ? 'CITATION'
+        : !conclusionQuantitiesValid(u.text, grounded!, conclusionId) ? 'QUANTITY'
+        : conclusionCorrespondence(u.text, u.quantities, grounded!, conclusionId);
+      if (rejection) { diagnostic({ stage:'extraction', unitId:`u${index+1}`, reason:'GROUNDED_CONCLUSION_REJECTED', grounded:{ version:GROUNDED_REASONING_VERSION, rejection } }); continue; }
+      units.push(Object.freeze({ id: `u${index + 1}`, verification: 'PROPOSED', facetIds: Object.freeze([...new Set<string>(u.facetIds)]),
+        subject: u.subject, predicate: u.predicate, value: u.value, modality: u.modality, negation: u.negation, scope: u.scope,
+        qualifiers: Object.freeze([...u.qualifiers]), language, text: u.text, evidenceRefs: Object.freeze(refs), conclusionIds: Object.freeze([conclusionId]),
+        quantities: Object.freeze((u.quantities as GroundedQuantity[]).map(q => Object.freeze({ role: q.role, amount: q.amount, unit: q.unit, surface: q.surface }))) }));
+      continue;
+    }
     const numerical=assessNumericalConstraint(u.text,u.text,refs.map(r=>({source:'retrieved_knowledge',quote:r.exactQuote})),undefined,index === ownerProposalIndex ? 'quotation' : citationScope);
     recordPrivateNumericalCandidate(privateDiagnosticScope,{id:`u${index+1}`,text:u.text,subject:u.subject,predicate:u.predicate,
       value:u.value,scope:u.scope,qualifiers:u.qualifiers,modality:u.modality,negation:u.negation,evidenceRefs:refs},evidence,numerical);
@@ -632,6 +667,11 @@ export async function buildEvidenceFirstAnswer(input: {
    * before dispatch; `record` receives content-free telemetry. */
   reExtraction?: { admit: () => string | null; record: (event: ReExtractionEvent) => void; durableOversizedEmpty?: true };
   generate: AnswerGenerator; current: () => Promise<boolean>;
+  /** grounded-reasoning-v1 (trusted host only, default absent): the sealed, re-validated customer premise for a bound configured-service
+   * duration request. The backend derives the conclusion; the existing extraction and verification stages must still state and verify it. */
+  groundedApplicability?: Readonly<{ serviceName: string; premise: unknown }>;
+  /** Evidence-reference integrity (evidence-integrity-v1) for source-exhaustive-v2 omission records. Forced on with a grounded frame. */
+  evidenceIntegrity?: boolean;
 }): Promise<AnswerManifest> {
   const { language, budget } = input;
   const partialOwner = input.durablePartialPublication ? budget : budget.nativeTiming;
@@ -654,8 +694,15 @@ export async function buildEvidenceFirstAnswer(input: {
     const parsed=answerJson(result.text);if(!parsed)diagnostic({stage,reason:'MALFORMED_JSON'});return parsed;
   };
   if (!facets.length || !budget.remaining() || !await input.current()) return empty('UNAVAILABLE',budget.remaining()?'CONTEXT_INVALID':'DEADLINE');
+  // The semantic admission (in place of the lexical check) applies only to a request the grounded path can actually serve: a derivable
+  // premise (available time, fits-within, stated) that still validates against this exact question for the bound service, in a tenant.
+  const groundedAdmissible = !!input.groundedApplicability && Number.isSafeInteger(input.businessId) && input.businessId! > 0 &&
+    premiseDerivable(input.groundedApplicability.premise) &&
+    validateCustomerPremise(input.question, input.groundedApplicability.premise, input.groundedApplicability.serviceName).ok;
   if (isSourceExhaustiveProtocol(verificationProtocol) && (!input.foreground || !partialOwner || input.natural ||
-    input.requireCompleteCoverage || !input.revalidateEvidence || !isBusinessInformationQuestion(input.question) ||
+    // A validated, sealed configured-service request (the grounded adapter's only input) is the semantic form of this lexical check, as in
+    // evidenceFirstEligible: Sol's bound understanding, not a phrase list, admits it. The explicit-action exclusion below still applies.
+    input.requireCompleteCoverage || !input.revalidateEvidence || !(groundedAdmissible || isBusinessInformationQuestion(input.question)) ||
     isExplicitBusinessActionRequest(input.question))) return empty('UNAVAILABLE', 'CONTEXT_INVALID');
   if (!input.evidence.length) return empty('NO_EVIDENCE','NO_EVIDENCE');
   if(requestedExtractionProtocol==='literal-evidence-v1' && (!input.revalidateEvidence ||
@@ -738,6 +785,7 @@ export async function buildEvidenceFirstAnswer(input: {
   let ownerProposalIndex: number | undefined;
   let documentaryInventoryIds: readonly string[] = [];
   let naturalProposal: NaturalProposal | null = null;
+  let groundedFrame: ReasoningFrame | undefined;
   const rejectProposals=(reason:DecisionReason) => {
     proposed?.units.forEach(u=>diagnostic({stage:'verification',unitId:u.id,reason}));
     return empty('UNAVAILABLE',reason);
@@ -774,13 +822,28 @@ export async function buildEvidenceFirstAnswer(input: {
         availableEvidence.length > 0 && availableEvidence.every(item => item.businessId === input.businessId &&
           item.sourceId === owned.sourceId && item.version === owned.version);
     }
-    const extractionInstruction = (literalSnapshot?literalEvidenceExtractionInstruction(baseInstruction):baseInstruction)+producerGuidance+questionResponsivenessGuidance+mixedDocumentaryGuidance+sourceApplicabilityGuidance+(verificationProtocol==='source-exhaustive-v2'?'\n'+SOURCE_EXHAUSTIVE_V2_EVIDENCE_REVIEW+'\n'+STRUCTURED_UNIT_FIDELITY_GUIDANCE:'')+(canonicalConfiguration?'\n'+(partitioned?SOURCE_PARTITIONED_INSTRUCTION:CANONICAL_CONFIG_INSTRUCTION):'')+(input.natural?'\n'+NATURAL_PROPOSAL_INSTRUCTION:'');
+    // grounded-reasoning-v1: one typed applicability obligation over the plain v2 inventory only. Every other path is unchanged.
+    if (groundedAdmissible && input.groundedApplicability && verificationProtocol === 'source-exhaustive-v2' && requestedExtractionProtocol === 'v2' &&
+        facets.length === 1 && facets[0].obligations.length === 1 && !catalogProposal && !canonicalConfiguration && !literalSnapshot &&
+        !input.natural && !ownerFirst && !ownerApproval && !cancellationProposals.length) {
+      const frame = buildDurationApplicabilityFrame({ question: input.question, obligationId: facets[0].obligations[0].id,
+        serviceName: input.groundedApplicability.serviceName, premise: input.groundedApplicability.premise, evidence: availableEvidence,
+        businessId: input.businessId! });
+      const conclusion = frame.conclusions[0];
+      diagnostic({ stage:'extraction', reason:'ACCEPTED', grounded:{ version:GROUNDED_REASONING_VERSION, obligation:frame.obligations[0].kind,
+        ...(conclusion ? { relation:conclusion.relation } : {}), ...(frame.unknowns[0] ? { unknown:frame.unknowns[0].reason } : {}),
+        ...(frame.premises[0] ? { interpretation:frame.premises[0].interpretation } : {}) } });
+      // No conclusion (missing, stale or conflicting fact; invalid or uncertain premise): no frame is sent and the turn keeps the existing path.
+      if (conclusion) groundedFrame = frame;
+    }
+    const extractionInstruction = (literalSnapshot?literalEvidenceExtractionInstruction(baseInstruction):baseInstruction)+producerGuidance+questionResponsivenessGuidance+mixedDocumentaryGuidance+sourceApplicabilityGuidance+(verificationProtocol==='source-exhaustive-v2'?'\n'+SOURCE_EXHAUSTIVE_V2_EVIDENCE_REVIEW+'\n'+STRUCTURED_UNIT_FIDELITY_GUIDANCE:'')+(canonicalConfiguration?'\n'+(partitioned?SOURCE_PARTITIONED_INSTRUCTION:CANONICAL_CONFIG_INSTRUCTION):'')+(input.natural?'\n'+NATURAL_PROPOSAL_INSTRUCTION:'')+(groundedFrame?'\n'+GROUNDED_EXTRACTION_GUIDANCE:'');
     const extractionData = (items: readonly Evidence[]) => ({
       ...documentContext, requestedLanguage: language,
       ...(input.foreground ? {allowedFacetIds:facets.map(f=>f.id)} : {}),
       evidence: wireEvidence(items), ...(!partitioned?{businessTone:input.businessTone}:{}),
       ...(canonicalConfiguration&&!partitioned?{canonicalConfigurationProposals:canonicalConfiguration.units}:{}),
       ...(catalogProposal||partitioned?{authorityScope:'document_only'}:{}),
+      ...(groundedFrame?{groundedReasoning:groundedWire(groundedFrame)}:{}),
     });
     const result: ProviderResult|undefined = ownerFirst||noDocumentaryGeneration?undefined:catalogProposal && !extractionEvidence.length ? {text:'{"oversized":false,"units":[]}'} : await input.generate('extraction', extractionInstruction, extractionData(extractionEvidence),extractionContract);
     // No-document inventory is local producer bookkeeping, not a model response.
@@ -840,7 +903,7 @@ export async function buildEvidenceFirstAnswer(input: {
     proposed = parseAnswerUnits(catalogProposal&&Array.isArray(raw.units)?{...raw,units:[catalogProposal.unit,...raw.units]}:raw, facets, availableEvidence, language,extractionDiagnostic,literalSnapshot&&!ownerFirst?'whole_source':'quotation',
       {businessId:input.businessId,question:input.question,language},
       input.foreground && partialOwner && !input.natural && !input.requireCompleteCoverage && !literalSnapshot &&
-      verificationProtocol==='source-exhaustive-v2'?{businessId:input.businessId,protocol:verificationProtocol}:undefined, ownerProposalIndex, reExtractionTally);
+      verificationProtocol==='source-exhaustive-v2'?{businessId:input.businessId,protocol:verificationProtocol}:undefined, ownerProposalIndex, reExtractionTally, groundedFrame);
     proposalParseComplete=Array.isArray(raw.units) && raw.oversized!==true && proposed.units.length===raw.units.length+(catalogProposal?1:0);
     if (!proposalParseComplete && !catalogProposal && !cancellationProposals.length && !ownerApproval &&
         !canonicalConfiguration && !literalSnapshot && raw.oversized === false && Array.isArray(raw.units)) {
@@ -909,7 +972,7 @@ export async function buildEvidenceFirstAnswer(input: {
             isolatedNumericalFacets = undefined;
             proposed = parseAnswerUnits(raw, facets, availableEvidence, language, diagnostic, 'quotation',
               {businessId:input.businessId,question:input.question,language},
-              {businessId:input.businessId!,protocol:'source-exhaustive-v2'});
+              {businessId:input.businessId!,protocol:'source-exhaustive-v2'}, undefined, undefined, groundedFrame);
             proposalParseComplete = Array.isArray(raw.units) && raw.oversized !== true && proposed.units.length === raw.units.length;
             const replacementCount = Array.isArray(raw.units) ? raw.units.length : 0;
             input.reExtraction.record({ trigger, outcome: 'dispatched', firstPass, durationMs: Date.now() - started,
@@ -966,12 +1029,17 @@ export async function buildEvidenceFirstAnswer(input: {
     return empty('UNAVAILABLE', 'INVALID_COVERAGE');
   }
   let parsed: any;
+  // Integrity applies only where the omission records exist (source-exhaustive-v2); a grounded frame always carries it.
+  const evidenceIntegrity = verificationProtocol === 'source-exhaustive-v2' && (input.evidenceIntegrity === true || !!groundedFrame);
   try {
     const compact = verificationProtocol === 'compact-v1';
     const instruction = (input.foreground ? FOREGROUND_UNIT_VERIFICATION_INSTRUCTION : UNIT_VERIFICATION_INSTRUCTION)+questionResponsivenessGuidance+sourceApplicabilityGuidance;
-    const result = await input.generate('verification', isSourceExhaustiveProtocol(verificationProtocol) ? instruction + '\n' + sourceExhaustiveInstruction(verificationProtocol) : compact ? compactVerificationInstruction(instruction) :
+    const phase2Guidance = (evidenceIntegrity ? '\n' + EVIDENCE_INTEGRITY_GUIDANCE : '') + (groundedFrame ? '\n' + GROUNDED_VERIFICATION_GUIDANCE : '');
+    const result = await input.generate('verification', isSourceExhaustiveProtocol(verificationProtocol) ? instruction + '\n' + sourceExhaustiveInstruction(verificationProtocol) + phase2Guidance : compact ? compactVerificationInstruction(instruction) :
       verificationProtocol === COVERAGE_WITNESS_PROTOCOL ? coverageWitnessInstruction(instruction) : instruction, {
       question: input.question, requestedLanguage: language, facets:modelFacets, units: proposed.units.map(({verification,...u})=>({...u,evidenceRefs:u.evidenceRefs.map(({evidenceId,exactQuote})=>({evidenceId,exactQuote}))})), evidence: wireEvidence(availableEvidence), authoritativeEvidence: input.authoritativeEvidence,
+      ...(evidenceIntegrity ? { evidenceContract: EVIDENCE_INTEGRITY_CONTRACT } : {}),
+      ...(groundedFrame ? { groundedReasoning: groundedWire(groundedFrame) } : {}),
     });
     if (compact) {
       if (result.structuredFailure || result.functionCalls?.length) return rejectProposals(result.structuredFailure || 'TOOL_OUTPUT');
@@ -1067,12 +1135,23 @@ export async function buildEvidenceFirstAnswer(input: {
       !d.relevant?'NOT_RELEVANT':!d.languageCorrect?'VERIFIER_LANGUAGE':d.negativeAbsence&&!d.explicitAbsenceEvidence?'NEGATIVE_ABSENCE':
       !strings(d.facetIds,ANSWER_LIMITS.facets,8)||new Set(d.facetIds).size!==d.facetIds.length||JSON.stringify([...d.facetIds].sort())!==JSON.stringify([...unit.facetIds].sort())?'FACET_MISMATCH':
       'ACCEPTED';
+    // grounded-reasoning-v1: entailment of the cited fact is necessary but not sufficient. The verifier must independently confirm the
+    // premise reading, the question alignment, the stated relation and the limitations for exactly this unit and conclusion.
+    let groundedChecks: NonNullable<KnowledgeDecision['grounded']>['checks'] | undefined;
+    if (unit.conclusionIds?.length) {
+      const rows = Array.isArray(parsed.groundedChecks) ? parsed.groundedChecks.filter((r: any) => object(r) && r.conclusionId === unit.conclusionIds![0]) : [];
+      const row = rows.length === 1 && rows[0].unitId === unit.id ? rows[0] : undefined;
+      const check = (key: string) => row && typeof row[key] === 'boolean' ? row[key] as boolean : null;
+      groundedChecks = { premiseReadingCorrect: check('premiseReadingCorrect'), comparisonMatchesQuestion: check('comparisonMatchesQuestion'),
+        conclusionFaithful: check('conclusionFaithful'), limitationsRespected: check('limitationsRespected') };
+      if (reason === 'ACCEPTED' && (!groundedFrame || !Object.values(groundedChecks).every(v => v === true))) reason = 'GROUNDED_CONCLUSION_REJECTED';
+    }
     const localLanguage = reason === 'ACCEPTED' ? input.localLanguageRejection?.(unit) : undefined;
     if (reason === 'ACCEPTED' && (input.localLanguageRejection ? localLanguage : input.languageSafe && !input.languageSafe(unit))) {
       reason = 'LOCAL_LANGUAGE';
     }
     diagnostic({stage:'verification',unitId:unit.id,reason,relation:RELATIONS.includes(d.relation)?d.relation:'INVALID',flags,
-      ...(localLanguage ? { localLanguage } : {})});
+      ...(localLanguage ? { localLanguage } : {}), ...(groundedChecks ? { grounded: { version: GROUNDED_REASONING_VERSION, checks: groundedChecks } } : {})});
     if (reason === 'UNKNOWN' && unit.facetIds.length === 1) unresolvedVerifierFacets.add(unit.facetIds[0]);
     else if (reason !== 'ACCEPTED') unscopedVerifierFailure = true;
     if(reason==='CONTRADICTED')unit.facetIds.forEach(id=>conflicts.add(id));
@@ -1206,14 +1285,39 @@ export async function buildEvidenceFirstAnswer(input: {
   // Decision authority is assessSourceCoverage() (called unchanged inside the
   // detailed wrapper); the record is content-free observability and is emitted
   // exactly once: on the existing denial event, or as SOURCE_COVERAGE_ACCEPTED.
+  // groundedChecks was consumed per conclusion unit above and is part of the response contract only when a frame was sent; without a frame
+  // it stays in the response and the unchanged shape guard (GUARD_03) denies it.
+  const coverageResponse = groundedFrame && object(parsed) ? (({ groundedChecks: _checks, ...rest }) => rest)(parsed) : parsed;
   const sourceDetail = isSourceExhaustiveProtocol(verificationProtocol)
-    ? assessSourceCoverageDetailed(parsed, facets, proposed.units, availableEvidence, input.businessId, verificationProtocol, input.question) : undefined;
+    ? assessSourceCoverageDetailed(coverageResponse, facets, proposed.units, availableEvidence, input.businessId, verificationProtocol, input.question) : undefined;
   const sourceAssessment = sourceDetail?.assessment;
   if (sourceAssessment?.state === 'DENIED' ||
     ((ownerProposalIndex !== undefined || repairedOversizedEmpty) && sourceAssessment?.state !== 'COMPLETE')) {
     diagnostic({ stage: 'verification', reason: 'INVALID_COVERAGE', ...sourceCoverageField(() => sourceDetail &&
       (sourceDetail.assessment.state === 'DENIED' ? sourceDetail.record : withOwnerCompleteVeto(sourceDetail.record))) });
     return empty('UNAVAILABLE', 'INVALID_COVERAGE');
+  }
+  // grounded-reasoning-v1 (subtract only): a typed applicability obligation is satisfied only by a verified conclusion unit that the
+  // independent coverage assessment ties to that obligation, over a configured fact still identical to the one the conclusion used.
+  if (groundedFrame) {
+    const obligation = groundedFrame.obligations[0];
+    const conclusion = groundedFrame.conclusions.find(c => c.id === obligation.conclusionId);
+    const fact = groundedFrame.facts.find(f => conclusion?.inputs.factIds.includes(f.id));
+    const current = fact ? configuredDurationFact(availableEvidence, fact.subject.serviceName, input.businessId!) : undefined;
+    const carriers = verified.filter(u => u.conclusionIds?.includes(obligation.conclusionId ?? ''));
+    const covered = outcomes.some(o => o.obligations.some(ob => ob.obligationId === obligation.obligationId && ob.status === 'COVERED' &&
+      carriers.some(u => ob.unitIds.includes(u.id))));
+    const established = obligation.kind === 'applicability' && !!conclusion && !!fact && current?.ok === true &&
+      current.fact.provenance.revision === fact.provenance.revision && current.fact.value.minutes === fact.value.minutes &&
+      carriers.length === 1 && covered && sourceAssessment?.state === 'COMPLETE';
+    if (!established) {
+      diagnostic({ stage: 'verification', reason: 'INVALID_COVERAGE', grounded: { version: GROUNDED_REASONING_VERSION, obligation: obligation.kind,
+        conclusionUnits: carriers.length, rejection: !carriers.length ? 'CONCLUSION_MISSING' : !covered ? 'OBLIGATION_NOT_BOUND' : 'NOT_ESTABLISHED' },
+        ...sourceCoverageField(() => sourceDetail && withGroundedConclusionVeto(sourceDetail.record)) });
+      return empty('UNAVAILABLE', 'INVALID_COVERAGE');
+    }
+    // A direct answer: the verified conclusion leads; every verified fact still follows unchanged.
+    verified = [...carriers, ...verified.filter(u => !carriers.includes(u))];
   }
   emitSourceCoverageAccepted(diagnostic, sourceDetail?.record);
   // With no further model work, defer the duplicate post-verification read to

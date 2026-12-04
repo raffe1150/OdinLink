@@ -1,6 +1,6 @@
 import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
-import { isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
+import { evidenceIntegrityEnabled, isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
 import { classifyKnowledgeFallback, contextualKnowledgeFallback, previousAssistantReply } from './src/ai/knowledge-fallback';
 import { knowledgePresentationConfig, presentVerifiedManifest, PRESENTATION_SCHEMA } from './src/ai/knowledge-presentation';
 import { composerSnapshot, naturalComposerConfig, previousCustomerMessage, runNaturalComposer, runNaturalComposerShadow, skippedComposerRecord } from './src/ai/natural-composer-shadow';
@@ -15,6 +15,7 @@ import {hierarchicalSearchEnabled} from './src/knowledge/hierarchical-search';
 import { installConfiguredKnowledgeBudgetOwner, refreshConfiguredKnowledgeBudgetOwner, knowledgeBudgetOwnerRefreshMs } from './src/ai/durable-knowledge-budget-owner';
 import { accuracyFirstEnabled, ACCURACY_FIRST_POLICY, accuracyFirstExtractionAllowance, continuityTestPlanningAllowance, durableExtendedExtractionAllowance, durableStageCapMs, nativeKnowledgeTiming, runAccuracyFirstNative, abortKnowledgeWork, runDetachedKnowledgeShadow } from './src/ai/knowledge-timing-policy';
 import { directServiceInformationPlan, hasConfiguredServiceAttributeAuthority } from './src/ai/direct-service-planning';
+import { groundedReasoningEnabled, premiseDerivable } from './src/ai/grounded-reasoning';
 import { bindConfiguredSemantic, boundConfiguredServicePlan, configuredSemanticCarriageEnabled, configuredSemanticShapeValid, sealConfiguredSemantic,
   validateConfiguredSemantic, type BoundConfiguredRequest } from './src/ai/configured-service-semantics';
 import { observeAuthorityShadow, type AuthorityShadowDiagnostic } from './src/ai/obligation-authority-shadow';
@@ -84,7 +85,7 @@ import { isCancellationInformationRequested, readCancellationPolicy, cancellatio
 import { selectSemanticQueries, retainPlannedQueryLanguages, explicitlyWrongWorkflow, type PlannedQueryLanguages, type SourceLanguage } from './src/knowledge/semantic-queries';
 import { RequestSecurity, immutable } from './src/knowledge/request-security';
 import { ANSWER_LIMITS, InformationBudget, INFORMATION_PUBLICATION_RESERVE_MS, parseRequestedFacets, answerEvidence, answerEvidenceBindings, buildEvidenceFirstAnswer, narrowInformationRequest, withinInformationDeadline, pruneAnswerManifest, completeKnowledgeManifest, publishableKnowledgeManifest, type Facet, type Evidence, type AnswerManifest } from './src/ai/business-information-answer-plan';
-import { KNOWLEDGE_SCHEMA_VERSION, verificationAdmissionDiagnostic, knowledgeDiagnosticFailure, knowledgeStructuredOutput, knowledgeFailureReason, safeModelIdentifier, selectKnowledgeVerificationProtocol, selectKnowledgeExtractionProtocol, type KnowledgeExtractionProtocol, type KnowledgeVerificationProtocol, type KnowledgeDecision, type DecisionReason, type KnowledgeStage } from './src/ai/knowledge-answer-protocol';
+import { KNOWLEDGE_SCHEMA_VERSION, verificationAdmissionDiagnostic, knowledgeDiagnosticFailure, knowledgeStructuredOutput, knowledgeSchemaOptionsFromWire, knowledgeFailureReason, safeModelIdentifier, selectKnowledgeVerificationProtocol, selectKnowledgeExtractionProtocol, type KnowledgeExtractionProtocol, type KnowledgeVerificationProtocol, type KnowledgeDecision, type DecisionReason, type KnowledgeStage } from './src/ai/knowledge-answer-protocol';
 import { captureKnowledgeModelProfile, durableManagedStageDeadline, knowledgeNaturalBinding, sentEvidenceCurrent, knowledgeStageOptions, solExtractionMode, solExtractionEligible, KNOWLEDGE_SOL_EXTRACTION_PROFILE, KNOWLEDGE_SOL_PRODUCTION_PROFILE, knowledgeManagedStages, type KnowledgeModelProfile, type KnowledgeExecutionPermit } from './src/ai/knowledge-model-policy';
 import { emitSolCanaryTelemetry, extractionReasonCounts, reExtractionAdmission, runSolExtractionShadow, type SolStageRecord } from './src/ai/sol-extraction-canary';
 import { generateWithOpenAi } from './src/ai/providers/openai';
@@ -5942,10 +5943,10 @@ function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, in
   if (!configuredSemanticCarriageEnabled()) return undefined;
   const proposal = semanticInformationProposal(input.question);
   if (!proposal) return undefined;
-  const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services);
+  const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services, { premises: groundedReasoningEnabled() });
   runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'bind', businessId: admission.scope.businessId,
     channel: admission.scope.channel, outcome: bound.ok ? 'bound' : (bound as { reason: string }).reason, ...(bound.ok ? { attributes: bound.contract.attributes,
-      otherNeeds: bound.contract.otherNeeds, anchorSource: bound.contract.anchorSource } : {}) })));
+      otherNeeds: bound.contract.otherNeeds, anchorSource: bound.contract.anchorSource, ...(bound.premise ? { premise: bound.premise } : {}) } : {}) })));
   if (!bound.ok || Number(getBusinessIdFromConfig(businessConfig)) !== admission.scope.businessId) return undefined;
   const key = process.env.P2_CONVERSATION_KEY_SECRET || '';
   if (!key) return undefined;
@@ -6447,6 +6448,12 @@ async function generateNativeKnowledgeContent(sessionId:string,options:any,suppo
       priorVerifiedReply: prior?.businessId === state.businessId && prior?.sessionId === sessionId ? prior : undefined,
       verificationProtocol, extractionProtocol, businessId: state.businessId, cancellationEvidence,
       facets: state.facets || [], evidence: state.snapshot?.evidence || [],
+      // grounded-reasoning-v1 (default OFF): only the sealed, re-validated premise of this exact bound configured-service duration request.
+      ...(groundedReasoningEnabled() && state.configuredRequest?.request.premise && premiseDerivable(state.configuredRequest.request.premise) &&
+        !state.configuredRequest.request.otherNeeds &&
+        state.configuredRequest.request.attributes.includes('duration') && state.configuredRequest.question === String(support.question || '').trim()
+        ? { groundedApplicability: { serviceName: state.configuredRequest.request.serviceName, premise: state.configuredRequest.request.premise } } : {}),
+      ...(evidenceIntegrityEnabled() ? { evidenceIntegrity: true } : {}),
       // Use the same captured question/facet/evidence contract in both hosts.
       // Durable budgets, attempt accounting and publication authority stay separate.
       omitModelEvidenceVersions: true,
@@ -6531,7 +6538,8 @@ async function generateNativeKnowledgeContent(sessionId:string,options:any,suppo
           ...((stage==='extraction' || stage==='verification' && !(state.budget instanceof DurableKnowledgeBudget)) ? {reasoningEffort:'low' as const} : {}),
           ...(stage!=='composition'?{structuredOutput:knowledgeStructuredOutput(stage,state.naturalEnabled,
             stage==='extraction' ? state.facets?.map(f=>f.id) : undefined,
-            stage==='extraction'&&(data as {authorityScope?:unknown})?.authorityScope==='document_only'?5:6,verificationProtocol,contract?.extractionProtocol,contract?.canonicalConfiguration,verificationEvidenceIds)}:{}),
+            stage==='extraction'&&(data as {authorityScope?:unknown})?.authorityScope==='document_only'?5:6,verificationProtocol,contract?.extractionProtocol,contract?.canonicalConfiguration,verificationEvidenceIds,
+            knowledgeSchemaOptionsFromWire(stage,wireData))}:{}),
           context: { ...businessInformationTimingContext(sessionId), businessId: state.businessId, channel: 'knowledge-core', stage: `knowledge_units_${requestedStage}`, language: capturedSupportLanguage(support) } });
           if(requestedStage==='extraction'||requestedStage==='verification')runOptionalDiagnostic(()=>state.durableProgress?.(requestedStage,(state.facets||[]).map(f=>f.attribute)));
           const result=await pending;
@@ -6608,7 +6616,8 @@ export async function executeDurableKnowledgeTask(task: KnowledgeTask,
     const validated = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET || '', { businessId: task.scope.businessId, channel: task.scope.channel,
       account: task.scope.providerAccount, conversationId: task.scope.conversationId, eventId: task.eventId }, task.input, task.input.semantic, businessConfig?.services);
     runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'validate', turnId: task.turnId, channel: task.scope.channel,
-      outcome: validated.ok ? 'bound' : (validated as { reason: string }).reason })));
+      outcome: validated.ok ? 'bound' : (validated as { reason: string }).reason,
+      ...(validated.ok && (validated as { request: BoundConfiguredRequest }).request.premise ? { premise: 'carried' } : {}) })));
     if (!validated.ok) return reject((validated as { reason: string }).reason === 'VALUE_MISSING' ? 'CONFIGURED_VALUE_MISSING' : 'SEMANTIC_CONTRACT');
     configuredRequest = (validated as { request: BoundConfiguredRequest }).request;
   }

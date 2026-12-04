@@ -4,7 +4,8 @@
  * no retries; verify the provider project; settle the exact receipt; retain unknown exposure after any uncertain outcome.
  */
 import { createHash } from 'node:crypto';
-import { ROUTING_V3_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, routingContractVersion, routingWireSchema, type RoutingContractVersion } from './contract';
+import { ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
+  routingWireSchema, type RoutingContractVersion } from './contract';
 import { ROUTING_SYSTEM_INSTRUCTION, RoutingBudgetRefused, type AccountedRoutingClassifier, type RoutingClassifierInput, type RoutingDispatchIdentity } from './runtime';
 
 /** Owner decision (Sol-first, Architecture A): semantic understanding runs on gpt-6.1-sol with EXPLICIT low reasoning effort. */
@@ -31,12 +32,14 @@ export type RoutingMoneyAuthority = Readonly<{
 export type RoutingTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string) => Promise<Readonly<{ status: number; json: any }>>;
 
 export function routingRequestBody(input: RoutingClassifierInput, version: RoutingContractVersion = routingContractVersion()): Record<string, unknown> {
-  const v3 = version === ROUTING_UNDERSTANDING_VERSION_V3;
-  // Model, reasoning effort, output limit and money stage are unchanged; routing-v3 only adds one schema field and its instruction.
-  return { model: ROUTING_MODEL.model, instructions: v3 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION : ROUTING_SYSTEM_INSTRUCTION,
+  const v3 = version === ROUTING_UNDERSTANDING_VERSION_V3, v4 = version === ROUTING_UNDERSTANDING_VERSION_V4;
+  // Model, reasoning effort, output limit and money stage are unchanged; routing-v3 only adds one schema field and its instruction;
+  // routing-v4 adds the nested premise proposal and its instruction. v2 and v3 bodies are byte-identical to before.
+  return { model: ROUTING_MODEL.model, instructions: v4 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION + '\n' + ROUTING_V4_INSTRUCTION
+      : v3 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION : ROUTING_SYSTEM_INSTRUCTION,
     input: JSON.stringify(input), store: false,
     reasoning: { effort: ROUTING_MODEL.reasoningEffort }, max_output_tokens: ROUTING_MODEL.maxOutputTokens,
-    text: { format: { type: 'json_schema', name: v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2', schema: routingWireSchema(version), strict: true } } };
+    text: { format: { type: 'json_schema', name: v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2', schema: routingWireSchema(version), strict: true } } };
 }
 export const routingMaximumNanoUsd = (bodyBytes: number) =>
   (bodyBytes + ROUTING_MONEY.framingBytes) * ROUTING_MONEY.price.write + ROUTING_MONEY.outputTokenLimit * ROUTING_MONEY.price.output;

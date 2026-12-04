@@ -298,6 +298,12 @@ export function temporalConstraintSignature(text: string): string | null {
     ? JSON.stringify([constraint.seconds, constraint.bound, constraint.side]) : null;
 }
 
+/** Number of duration expressions the shared grammar reads in a text (null when the text holds an unsupported numerical form). Additive,
+ * read-only view of the same parser; used by grounded-reasoning-v1 to tell competing durations from unrelated numbers such as a time of day. */
+export function durationExpressionCount(text: string): number | null {
+  const { constraints, unsupported } = parse(text);
+  return unsupported ? null : constraints.length;
+}
 export function literalDurationSeconds(text: string): number | null {
   const { constraints, unsupported } = parse(text);
   const constraint = constraints[0];

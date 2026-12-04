@@ -16,7 +16,7 @@
  * already carries businessId). The serialized record is capped at
  * SOURCE_COVERAGE_DECISION_MAX_BYTES; detail arrays are dropped first.
  */
-import { assessSourceCoverage, independentSourceOmissionAllowed, isSourceExhaustiveProtocol, omissionRequestedAspect,
+import { assessSourceCoverage, independentSourceOmissionAllowed, isSourceExhaustiveProtocol, omissionRequestedAspect, omissionRecordShape, OMISSION_NO_EVIDENCE,
   scopedPartialModalityBlocked, sourceCoverageCompletenessAllowed, sourceCoverageShapeValid, SOURCE_COVERAGE_STATES, SOURCE_EXHAUSTIVE_PROTOCOL,
   type SourceCoverageAssessment, type SourceExhaustiveProtocol } from './source-exhaustive-coverage';
 import type { AnswerUnit, Evidence, Facet } from './business-information-answer-plan';
@@ -24,7 +24,9 @@ import type { KnowledgeDecision } from './knowledge-answer-protocol';
 
 export const SOURCE_COVERAGE_DECISION_SCHEMA = 'source-coverage-decision-v1' as const;
 /** UTF-8 bytes of the serialized record. The bounded worst case fits; anything larger is truncated. */
-export const SOURCE_COVERAGE_DECISION_MAX_BYTES = 3072;
+/** Phase 2: raised from 3072 so six omission records keep their three enum-only evidence-reference fields (about 100 bytes each)
+ * instead of being dropped by the cap; still a bounded, content-free log line. */
+export const SOURCE_COVERAGE_DECISION_MAX_BYTES = 4096;
 const COUNT_CAP = 99;
 const MAX_FACETS = 4, MAX_OBLIGATIONS_PER_FACET = 2;
 
@@ -81,8 +83,24 @@ export type SourceCoverageOmissionRecord = Readonly<{
   quoteLocated: Tri; quoteStart: number | null; quoteLength: number | null;
   /** Whether an accepted unit already cites a quote overlapping the omitted span. */
   quoteOverlapsUnit: Tri; affectedUnits: number; aspectLength: number | null;
+  /** Evidence-reference integrity (optional: absent on records built before Phase 2). `basis` is the verifier's declared basis (LEGACY for the
+   * six-field form); `evidenceResolution` says how the reference resolved without copying it; `referenceClass` separates a genuinely omitted,
+   * located source fact from an unlocated quote, uncitable authoritative context, a derived conclusion and an invalid reference. */
+  basis?: typeof RECORD_OMISSION_BASES[number];
+  evidenceResolution?: typeof RECORD_EVIDENCE_RESOLUTIONS[number];
+  referenceClass?: typeof RECORD_REFERENCE_CLASSES[number];
 }>;
-export type SourceCoverageOmissions = Readonly<{ present: boolean; complete: Tri; records: readonly SourceCoverageOmissionRecord[]; invalidRecords: number }>;
+export const RECORD_OMISSION_BASES = ['CITED_EVIDENCE', 'UNCITABLE_CONTEXT', 'DERIVED_CONCLUSION', 'LEGACY', 'INVALID'] as const;
+/** IN_INVENTORY: one of this turn's evidence IDs. NONE_DECLARED: the typed NONE. CONTEXT_KEY: the name of an uncitable authoritative-context
+ * section (which has no evidence identity). UNRESOLVED: any other string. ABSENT: missing or not a string. */
+export const RECORD_EVIDENCE_RESOLUTIONS = ['IN_INVENTORY', 'NONE_DECLARED', 'CONTEXT_KEY', 'UNRESOLVED', 'ABSENT'] as const;
+export const RECORD_REFERENCE_CLASSES = ['SOURCE_FACT_OMITTED', 'QUOTE_NOT_LOCATED', 'UNCITABLE_CONTEXT', 'DERIVED_CONCLUSION', 'INVALID_REFERENCE'] as const;
+/** The fixed section names of the verifier's authoritativeEvidence object. Matching a name copies no content. */
+export const AUTHORITATIVE_CONTEXT_KEYS = ['business_system_prompt', 'structured_business_config', 'verified_booking_state'] as const;
+export type SourceCoverageEvidenceKinds = Readonly<{ configured: number; document: number }>;
+export type SourceCoverageOmissions = Readonly<{ present: boolean; complete: Tri; records: readonly SourceCoverageOmissionRecord[]; invalidRecords: number;
+  /** Optional: the turn's evidence inventory by kind (counts only). */
+  evidenceKinds?: SourceCoverageEvidenceKinds }>;
 export type SourceCoverageDecisionRecord = Readonly<{
   schema: typeof SOURCE_COVERAGE_DECISION_SCHEMA;
   protocol: SourceExhaustiveProtocol | 'unsupported';
@@ -105,7 +123,7 @@ export type SourceCoverageDecisionRecord = Readonly<{
   guard12: 'BLOCKED' | 'PASSED' | 'NOT_REACHED';
   /** Non-descriptive units plus a typed-unavailable obligation (the former turn-wide GUARD_12 condition). GUARD_12 is now facet-scoped; see scopedPartialModalityBlocked. */
   guard12Latent: boolean;
-  callerVeto?: 'OWNER_PROPOSAL_REQUIRES_COMPLETE';
+  callerVeto?: 'OWNER_PROPOSAL_REQUIRES_COMPLETE' | 'GROUNDED_CONCLUSION_REQUIRED';
   truncated: boolean;
   recordError?: true;
 }>;
@@ -286,10 +304,30 @@ function describeOmissions(s: any, facets: readonly Facet[], units: readonly Ans
       classification: member(RECORD_OMISSION_CLASSIFICATIONS, r.classification) ? r.classification : 'INVALID',
       quoteLocated: located, quoteStart: located ? offset(start) : null, quoteLength: quote ? offset(quote.length) : null,
       quoteOverlapsUnit: overlaps, affectedUnits: Array.isArray(r.affectedUnitIds) ? cap(r.affectedUnitIds.length) : 0,
-      aspectLength: typeof r.requestedAspect === 'string' ? cap(r.requestedAspect.length) : null }));
+      aspectLength: typeof r.requestedAspect === 'string' ? cap(r.requestedAspect.length) : null,
+      ...referenceIntegrity(r, !!item, located) }));
   }
   return Object.freeze({ present: true, complete: tri(raw.complete), records: Object.freeze(records),
-    invalidRecords: cap(invalidRecords + Math.max(0, rows.length - OMISSION_RECORDS)) });
+    invalidRecords: cap(invalidRecords + Math.max(0, rows.length - OMISSION_RECORDS)),
+    evidenceKinds: Object.freeze({ configured: cap(evidence.filter(e => e.id === 'configured-services').length),
+      document: cap(evidence.filter(e => e.id !== 'configured-services').length) }) });
+}
+/** Classifies an omission's evidence reference without copying it. Never repairs or guesses a reference: it only reports. */
+function referenceIntegrity(r: any, inInventory: boolean, located: Tri) {
+  const shape = omissionRecordShape(r);
+  const basis: typeof RECORD_OMISSION_BASES[number] = shape === 'integrity' ? r.basis : shape === 'legacy' ? 'LEGACY' : 'INVALID';
+  const id = r.evidenceId;
+  const evidenceResolution: typeof RECORD_EVIDENCE_RESOLUTIONS[number] = typeof id !== 'string' || !id ? 'ABSENT' : inInventory ? 'IN_INVENTORY'
+    : id === OMISSION_NO_EVIDENCE ? 'NONE_DECLARED' : (AUTHORITATIVE_CONTEXT_KEYS as readonly string[]).includes(id) ? 'CONTEXT_KEY' : 'UNRESOLVED';
+  const none = evidenceResolution === 'NONE_DECLARED';
+  const referenceClass: typeof RECORD_REFERENCE_CLASSES[number] =
+    basis === 'DERIVED_CONCLUSION' ? none ? 'DERIVED_CONCLUSION' : 'INVALID_REFERENCE'
+    : basis === 'UNCITABLE_CONTEXT' ? none ? 'UNCITABLE_CONTEXT' : 'INVALID_REFERENCE'
+    : basis === 'INVALID' ? 'INVALID_REFERENCE'
+    : evidenceResolution === 'CONTEXT_KEY' && basis === 'LEGACY' ? 'UNCITABLE_CONTEXT'
+    : evidenceResolution !== 'IN_INVENTORY' ? 'INVALID_REFERENCE'
+    : located ? 'SOURCE_FACT_OMITTED' : 'QUOTE_NOT_LOCATED';
+  return { basis, evidenceResolution, referenceClass };
 }
 /** Character offsets are bounded by the evidence item limit (2,400 characters); they locate a span and carry no content. */
 export const OMISSION_OFFSET_MAX = 2400;
@@ -372,6 +410,11 @@ export function describeSourceCoveragePrecondition(input: { kind: 'EARLY_STOP' |
 /** Marks a non-DENIED assessment that the caller still vetoed (owner proposals require COMPLETE). */
 export function withOwnerCompleteVeto(record: SourceCoverageDecisionRecord): SourceCoverageDecisionRecord {
   return Object.freeze({ ...record, callerVeto: 'OWNER_PROPOSAL_REQUIRES_COMPLETE' });
+}
+
+/** Marks a non-DENIED assessment that the grounded applicability gate vetoed: the typed obligation needed a verified derived conclusion. */
+export function withGroundedConclusionVeto(record: SourceCoverageDecisionRecord): SourceCoverageDecisionRecord {
+  return Object.freeze({ ...record, callerVeto: 'GROUNDED_CONCLUSION_REQUIRED' });
 }
 
 /** Optional event field; a failing record builder yields no field, never an exception. */

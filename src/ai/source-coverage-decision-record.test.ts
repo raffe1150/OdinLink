@@ -12,7 +12,7 @@ import {
   assessSourceCoverageDetailed, boundSourceCoverageRecord, describeSourceCoverageDecision, describeSourceCoveragePrecondition, emitSourceCoverageAccepted,
   sourceCoverageField, GUARD_04_CHECKS, RECORD_INCOMPLETENESS, RECORD_MODALITIES, RECORD_QUESTION_TYPES, RECORD_RELATIONS, SOURCE_COVERAGE_CHECKS,
   SOURCE_COVERAGE_DECISION_MAX_BYTES, SOURCE_COVERAGE_DECISION_SCHEMA, SOURCE_COVERAGE_GUARDS, type SourceCoverageDecisionRecord,
-  OMISSION_OFFSET_MAX, RECORD_OMISSION_CLASSIFICATIONS,
+  OMISSION_OFFSET_MAX, RECORD_OMISSION_CLASSIFICATIONS, RECORD_OMISSION_BASES, RECORD_EVIDENCE_RESOLUTIONS, RECORD_REFERENCE_CLASSES,
 } from './source-coverage-decision-record';
 
 const capture = JSON.parse(readFileSync(new URL('../../tests/fixtures/genuine-luna-cancellation-coverage-20261102.json', import.meta.url), 'utf8'));
@@ -56,7 +56,8 @@ function legacyGuard(t: any, c: Ctx): string | null {
 const ALLOWED = new Set<string>([SOURCE_COVERAGE_DECISION_SCHEMA, SOURCE_EXHAUSTIVE_PROTOCOL, SOURCE_EXHAUSTIVE_V2_PROTOCOL, 'unsupported',
   'COMPLETE', 'SCOPED_PARTIAL', 'DENIED', ...SOURCE_COVERAGE_GUARDS, ...SOURCE_COVERAGE_CHECKS, ...SOURCE_COVERAGE_STATES,
   ...RECORD_QUESTION_TYPES, 'other', 'COVERED', 'UNRESOLVED', ...RECORD_INCOMPLETENESS, 'ABSENT', 'DUPLICATE', 'INVALID', 'PRESENT',
-  'BLOCKED', 'PASSED', 'NOT_REACHED', 'OWNER_PROPOSAL_REQUIRES_COMPLETE', ...RECORD_OMISSION_CLASSIFICATIONS, 'configured', 'document', 'unknown']);
+  'BLOCKED', 'PASSED', 'NOT_REACHED', 'OWNER_PROPOSAL_REQUIRES_COMPLETE', ...RECORD_OMISSION_CLASSIFICATIONS, 'configured', 'document', 'unknown',
+  'GROUNDED_CONCLUSION_REQUIRED', ...RECORD_OMISSION_BASES, ...RECORD_EVIDENCE_RESOLUTIONS, ...RECORD_REFERENCE_CLASSES]);
 // Span offsets locate an omitted fact inside an evidence item (bounded by its 2,400-character limit); every other number is a small count.
 const OFFSET_FIELD = /\.omissions\.records\[\d+\]\.(quoteStart|quoteLength)$/u;
 function assertPrivate(record: SourceCoverageDecisionRecord, forbidden: readonly string[] = []) {
@@ -334,7 +335,8 @@ test('omissions: a documented omitted span is located by position and offsets on
   assert.equal(o.present, true); assert.equal(o.complete, true); assert.equal(o.invalidRecords, 0);
   assert.deepEqual(o.records[0], { facet: 0, obligation: 0, evidence: 0, evidenceKind: item.id === 'configured-services' ? 'configured' : 'document',
     classification: 'LINKED', quoteLocated: true, quoteStart: start, quoteLength: quote.length, quoteOverlapsUnit: o.records[0].quoteOverlapsUnit,
-    affectedUnits: 1, aspectLength: 'how long does the visit take overall'.length });
+    affectedUnits: 1, aspectLength: 'how long does the visit take overall'.length,
+    basis: 'LEGACY', evidenceResolution: 'IN_INVENTORY', referenceClass: 'SOURCE_FACT_OMITTED' });
   assert.equal(item.text.slice(start, start + quote.length), quote, 'offsets recover the exact span from the tenant source');
   assertPrivate(d.record, [...contentOf(c), quote, 'how long does the visit take overall', base.facets[0].obligations[0].id]);
 });

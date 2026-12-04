@@ -15,6 +15,24 @@ const legacyCompleteness = 'Facet-level answer completeness: false whenever any 
 const availableCompleteness = 'True when all relevant available material facts and their conditions are preserved in entailed units. Unrequested optional context that cannot affect the answer is not material. Unavailable requested information does not by itself make this false.';
 const independentOmission = 'INDEPENDENT_REQUESTED_FACT_OMITTED' as const;
 const omissionKinds = ['INDEPENDENT', 'LINKED', 'UNKNOWN'] as const;
+/** Evidence-reference integrity (Phase 2 Work Package A). What an omission record rests on:
+ * CITED_EVIDENCE      a contiguous quote of one supplied, turn-scoped evidence item (the only basis that can ever support publication);
+ * UNCITABLE_CONTEXT   text found only in authoritativeEvidence, which has no evidence identity and can never become citable evidence;
+ * DERIVED_CONCLUSION  a conclusion derived from facts (for example a comparison), which no source states and no quote can establish. */
+export const OMISSION_BASES = ['CITED_EVIDENCE', 'UNCITABLE_CONTEXT', 'DERIVED_CONCLUSION'] as const;
+export type OmissionBasis = typeof OMISSION_BASES[number];
+/** Explicit, typed "no evidence identity" for an uncitable or derived omission. Never a valid evidence ID. */
+export const OMISSION_NO_EVIDENCE = 'NONE' as const;
+const omissionKeys = ['obligationId', 'requestedAspect', 'evidenceId', 'exactQuote', 'classification', 'affectedUnitIds'];
+/** A record is either the original six-field form or the integrity form with an explicit basis; nothing else is accepted. */
+export const omissionRecordShape = (record: unknown): 'legacy' | 'integrity' | null =>
+  keys(record, omissionKeys) ? 'legacy' : keys(record, [...omissionKeys, 'basis']) &&
+    (OMISSION_BASES as readonly unknown[]).includes((record as { basis?: unknown }).basis) ? 'integrity' : null;
+/** Opt-in (default OFF) for the integrity schema on every source-exhaustive-v2 turn; a grounded frame enables it for its own turn. */
+export function evidenceIntegrityEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return env.ODINLINK_KNOWLEDGE_EVIDENCE_INTEGRITY === 'true';
+}
+export const EVIDENCE_INTEGRITY_GUIDANCE = `Evidence-reference integrity (evidence-integrity-v1). Every omission record states its basis. CITED_EVIDENCE: evidenceId is one supplied evidence ID and exactQuote is a contiguous verbatim quote of that item. UNCITABLE_CONTEXT: the omitted fact appears only in authoritativeEvidence, which has no evidence ID; use evidenceId ${'NONE'} and copy the exact supporting text into exactQuote. DERIVED_CONCLUSION: what is missing is a conclusion derived from facts (for example whether a duration fits a stated time), not a stated source fact; use evidenceId ${'NONE'} and copy the customer's exact words that ask for it into exactQuote. Never put any other value in evidenceId. Only CITED_EVIDENCE describes an available source fact; the other two bases never certify completeness and never make authoritative context citable.`;
 const omissionLimits = { records: 6, id: 32, aspect: 90, quote: 600, units: 6 } as const;
 const boundedText = (text: unknown, max: number, min = 1): text is string =>
   typeof text === 'string' && text === text.trim() && text.length >= min && text.length <= max;
@@ -37,7 +55,7 @@ const keys = (v: any, expected: string[]) => object(v) && same(Object.keys(v), e
  * assessment certifies available-source coverage, never complete policy or an
  * answered obligation. Diagnostic witnesses alone cannot supply this certificate. */
 export function sourceExhaustiveSchema(base: any, protocol: SourceExhaustiveProtocol = SOURCE_EXHAUSTIVE_PROTOCOL,
-  evidenceIds?: readonly string[]) {
+  evidenceIds?: readonly string[], options: Readonly<{ evidenceIntegrity?: boolean }> = {}) {
   const str = { type: 'string' }, bool = { type: 'boolean' };
   const reviewedIds = protocol === SOURCE_EXHAUSTIVE_V2_PROTOCOL ? evidenceIds : undefined;
   if (reviewedIds && (!reviewedIds.length || reviewedIds.length > 6 || new Set(reviewedIds).size !== reviewedIds.length ||
@@ -45,11 +63,15 @@ export function sourceExhaustiveSchema(base: any, protocol: SourceExhaustiveProt
   const alignment = protocol === SOURCE_EXHAUSTIVE_V2_PROTOCOL ? { ...bool, description: requestPlanAlignment } : bool;
   const bounded = (maxLength: number, minLength = 1) => ({ type: 'string', minLength, maxLength });
   const strict = (properties: Record<string, unknown>) => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) });
+  // Integrity form (opt-in, v2 with a bound inventory only): the evidence reference is restricted to this turn's evidence IDs plus the typed
+  // NONE, and the basis is explicit, so an out-of-inventory or context reference cannot be expressed and valid uncertainty still can.
+  const integrity = options.evidenceIntegrity === true && !!reviewedIds;
   const omissions = strict({ complete: bool, records: { type: 'array', maxItems: omissionLimits.records, items: strict({
     obligationId: bounded(omissionLimits.id), requestedAspect: bounded(omissionLimits.aspect, 8),
-    evidenceId: bounded(omissionLimits.id), exactQuote: bounded(omissionLimits.quote),
+    evidenceId: integrity ? { type: 'string', enum: [...reviewedIds!, OMISSION_NO_EVIDENCE] } : bounded(omissionLimits.id), exactQuote: bounded(omissionLimits.quote),
     classification: { type: 'string', enum: omissionKinds },
     affectedUnitIds: { type: 'array', maxItems: omissionLimits.units, items: bounded(omissionLimits.id) },
+    ...(integrity ? { basis: { type: 'string', enum: [...OMISSION_BASES] } } : {}),
   }) } });
   const assessment = strict({
     protocol: { type: 'string', enum: [protocol] }, requestAligned: alignment,
@@ -163,7 +185,10 @@ export function sourceCoverageCompletenessAllowed(
   const aspects = new Map<string, string>();
   const cited = new Set<string>();
   for (const omission of omissions.records) {
-    if (!keys(omission, ['obligationId', 'requestedAspect', 'evidenceId', 'exactQuote', 'classification', 'affectedUnitIds']) ||
+    const shape = omissionRecordShape(omission);
+    // Only a cited, turn-scoped source quote can ever describe a publishable independent omission. Uncitable context, a derived
+    // conclusion, the typed NONE and any malformed record keep the whole certificate denied (no record is dropped to allow publication).
+    if (!shape || shape === 'integrity' && (omission.basis !== 'CITED_EVIDENCE' || omission.evidenceId === OMISSION_NO_EVIDENCE) ||
         !boundedText(omission.obligationId, omissionLimits.id) || !boundedText(omission.requestedAspect, omissionLimits.aspect, 8) ||
         !boundedText(omission.evidenceId, omissionLimits.id) || !boundedText(omission.exactQuote, omissionLimits.quote) ||
         omission.classification !== 'INDEPENDENT' || !same(omission.affectedUnitIds, [])) return false;

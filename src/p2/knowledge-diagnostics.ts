@@ -25,6 +25,8 @@ export function semanticAuthorityWiring(env: Readonly<Record<string, string | un
     groundedNaturalResponses: env.ODINLINK_GROUNDED_NATURAL_RESPONSES === 'true',
     mixedReferenceOwnerScoped: Boolean(env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION),
     conversationKeyConfigured: Boolean(env.P2_CONVERSATION_KEY_SECRET),
+    groundedReasoning: env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING === 'true',
+    evidenceIntegrity: env.ODINLINK_KNOWLEDGE_EVIDENCE_INTEGRITY === 'true',
   });
 }
 

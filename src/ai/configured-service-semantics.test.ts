@@ -112,7 +112,9 @@ test('execution revalidates against the live catalog: stale, removed, renamed, v
 
 test('routing-v3 is opt-in; routing-v2 body and decoding are unchanged', () => {
   assert.equal(routingContractVersion({}), 'routing-v2');
-  assert.equal(routingContractVersion({ ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v4' }), 'routing-v2');
+  assert.equal(routingContractVersion({ ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v9' }), 'routing-v2');
+  // Phase 2: routing-v4 is now a real, separately opt-in contract (premise proposal); see grounded-reasoning.test.ts.
+  assert.equal(routingContractVersion({ ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v4' }), 'routing-v4');
   assert.equal(routingContractVersion({ ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v3' }), 'routing-v3');
   const input = { message: incident.question, history: [], services: ['Reklam'], activeBooking: null } as never;
   const v2 = JSON.stringify(routingRequestBody(input, 'routing-v2'));

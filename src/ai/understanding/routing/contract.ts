@@ -6,14 +6,25 @@
  * (11/13 R1 failures were correct decisions rejected only because model-counted offsets overshot the message). Imperfect evidence never
  * rejects an information decision; any booking-lane decision still requires a matching quote for its intent (strict for actions).
  */
+import { decodePremiseProposal, DURATION_UNITS, PREMISE_CERTAINTIES, PREMISE_COMPARISONS, PREMISE_QUOTE_MAX, PREMISE_ROLES,
+  type PremiseProposal } from '../../grounded-premise';
 export const ROUTING_UNDERSTANDING_VERSION = 'routing-v2' as const;
 /** routing-v3 = routing-v2 plus `informationRequest` (configured-service attribute understanding) in the SAME single Sol call. Selected only by
  * ODINLINK_SEMANTIC_ROUTING_CONTRACT=routing-v3; otherwise the request body and decoding are byte-identical to routing-v2. */
 export const ROUTING_UNDERSTANDING_VERSION_V3 = 'routing-v3' as const;
-export type RoutingContractVersion = typeof ROUTING_UNDERSTANDING_VERSION | typeof ROUTING_UNDERSTANDING_VERSION_V3;
+/** routing-v4 = routing-v3 plus `informationRequest.premise` (grounded-reasoning-v1 customer premise proposal: the customer's own quantity, its
+ * semantic role and the comparison asked for) in the SAME single Sol call. Selected only by ODINLINK_SEMANTIC_ROUTING_CONTRACT=routing-v4;
+ * v2 and v3 request bodies and decoding are unchanged. The premise is a proposal only: src/ai/grounded-reasoning.ts validates it against
+ * the customer's exact words before it can be sealed, and the independent verifier must confirm any semantic reading. */
+export const ROUTING_UNDERSTANDING_VERSION_V4 = 'routing-v4' as const;
+export type RoutingContractVersion = typeof ROUTING_UNDERSTANDING_VERSION | typeof ROUTING_UNDERSTANDING_VERSION_V3 | typeof ROUTING_UNDERSTANDING_VERSION_V4;
 export function routingContractVersion(env: Readonly<Record<string, string | undefined>> = process.env): RoutingContractVersion {
-  return env.ODINLINK_SEMANTIC_ROUTING_CONTRACT === ROUTING_UNDERSTANDING_VERSION_V3 ? ROUTING_UNDERSTANDING_VERSION_V3 : ROUTING_UNDERSTANDING_VERSION;
+  return env.ODINLINK_SEMANTIC_ROUTING_CONTRACT === ROUTING_UNDERSTANDING_VERSION_V4 ? ROUTING_UNDERSTANDING_VERSION_V4
+    : env.ODINLINK_SEMANTIC_ROUTING_CONTRACT === ROUTING_UNDERSTANDING_VERSION_V3 ? ROUTING_UNDERSTANDING_VERSION_V3 : ROUTING_UNDERSTANDING_VERSION;
 }
+/** v3 and v4 both carry informationRequest. */
+export const carriesInformationRequest = (version: RoutingContractVersion) =>
+  version === ROUTING_UNDERSTANDING_VERSION_V3 || version === ROUTING_UNDERSTANDING_VERSION_V4;
 
 export const ROUTING_INTENTS = [
   'business_information', 'booking_policy_question', 'new_booking', 'availability',
@@ -54,7 +65,9 @@ export type RoutingUnderstanding = Readonly<{
   bookingRequest: null | Readonly<{ intent: RoutingIntent; serviceMention: string | null; affirmative: boolean }>;
   /** routing-v3 only (null otherwise, or when unusable): Sol's proposal of the configured-service attributes asked about. Never authority:
    * src/ai/configured-service-semantics.ts binds it to the current tenant catalog by stable id from the customer's own words. */
-  informationRequest?: null | Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean }>;
+  informationRequest?: null | Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean;
+    /** routing-v4 only: Sol's premise proposal (untrusted; absent when null or malformed). */
+    premise?: PremiseProposal }>;
 }>;
 /** Mixed split coverage: at most this many non-whitespace characters of the normalized message may lie outside both spans (connectives
  * such as "and" / "okay, thanks"). More means a qualifier or condition was left out of the parts: the split is not usable. */
@@ -90,7 +103,16 @@ const INFORMATION_REQUEST_SCHEMA = { type: 'object', additionalProperties: false
     otherNeeds: { type: 'boolean' } } } as const;
 export const ROUTING_WIRE_SCHEMA_V3 = { ...ROUTING_WIRE_SCHEMA, required: [...ROUTING_WIRE_SCHEMA.required, 'informationRequest'],
   properties: { ...ROUTING_WIRE_SCHEMA.properties, informationRequest: INFORMATION_REQUEST_SCHEMA } } as const;
-export function routingWireSchema(version: RoutingContractVersion) { return version === ROUTING_UNDERSTANDING_VERSION_V3 ? ROUTING_WIRE_SCHEMA_V3 : ROUTING_WIRE_SCHEMA; }
+const PREMISE_SCHEMA = { type: 'object', additionalProperties: false, required: ['quote', 'role', 'amount', 'unit', 'comparison', 'certainty'],
+  properties: { quote: { type: 'string', maxLength: PREMISE_QUOTE_MAX }, role: { type: 'string', enum: [...PREMISE_ROLES] }, amount: { type: 'number' },
+    unit: { type: 'string', enum: [...DURATION_UNITS] }, comparison: { type: 'string', enum: [...PREMISE_COMPARISONS] },
+    certainty: { type: 'string', enum: [...PREMISE_CERTAINTIES] } } } as const;
+const INFORMATION_REQUEST_SCHEMA_V4 = { ...INFORMATION_REQUEST_SCHEMA, required: [...INFORMATION_REQUEST_SCHEMA.required, 'premise'],
+  properties: { ...INFORMATION_REQUEST_SCHEMA.properties, premise: { anyOf: [{ type: 'null' }, PREMISE_SCHEMA] } } } as const;
+export const ROUTING_WIRE_SCHEMA_V4 = { ...ROUTING_WIRE_SCHEMA_V3, properties: { ...ROUTING_WIRE_SCHEMA_V3.properties, informationRequest: INFORMATION_REQUEST_SCHEMA_V4 } } as const;
+export function routingWireSchema(version: RoutingContractVersion) {
+  return version === ROUTING_UNDERSTANDING_VERSION_V4 ? ROUTING_WIRE_SCHEMA_V4 : version === ROUTING_UNDERSTANDING_VERSION_V3 ? ROUTING_WIRE_SCHEMA_V3 : ROUTING_WIRE_SCHEMA;
+}
 /** Appended to the routing instruction for routing-v3 only. */
 export const ROUTING_V3_INSTRUCTION = [
   'informationRequest: describes only the informational part. attributes: which configured facts of ONE specific named service the customer asks',
@@ -99,6 +121,17 @@ export const ROUTING_V3_INSTRUCTION = [
   'latest message refers back to it ("it", "that one"); empty string if no single service is named. Never invent or translate a service name.',
   'otherNeeds: true if the message also asks for anything else (for example parking, companions, accessibility, rules, availability), false otherwise.',
   'For a non-informational turn: serviceMention empty string, attributes empty array, otherNeeds false.',
+].join('\n');
+/** Appended after ROUTING_V3_INSTRUCTION for routing-v4 only. Meaning-based, any language; no keyword lists. */
+export const ROUTING_V4_INSTRUCTION = [
+  'informationRequest.premise: null unless the customer states a time quantity about THEMSELVES that the informational question depends on.',
+  'quote: the customer\'s exact words expressing that one quantity, copied from the latest message (a few words, never paraphrased or translated).',
+  'amount and unit: the quantity those words mean, as a number in minutes or hours (for example words meaning "half an hour" are 0.5 hour or 30 minute).',
+  'role: available_time (time the customer has free or can spend), desired_time (a time of day or date they want), arrival_delay (how late they',
+  'will be), service_duration_claim (the customer\'s own guess of how long the service takes), other (any other quantity).',
+  'comparison: fits_within when the customer asks whether the service can be done within that time; none otherwise.',
+  'certainty: stated for a definite quantity; hedged when the customer is unsure ("maybe", "about", "I think"); ambiguous when several',
+  'quantities could be meant and the message does not make clear which one the question depends on. Never pick a number only because it appears.',
 ].join('\n');
 
 export type RoutingDecodeFailure = 'not_object' | 'unexpected_field' | 'invalid_field' | 'invalid_evidence' | 'action_evidence_missing' | 'mixed_parts_invalid' | 'booking_request_invalid';
@@ -113,6 +146,16 @@ function decodeInformationRequest(raw: unknown): RoutingUnderstanding['informati
     !r.attributes.every(a => a === 'price' || a === 'duration') || new Set(r.attributes).size !== r.attributes.length) return null;
   if (!r.attributes.length || !r.serviceMention.trim()) return null;
   return Object.freeze({ serviceMention: r.serviceMention.trim(), attributes: Object.freeze([...r.attributes as ('price' | 'duration')[]]), otherNeeds: r.otherNeeds });
+}
+/** routing-v4: the v3 decode of the same fields plus the premise. A malformed or absent premise is simply absent (never a decode failure). */
+function decodeInformationRequestV4(raw: unknown): RoutingUnderstanding['informationRequest'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const { premise, ...rest } = raw as Record<string, unknown>;
+  if (!('premise' in (raw as object))) return null;
+  const base = decodeInformationRequest(rest);
+  if (!base) return null;
+  const decoded = premise === null ? null : decodePremiseProposal(premise);
+  return Object.freeze({ ...base, ...(decoded ? { premise: decoded } : {}) });
 }
 const isIntent = (v: unknown): v is RoutingIntent => typeof v === 'string' && (ROUTING_INTENTS as readonly string[]).includes(v);
 
@@ -132,7 +175,7 @@ export function decodeRoutingUnderstanding(raw: unknown, message: string, versio
   { ok: true; value: RoutingUnderstanding } | { ok: false; reason: RoutingDecodeFailure } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'not_object' };
   const o = raw as Record<string, unknown>;
-  const keys = version === ROUTING_UNDERSTANDING_VERSION_V3 ? KEYS_V3 : KEYS;
+  const keys = carriesInformationRequest(version) ? KEYS_V3 : KEYS;
   if (Object.keys(o).some(k => !keys.has(k)) || Object.keys(o).length !== keys.size) return { ok: false, reason: 'unexpected_field' };
   const { primaryIntent, secondaryIntents, confidence, requestsMutation, asksInformation, confirmation, continuesActiveBooking, language,
     resolvedQuestion, referencesResolved, languageSwitch, mixedParts, bookingRequest, evidence } = o;
@@ -194,5 +237,6 @@ export function decodeRoutingUnderstanding(raw: unknown, message: string, versio
   return { ok: true, value: Object.freeze({ version, primaryIntent, secondaryIntents: Object.freeze([...secondaryIntents as RoutingIntent[]]),
     confidence, requestsMutation, asksInformation, confirmation: confirmation as RoutingUnderstanding['confirmation'], continuesActiveBooking, language,
     resolvedQuestion: resolvedQuestion.trim(), referencesResolved, languageSwitch, evidence: Object.freeze(kept), droppedEvidence: dropped, mixedParts: parts, bookingRequest: booking,
-    ...(version === ROUTING_UNDERSTANDING_VERSION_V3 ? { informationRequest: decodeInformationRequest(o.informationRequest) } : {}) }) };
+    ...(version === ROUTING_UNDERSTANDING_VERSION_V3 ? { informationRequest: decodeInformationRequest(o.informationRequest) }
+      : version === ROUTING_UNDERSTANDING_VERSION_V4 ? { informationRequest: decodeInformationRequestV4(o.informationRequest) } : {}) }) };
 }

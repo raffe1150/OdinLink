@@ -20,12 +20,15 @@ import { hasConversationReference } from './conversation-intent-continuity';
 import { normalizeForQuote, quoteIncluded } from './understanding/routing/contract';
 import { hasCancellationInformationTopic } from './cancellation-information';
 import { isExplicitBusinessActionRequest } from './business-information';
+import { validateCustomerPremise, type PremiseProposal, type PremiseRefusal } from './grounded-reasoning';
 
 import { CONFIGURED_ATTRIBUTES, CONFIGURED_SEMANTIC_VERSION, configuredSemanticShapeValid, type ConfiguredAttribute,
   type ConfiguredSemanticContract } from './configured-semantic-shape';
 export { CONFIGURED_ATTRIBUTES, CONFIGURED_SEMANTIC_VERSION, configuredSemanticShapeValid, type ConfiguredAttribute, type ConfiguredSemanticContract };
 /** Sol's proposal as decoded from the routing stage (untrusted). */
-export type InformationProposal = Readonly<{ serviceMention: string; attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean }>;
+export type InformationProposal = Readonly<{ serviceMention: string; attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean;
+  /** routing-v4 customer-premise proposal (grounded-reasoning-v1); bound only when the caller enables premises. */
+  premise?: PremiseProposal }>;
 /** The authenticated inbound message the durable task was accepted for (provider event within its tenant/channel/account/conversation).
  * Known identically at attachment and at execution; the database deduplicates on it, so one contract belongs to exactly one turn. */
 export type SemanticTurnIdentity = Readonly<{ businessId: number; channel: string; account: string; conversationId: string; eventId: string }>;
@@ -34,11 +37,20 @@ type Service = Readonly<{ id?: unknown; name?: unknown; active?: unknown; price?
   durationMinutes?: unknown; duration_minutes?: unknown; duration?: unknown; businessId?: unknown; business_id?: unknown }>;
 export type BindRefusal = 'NO_PROPOSAL' | 'NO_ATTRIBUTES' | 'ANCHOR_NOT_CUSTOMER_WORDS' | 'UNKNOWN_SERVICE' | 'AMBIGUOUS_SERVICE' |
   'FOREIGN_CATALOG' | 'NO_STABLE_ID' | 'NO_CATALOG' | 'OPERATIONAL';
-export type ValidationRefusal = 'MALFORMED' | 'SEAL' | 'STALE_CATALOG' | 'SERVICE_GONE' | 'ANCHOR' | 'VALUE_MISSING' | 'OPERATIONAL';
+export type ValidationRefusal = 'MALFORMED' | 'SEAL' | 'STALE_CATALOG' | 'SERVICE_GONE' | 'ANCHOR' | 'VALUE_MISSING' | 'OPERATIONAL' | 'PREMISE';
 /** Booking/operational and cancellation authority stays with the deterministic engines that own it: a message containing an explicit
  * business action or a cancellation topic never carries (or honours) a configured-value contract, whatever Sol proposed. */
 const operationalOrCancellation = (question: string) => isExplicitBusinessActionRequest(question) || hasCancellationInformationTopic(question);
-export type BoundConfiguredRequest = Readonly<{ serviceId: string; serviceName: string; attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean }>;
+export type BoundConfiguredRequest = Readonly<{ serviceId: string; serviceName: string; attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean;
+  /** Sealed, re-validated customer premise (grounded-reasoning-v1). Customer context only, never a business fact. */
+  premise?: PremiseProposal }>;
+/** A premise is carried only for the configured duration of a service named in the latest message (the customer's own current words). */
+function premiseBindable(proposal: PremiseProposal | undefined, attributes: readonly ConfiguredAttribute[], anchorSource: 'question' | 'history',
+  question: string, serviceName: string): { ok: true; premise: PremiseProposal } | { ok: false; reason: PremiseRefusal | 'NOT_APPLICABLE' } {
+  if (!proposal || !attributes.includes('duration') || anchorSource !== 'question') return { ok: false, reason: 'NOT_APPLICABLE' };
+  const checked = validateCustomerPremise(question, proposal, serviceName);
+  return checked.ok ? { ok: true, premise: proposal } : { ok: false, reason: (checked as { reason: PremiseRefusal }).reason };
+}
 
 const ID = /^[A-Za-z0-9:_-]{1,160}$/u;
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
@@ -81,13 +93,16 @@ function sealOf(key: string, identity: SemanticTurnIdentity, input: Input, c: Om
   const material = frame([`odinlink-configured-semantic-v${c.v}`, identity.businessId, identity.channel, identity.account, identity.conversationId,
     identity.eventId, input.question, input.language,
     sha(frame(input.history.flatMap(h => [h.role, h.content]))), c.serviceId, c.anchor, c.anchorSource, c.attributes.join(','),
-    c.otherNeeds ? 1 : 0, c.catalogRevision]);
+    c.otherNeeds ? 1 : 0, c.catalogRevision,
+    // grounded-reasoning-v1: appended only when a premise is carried, so every existing seal is unchanged.
+    ...(c.premise ? ['premise-v1', c.premise.quote, c.premise.role, c.premise.amount, c.premise.unit, c.premise.comparison, c.premise.certainty] : [])]);
   return createHmac('sha256', createHmac('sha256', key).update('odinlink-configured-semantic-key-v1').digest()).update(material).digest('hex');
 }
 
 /** Foreground, after Sol's routing decision and before durable attachment. Pure; no I/O. */
 export function bindConfiguredSemantic(input: Input, proposal: InformationProposal | null | undefined, businessId: number,
-  services: unknown): { ok: true; contract: Omit<ConfiguredSemanticContract, 'seal'> } | { ok: false; reason: BindRefusal } {
+  services: unknown, options: Readonly<{ premises?: boolean }> = {}):
+  { ok: true; contract: Omit<ConfiguredSemanticContract, 'seal'>; premise?: 'bound' | PremiseRefusal | 'NOT_APPLICABLE' } | { ok: false; reason: BindRefusal } {
   if (!proposal) return { ok: false, reason: 'NO_PROPOSAL' };
   if (operationalOrCancellation(input.question)) return { ok: false, reason: 'OPERATIONAL' };
   const attributes = CONFIGURED_ATTRIBUTES.filter(a => proposal.attributes.includes(a));
@@ -106,8 +121,12 @@ export function bindConfiguredSemantic(input: Input, proposal: InformationPropos
     if (bound === 'UNKNOWN_SERVICE') continue;
     if (bound === 'AMBIGUOUS_SERVICE') return { ok: false, reason: bound };
     if (typeof bound.id !== 'string' || !ID.test(bound.id) || rows.filter(s => s.id === bound.id).length !== 1) return { ok: false, reason: 'NO_STABLE_ID' };
+    // Default (premises off): the contract is exactly the pre-Phase-2 contract. A premise that does not validate is simply not carried.
+    const premise = options.premises ? premiseBindable(proposal.premise, attributes, source, input.question, String(bound.name)) : undefined;
     return { ok: true, contract: Object.freeze({ v: CONFIGURED_SEMANTIC_VERSION, serviceId: bound.id, anchor: String(bound.name),
-      anchorSource: source, attributes: Object.freeze([...attributes]), otherNeeds: proposal.otherNeeds === true, catalogRevision: evidence.version }) };
+      anchorSource: source, attributes: Object.freeze([...attributes]), otherNeeds: proposal.otherNeeds === true, catalogRevision: evidence.version,
+      ...(premise?.ok ? { premise: Object.freeze({ ...premise.premise }) } : {}) }),
+      ...(premise ? { premise: premise.ok ? 'bound' as const : (premise as { reason: PremiseRefusal | 'NOT_APPLICABLE' }).reason } : {}) };
   }
   return { ok: false, reason: mention && !quoteIncluded(normalizeForQuote(input.question), normalizeForQuote(mention)) &&
     !input.history.some(h => h.role === 'user' && quoteIncluded(normalizeForQuote(h.content), normalizeForQuote(mention)))
@@ -135,8 +154,11 @@ export function validateConfiguredSemantic(key: string, identity: SemanticTurnId
   const words = anchorText(input, contract.anchorSource);
   if (!words || bindService(rows, words, contract.anchor) !== row[0]) return { ok: false, reason: 'ANCHOR' };
   if (!contract.attributes.every(a => valuePresent(row[0], a))) return { ok: false, reason: 'VALUE_MISSING' };
+  // A sealed premise is re-validated against the exact current input: an authentic seal from older code never bypasses today's checks.
+  if (contract.premise && !premiseBindable(contract.premise, contract.attributes, contract.anchorSource, input.question, contract.anchor).ok)
+    return { ok: false, reason: 'PREMISE' };
   return { ok: true, request: Object.freeze({ serviceId: contract.serviceId, serviceName: contract.anchor,
-    attributes: contract.attributes, otherNeeds: contract.otherNeeds }) };
+    attributes: contract.attributes, otherNeeds: contract.otherNeeds, ...(contract.premise ? { premise: contract.premise } : {}) }) };
 }
 /** The single configured-service request plan used by every durable consumer once a request is bound (legacy grammar or semantic):
  * identical to the existing direct plan (the customer's complete words as the obligation; verification still checks the whole request). */

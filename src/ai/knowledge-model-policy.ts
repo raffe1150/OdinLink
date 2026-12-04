@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { knowledgeStructuredOutput } from './knowledge-answer-protocol';
+import { knowledgeSchemaOptionsFromWire, knowledgeStructuredOutput } from './knowledge-answer-protocol';
 import { isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './source-exhaustive-coverage';
 import type { UnifiedAiGenerationRequest } from './providers/provider';
 import { managedKnowledgeDefault } from './model-routing';
@@ -383,12 +383,14 @@ function validRequest(request: UnifiedAiGenerationRequest, state: Permit) {
   const max = object(units) && typeof units.maxItems === 'number' ? units.maxItems : 6;
   // A re-extraction is a complete fresh extraction under the same schema.
   const schemaStage = state.stage === 'verification' ? 'verification' : 'extraction';
-  if (schemaStage === 'extraction') {
-    check(allowedIds && (max === 5 || max === 6), 'bounded_extraction');
-    check(isDeepStrictEqual(schema, knowledgeStructuredOutput('extraction', false, allowedIds, max, 'v2')), 'strict_schema');
-  }
   check(!request.tools?.length && request.messages.length === 1 && request.messages[0].role === 'user', 'request_scope');
   const data: unknown = JSON.parse(request.messages[0].content);
+  // Phase 2 options are derived from the same request data the adapter used; absent fields rebuild the unchanged schema.
+  const schemaOptions = knowledgeSchemaOptionsFromWire(schemaStage, data);
+  if (schemaStage === 'extraction') {
+    check(allowedIds && (max === 5 || max === 6), 'bounded_extraction');
+    check(isDeepStrictEqual(schema, knowledgeStructuredOutput('extraction', false, allowedIds, max, 'v2', undefined, undefined, undefined, schemaOptions)), 'strict_schema');
+  }
   check(object(data) && Array.isArray(data.evidence) && data.evidence.length &&
     data.evidence.every(e => object(e) && e.businessId === state.selection.binding.businessId), 'evidence_tenant');
   if (schemaStage === 'verification') {
@@ -397,7 +399,7 @@ function validRequest(request: UnifiedAiGenerationRequest, state: Permit) {
     // spend. The adapter also checks the final serialized wire.
     const evidenceIds = protocol === SOURCE_EXHAUSTIVE_V2_PROTOCOL ? data.evidence.map(e => e.id) : undefined;
     check(isDeepStrictEqual(schema, knowledgeStructuredOutput('verification', false, undefined, 6,
-      protocol as never, undefined, undefined, evidenceIds)), 'strict_schema');
+      protocol as never, undefined, undefined, evidenceIds, schemaOptions)), 'strict_schema');
   }
 }
 function usageOf(raw: unknown, quote: KnowledgeCostQuote, owner: Owner): KnowledgeUsage {

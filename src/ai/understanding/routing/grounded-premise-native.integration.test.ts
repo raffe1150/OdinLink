@@ -1,0 +1,167 @@
+/** Brain V2 Phase 2: routing-v4 premise carriage through every REAL native channel adapter (foreground inbound -> Sol routing ->
+ * bind -> seal -> durable attachment). SCRIPTED routing output and mocked transport/accounting; no provider, network or database. */
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { incidentChannels, incidentConfig, incidentFlags, interceptedIncidentSend, type IncidentChannel } from '../../../../tests/helpers/p0-incident-knowledge';
+import { normalizeConversationText } from '../../booking-intelligence';
+import { configureCanonicalMessageSpend } from '../../knowledge-model-policy';
+import type { KnowledgeInput } from '../../../p2/knowledge-lifecycle';
+import { validateConfiguredSemantic } from '../../configured-service-semantics';
+import { createAccountedRoutingClassifier } from './money';
+import { SemanticRoutingRuntime, readSemanticRoutingConfig, type RoutingClassifierInput } from './runtime';
+
+incidentFlags();
+Object.assign(process.env, { GEMINI_API_KEY: 'synthetic-offline', P2_CONVERSATION_KEY_SECRET: 'synthetic-native-secret' });
+const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../../../server');
+const recipient = '46700000001';
+const REKLAM = '5a879086-2628-4294-85a3-d91a9d978da3';
+const config = { ...incidentConfig, services: [
+  { id: 'e87321e8-f67f-4fbe-9c58-fb5aace4e046', name: 'Video Consultation', price: 300, currency: 'SEK', durationMinutes: 60 },
+  { id: REKLAM, name: 'Reklam', price: 1200, currency: 'SEK', durationMinutes: 60 },
+  { id: '9d7c7c98-5c82-4f86-b918-805cb7d92d2c', name: 'Golden video', price: 1500, currency: 'SEK', durationMinutes: 60 },
+] };
+/** The customer's available time and a fits-within question about the Reklam service, in each supported language. */
+const questions = {
+  en: 'I only have 30 minutes. Is Reklam enough time?',
+  sv: 'Jag har bara 30 minuter. Hinner jag med Reklam?',
+  de: 'Ich habe nur 30 Minuten. Reicht die Zeit für Reklam?',
+  es: 'Solo tengo 30 minutos. ¿Me da tiempo para Reklam?',
+  fa: 'من فقط ۳۰ دقیقه وقت دارم. آیا برای Reklam کافی است؟',
+  ar: 'لدي ٣٠ دقيقة فقط. هل يكفي ذلك لـ Reklam؟',
+} as const;
+const quotes = { en: '30 minutes', sv: '30 minuter', de: '30 Minuten', es: '30 minutos', fa: '۳۰ دقیقه', ar: '٣٠ دقيقة' } as const;
+type Lang = keyof typeof questions;
+
+let serial = 9000;
+async function nativeInbound(channel: IncidentChannel, text: string, _label: string) {
+  const now = Date.now(), eventId = String(++serial);
+  if (channel === 'telegram') return boundary.telegramInbound({ update_id: eventId, message: { chat: { id: recipient }, text, date: Math.floor(now / 1000) } }, config);
+  if (channel === 'whatsapp') return boundary.whatsappInbound({ id: eventId, from: recipient, text: { body: text }, type: 'text', timestamp: String(Math.floor(now / 1000)) },
+    { phone_number_id: '10001' }, config);
+  const event = { sender: { id: recipient }, recipient: { id: channel === 'instagram' ? '30001' : '40001' }, timestamp: now, message: { mid: eventId, text } };
+  return channel === 'instagram' ? boundary.instagramInbound(event, config) : boundary.messengerInbound(event, config);
+}
+
+function fixture(t: TestContext, language: Lang, env: Record<string, string>, proposal: unknown, override: (message: string) => object = () => ({})) {
+  const saved = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  boundary.reset();
+  configureCanonicalMessageSpend({ legacyTenant: null, allTenantsFromMs: 1 });
+  t.after(() => { boundary.reset(); configureCanonicalMessageSpend(null);
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  const attached: { scope: any; eventId: string; input: KnowledgeInput }[] = [], sends: string[] = [], bodies: Record<string, unknown>[] = [];
+  const reservations: number[] = [], forbiddenCalls: string[] = [], lanes: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string, opts: RequestInit) => {
+    sends.push(interceptedIncidentSend(input, opts));
+    return Response.json({ ok: true, result: { message_id: 1 }, message_id: 'm', messages: [{ id: 'wamid.x' }] });
+  });
+  const runtime = {
+    admissionEnabled: true, admissionEnabledFor: () => true,
+    beginIntake: async (scope: { businessId: number; channel: IncidentChannel; account: string; eventId: string }) => ({ run: true, admission: {
+      scope: { businessId: scope.businessId, channel: scope.channel, providerAccount: scope.account, conversationId: 'conv-' + scope.channel },
+      eventId: scope.eventId, order: null, result: { mayAttach: true, acceptance: { identity: { turnId: 'turn-' + scope.eventId, acceptedAt: Date.now() } } } } }),
+    finishIntake: async () => {},
+    history: async (_a: unknown, history: KnowledgeInput['history']) => history,
+    attach: async (admission: any, input: KnowledgeInput) => { attached.push({ scope: admission.scope, eventId: admission.eventId, input }); return { attached: true }; },
+  };
+  const forbidden = async () => { forbiddenCalls.push('foreground'); throw Error('Unexpected foreground effect'); };
+  boundary.configure({
+    nativeKnowledgeRuntime: runtime as never,
+    semanticRoutingRuntime: new SemanticRoutingRuntime({
+      config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'active', ODINLINK_BRAIN_V2_TENANT_AUTHORITY: 'ai-money-entitlements' }),
+      tenantAuthorized: id => id === config.id, observe: o => lanes.push(String(o.lane)),
+      classifier: createAccountedRoutingClassifier({
+        authority: id => id === config.id ? { id: 'owner', approvalReference: 'test', providerProjectId: 'proj_test', maximumRequestNanoUsd: 100_000_000,
+          maximumTurnNanoUsd: 900_000_000, transition: async (command, payload) => {
+            if (command === 'reserve') { reservations.push(Number((payload.quote as any).maximumNanoUsd)); return { id: 'hold' }; }
+            return { settled: true };
+          } } : undefined,
+        transport: async body => {
+          bodies.push(body);
+          const input: RoutingClassifierInput = JSON.parse(String(body.input));
+          const v3 = /odinlink_semantic_routing_v[34]$/u.test((body as any).text.format.name);
+          const output = { primaryIntent: 'business_information', secondaryIntents: [], confidence: 0.98, requestsMutation: false, asksInformation: true,
+            confirmation: 'none', continuesActiveBooking: false, language, resolvedQuestion: input.message, referencesResolved: false, languageSwitch: false,
+            mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, bookingRequest: { serviceMention: '', affirmative: false },
+            evidence: [{ quote: input.message.slice(0, 180), intent: 'business_information' }], ...(v3 ? { informationRequest: proposal } : {}), ...override(input.message) };
+          return { status: 200, json: { id: 'resp_test', status: 'completed', usage: { input_tokens: 400, output_tokens: 120 },
+            output: [{ content: [{ type: 'output_text', text: JSON.stringify(output) }] }] } };
+        },
+      }),
+    }),
+    semanticLanguageResolver: async () => ({ language, confidence: 1 }), postProcess: async () => {},
+    incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }), knowledgeSearch: forbidden,
+    semanticKnowledgeSearch: forbidden, openaiGenerate: forbidden, geminiGenerate: forbidden,
+    calendarAdapter: { getCalendarId: () => 's', getEvents: forbidden, checkSlots: forbidden, insertAppointment: forbidden,
+      cancelAppointment: forbidden, updateAppointment: forbidden },
+    recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
+  } as Parameters<typeof boundary.configure>[0]);
+  return { attached, sends, bodies, reservations, forbiddenCalls, lanes };
+}
+const V4 = { ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v4', ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: 'true', ODINLINK_KNOWLEDGE_GROUNDED_REASONING: 'true' };
+const proposalFor = (language: Lang) => ({ serviceMention: 'Reklam', attributes: ['duration'], otherNeeds: false,
+  premise: { quote: quotes[language], role: 'available_time', amount: 30, unit: 'minute', comparison: 'fits_within', certainty: 'stated' } });
+const identity = (a: { scope: any; eventId: string }) => ({ businessId: a.scope.businessId, channel: a.scope.channel, account: a.scope.providerAccount,
+  conversationId: a.scope.conversationId, eventId: a.eventId });
+
+for (const channel of incidentChannels) {
+  for (const language of Object.keys(questions) as Lang[]) {
+    test(`${channel}/${language}: routing-v4 seals the validated premise onto the durable attachment in the same single routing call`, async t => {
+      const f = fixture(t, language, V4, proposalFor(language));
+      await nativeInbound(channel, questions[language], `${channel}-${language}-v4`);
+      assert.equal(f.attached.length, 1);
+      assert.deepEqual(f.lanes, ['knowledge']);
+      const a = f.attached[0];
+      assert.equal(a.input.question, questions[language]);
+      assert.deepEqual(a.input.semantic?.premise, proposalFor(language).premise);
+      const ok = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, identity(a), a.input, a.input.semantic, config.services);
+      assert.ok(ok.ok, JSON.stringify(ok));
+      assert.deepEqual((ok as any).request.premise, proposalFor(language).premise);
+      // Cross-channel and cross-conversation replays of the same sealed contract are refused.
+      const other = incidentChannels.find(c => c !== channel)!;
+      for (const forged of [{ ...identity(a), channel: other }, { ...identity(a), conversationId: 'another' }, { ...identity(a), businessId: 88 }])
+        assert.equal((validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, forged, a.input, a.input.semantic, config.services) as any).reason, 'SEAL');
+      assert.equal((f.bodies[0] as any).text.format.name, 'odinlink_semantic_routing_v4');
+      assert.equal(f.bodies.length, 1, 'no new paid stage');
+      assert.deepEqual(f.sends, []); assert.deepEqual(f.forbiddenCalls, []);
+    });
+  }
+  test(`${channel}: routing-v4 with grounded reasoning off seals the unchanged pre-Phase-2 contract (no premise)`, async t => {
+    const f = fixture(t, 'en', { ...V4, ODINLINK_KNOWLEDGE_GROUNDED_REASONING: '' }, proposalFor('en'));
+    await nativeInbound(channel, questions.en, `${channel}-v4-off`);
+    assert.equal(f.attached[0].input.semantic?.serviceId, REKLAM);
+    assert.equal('premise' in (f.attached[0].input.semantic ?? {}), false);
+  });
+  test(`${channel}: routing-v3 stays available and never carries a premise`, async t => {
+    const f = fixture(t, 'en', { ...V4, ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v3' }, { serviceMention: 'Reklam', attributes: ['duration'], otherNeeds: false });
+    await nativeInbound(channel, questions.en, `${channel}-v3`);
+    assert.equal((f.bodies[0] as any).text.format.name, 'odinlink_semantic_routing_v3');
+    assert.equal('premise' in (f.attached[0].input.semantic ?? {}), false);
+  });
+  test(`${channel}: a premise that is not the customer's words is not carried; the request still binds`, async t => {
+    const f = fixture(t, 'en', V4, { ...proposalFor('en'), premise: { ...proposalFor('en').premise, quote: '45 minutes', amount: 45 } });
+    await nativeInbound(channel, questions.en, `${channel}-v4-invented`);
+    assert.equal(f.attached[0].input.semantic?.serviceId, REKLAM);
+    assert.equal('premise' in (f.attached[0].input.semantic ?? {}), false);
+  });
+  test(`${channel}: Example F: an availability/booking turn keeps Booking authority; no contract or premise is carried`, async t => {
+    const text = 'I have 30 minutes tomorrow at 10, can you book Reklam?';
+    const f = fixture(t, 'en', V4, proposalFor('en'), message => ({ primaryIntent: 'new_booking', requestsMutation: true, asksInformation: false,
+      resolvedQuestion: message, bookingRequest: { serviceMention: 'Reklam', affirmative: true }, evidence: [{ quote: message, intent: 'new_booking' }] }));
+    await nativeInbound(channel, text, `${channel}-v4-booking`);
+    assert.deepEqual(f.lanes, ['booking']);
+    assert.ok(f.attached.every(a => a.input.semantic === undefined));
+  });
+}
+
+test('routing-v4 reservation stays inside the unchanged per-request routing allowance (measured against v3)', async t => {
+  const v3 = fixture(t, 'en', { ...V4, ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v3' }, { serviceMention: 'Reklam', attributes: ['duration'], otherNeeds: false });
+  await nativeInbound('telegram', questions.en, 'quote-v3');
+  const q3 = v3.reservations[0];
+  boundary.reset();
+  const v4 = fixture(t, 'en', V4, proposalFor('en'));
+  await nativeInbound('telegram', questions.en, 'quote-v4');
+  const q4 = v4.reservations[0];
+  assert.ok(q3 > 0 && q4 > q3 && q4 < 100_000_000, JSON.stringify({ q3, q4 }));
+  process.stdout.write(`[Phase2Measure] ${JSON.stringify({ routingReservationNanoUsd: { v3: q3, v4: q4, delta: q4 - q3 } })}\n`);
+});

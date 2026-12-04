@@ -136,7 +136,9 @@ export function captureInput(input: KnowledgeInput): KnowledgeInput {
   }), ...(input.interpretation !== undefined ? { interpretation: input.interpretation } : {}),
     ...(input.semantic !== undefined ? { semantic: { v: input.semantic.v, serviceId: input.semantic.serviceId, anchor: input.semantic.anchor,
       anchorSource: input.semantic.anchorSource, attributes: [...input.semantic.attributes], otherNeeds: input.semantic.otherNeeds,
-      catalogRevision: input.semantic.catalogRevision, seal: input.semantic.seal } } : {}) });
+      catalogRevision: input.semantic.catalogRevision, seal: input.semantic.seal,
+      ...(input.semantic.premise ? { premise: { quote: input.semantic.premise.quote, role: input.semantic.premise.role, amount: input.semantic.premise.amount,
+        unit: input.semantic.premise.unit, comparison: input.semantic.premise.comparison, certainty: input.semantic.premise.certainty } } : {}) } } : {}) });
 }
 export function captureVerified(result: VerifiedKnowledge): VerifiedKnowledge {
   if (result.protocol === 'safe-unavailable-v1') {

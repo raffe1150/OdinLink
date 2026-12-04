@@ -1,4 +1,5 @@
 import type { UnifiedAiStructuredOutputRequest } from './providers/provider';
+import { DURATION_UNITS, QUANTITY_ROLES, QUANTITY_SURFACE_MAX } from './grounded-premise';
 import { NATURAL_FLAGS } from './grounded-knowledge-composition';
 import { compactVerificationEnabled, compactVerificationSchema, COMPACT_VERIFICATION_NAME } from './knowledge-compact-verification';
 import { COVERAGE_WITNESS_PROTOCOL, COVERAGE_WITNESS_SCHEMA_NAME, coverageWitnessSchema, type CoverageWitnessAssessment } from './knowledge-coverage-witness';
@@ -57,6 +58,7 @@ export const DECISION_REASONS = [
   'PUBLICATION_RESERVE', 'SOURCE_UNAVAILABLE', 'STAGE_ADMISSION', 'LITERAL_REQUEST_FALLBACK', 'LITERAL_REQUEST_DIRECT',
   'COVERAGE_WITNESS_VALID', 'COVERAGE_WITNESS_UNKNOWN', 'COVERAGE_WITNESS_INVALID',
   'SOURCE_COVERAGE_ACCEPTED',
+  'GROUNDED_CONCLUSION_REJECTED',
 ] as const;
 export type DecisionReason = typeof DECISION_REASONS[number];
 export type KnowledgeDecision = {
@@ -106,6 +108,11 @@ export type KnowledgeDecision = {
   coverageWitness?: CoverageWitnessAssessment;
   /** Content-free source-exhaustive coverage decision record (enums, booleans, bounded counts). */
   sourceCoverage?: import('./source-coverage-decision-record').SourceCoverageDecisionRecord;
+  /** grounded-reasoning-v1, content-free: frame shape and the verifier's four independent checks for a conclusion unit. */
+  grounded?: Readonly<{ version: 'grounded-reasoning-v1'; obligation?: 'factual' | 'applicability'; relation?: 'WITHIN' | 'EQUAL' | 'EXCEEDS';
+    unknown?: string; interpretation?: 'literal' | 'semantic'; conclusionUnits?: number;
+    checks?: Readonly<{ premiseReadingCorrect: boolean | null; comparisonMatchesQuestion: boolean | null; conclusionFaithful: boolean | null;
+      limitationsRespected: boolean | null }>; rejection?: string }>;
 };
 
 /** Snapshot the existing remaining-minus-reserve guard and trace atomically. */
@@ -131,7 +138,7 @@ export function knowledgeDiagnosticFailure(event: KnowledgeDecision) {
   if (['SOURCE_INVALID', 'SOURCE_CHANGED', 'SOURCE_SCOPE', 'SOURCE_MISSING_OR_UNAUTHORIZED', 'SOURCE_NOT_READY',
     'SOURCE_REVISION', 'SOURCE_CHUNK', 'SOURCE_QUARANTINED', 'VALIDATOR_ERROR', 'SOURCE_UNAVAILABLE'].includes(event.reason)) return 'source_invalidation';
   if (event.stage === 'verification' && ['UNKNOWN', 'CONTRADICTED', 'NOT_APPLICABLE', 'MEANING_CHANGED',
-    'MODALITY_CHANGED', 'QUALIFIERS_CHANGED', 'NOT_RELEVANT', 'NEGATIVE_ABSENCE'].includes(event.reason)) return 'semantic_rejection';
+    'MODALITY_CHANGED', 'QUALIFIERS_CHANGED', 'NOT_RELEVANT', 'NEGATIVE_ABSENCE', 'GROUNDED_CONCLUSION_REJECTED'].includes(event.reason)) return 'semantic_rejection';
   if (event.reason === 'DEADLINE') return 'deadline';
   if (event.reason === 'PROVIDER_FAILURE') return 'provider_failure';
   return 'none';
@@ -168,10 +175,51 @@ const naturalValidation = object({contractHash:str,proposalHash:str,
   blocks:array(object({blockId:str,relation:enumeration(RELATIONS),noUnsupportedFacts:bool,meaningPreserved:bool,uncertaintyAccurate:bool})),
   unitCoverage:array(object({unitId:str,blockIds:array(str),complete:bool})),obligationCoverage:array(object({obligationId:str,blockIds:array(str),accurate:bool})),
   flags:object(Object.fromEntries(NATURAL_FLAGS.map(key=>[key,bool])))});
+/** Wire-derived schema options (Phase 2). Both the provider adapter and the spend policy derive them from the same request data, so the
+ * policy's deep-equality rebuild keeps binding the exact schema. Absent fields leave every existing schema byte-identical. */
+export const EVIDENCE_INTEGRITY_CONTRACT = 'evidence-integrity-v1' as const;
+export type KnowledgeSchemaOptions = Readonly<{ evidenceIntegrity?: boolean; groundedConclusionIds?: readonly string[] }>;
+const CONCLUSION_ID = /^c[1-9]$/u;
+export function knowledgeSchemaOptionsFromWire(stage: string, data: unknown): KnowledgeSchemaOptions {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
+  const d = data as { evidenceContract?: unknown; groundedReasoning?: { conclusions?: unknown } };
+  const conclusions = d.groundedReasoning && typeof d.groundedReasoning === 'object' ? d.groundedReasoning.conclusions : undefined;
+  const ids = Array.isArray(conclusions) ? conclusions.map(c => c && typeof c === 'object' ? (c as { id?: unknown }).id : undefined) : [];
+  const grounded = (stage === 'extraction' || stage === 'verification') && ids.length > 0 && ids.length <= 1 &&
+    ids.every(id => typeof id === 'string' && CONCLUSION_ID.test(id)) ? ids as string[] : undefined;
+  return { ...(stage === 'verification' && d.evidenceContract === EVIDENCE_INTEGRITY_CONTRACT ? { evidenceIntegrity: true } : {}),
+    ...(grounded ? { groundedConclusionIds: Object.freeze([...grounded]) } : {}) };
+}
+const groundedChecksSchema = (ids: readonly string[]) => ({ type: 'array', minItems: ids.length, maxItems: ids.length, items: object({
+  conclusionId: enumeration(ids), unitId: str, premiseReadingCorrect: bool, comparisonMatchesQuestion: bool, conclusionFaithful: bool,
+  limitationsRespected: bool }) });
+const withProperty = (schema: any, key: string, value: unknown) => ({ ...schema, properties: { ...schema.properties, [key]: value }, required: [...schema.required, key] });
 export function knowledgeStructuredOutput(stage: keyof typeof schemas|'presentation_verification', natural=false,
   allowedFacetIds?: readonly string[], maximumUnits=6, verificationProtocol?: KnowledgeVerificationProtocol,
   extractionProtocol:KnowledgeExtractionProtocol='v2',canonicalConfiguration?:CanonicalConfigurationProducer,
-  verificationEvidenceIds?: readonly string[]): UnifiedAiStructuredOutputRequest {
+  verificationEvidenceIds?: readonly string[], options: KnowledgeSchemaOptions = {}): UnifiedAiStructuredOutputRequest {
+  const grounded = options.groundedConclusionIds?.length ? options.groundedConclusionIds : undefined;
+  if (grounded && (stage === 'extraction' ? natural || canonicalConfiguration || extractionProtocol !== 'v2' : stage !== 'verification'))
+    throw Error('invalid_grounded_schema');
+  const structured = knowledgeStructuredOutputBase(stage, natural, allowedFacetIds, maximumUnits, verificationProtocol, extractionProtocol,
+    canonicalConfiguration, verificationEvidenceIds, options.evidenceIntegrity === true);
+  if (!grounded) return structured;
+  if (stage === 'verification') {
+    if (!isSourceExhaustiveProtocol(verificationProtocol ?? selectKnowledgeVerificationProtocol())) throw Error('invalid_grounded_schema');
+    return { ...structured, schema: withProperty(structured.schema, 'groundedChecks', groundedChecksSchema(grounded)) };
+  }
+  // Extraction: every unit states its (at most one) supplied conclusion ID; factual units use [].
+  const units = (structured.schema as any).properties.units;
+  return { ...structured, schema: withProperty(structured.schema, 'units', { ...units,
+    items: withProperty(withProperty(units.items, 'conclusionIds', { type: 'array', items: enumeration(grounded), maxItems: 1 }),
+      // Role-bound numerical correspondence (conclusion units only; factual units use []).
+      'quantities', { type: 'array', maxItems: 3, items: object({ role: enumeration(QUANTITY_ROLES), amount: { type: 'number' },
+        unit: enumeration(DURATION_UNITS), surface: { type: 'string', minLength: 1, maxLength: QUANTITY_SURFACE_MAX } }) }) }) };
+}
+function knowledgeStructuredOutputBase(stage: keyof typeof schemas|'presentation_verification', natural: boolean,
+  allowedFacetIds: readonly string[] | undefined, maximumUnits: number, verificationProtocol: KnowledgeVerificationProtocol | undefined,
+  extractionProtocol:KnowledgeExtractionProtocol,canonicalConfiguration:CanonicalConfigurationProducer|undefined,
+  verificationEvidenceIds: readonly string[] | undefined, evidenceIntegrity: boolean): UnifiedAiStructuredOutputRequest {
   assertKnowledgeExtractionProtocol(extractionProtocol);
   if(canonicalConfiguration&&(stage!=='extraction'||natural||extractionProtocol!=='literal-evidence-v1'||!allowedFacetIds?.length))
     throw Error('invalid_canonical_configuration_extraction');
@@ -181,7 +229,7 @@ export function knowledgeStructuredOutput(stage: keyof typeof schemas|'presentat
     if(protocol==='compact-v1')return{name:COMPACT_VERIFICATION_NAME,strict:true,schema:compactVerificationSchema()};
     if(protocol===COVERAGE_WITNESS_PROTOCOL)return{name:COVERAGE_WITNESS_SCHEMA_NAME,strict:true,schema:coverageWitnessSchema(schemas.verification)};
     if(isSourceExhaustiveProtocol(protocol))return{name:protocol===SOURCE_EXHAUSTIVE_V2_PROTOCOL?SOURCE_EXHAUSTIVE_V2_SCHEMA_NAME:SOURCE_EXHAUSTIVE_SCHEMA_NAME,
-      strict:true,schema:sourceExhaustiveSchema(schemas.verification,protocol,verificationEvidenceIds)};
+      strict:true,schema:sourceExhaustiveSchema(schemas.verification,protocol,verificationEvidenceIds,evidenceIntegrity?{evidenceIntegrity:true}:{})};
   }
   if(stage==='presentation_verification')return{name:'odinlink_natural_validation_v1',strict:true,schema:naturalValidation};
   // Request-local enum, never a shared-schema mutation or a parser repair.

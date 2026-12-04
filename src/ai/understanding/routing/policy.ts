@@ -26,7 +26,9 @@ export type RouteDecision = Readonly<{
    * the Reference Engine; the customer's original words always travel with it and prevail. */
   interpretation?: string;
   /** Knowledge lane, routing-v3 only: Sol's configured-attribute proposal (untrusted; bound deterministically before any use). */
-  information?: Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean }>;
+  information?: Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean;
+    /** routing-v4 only: Sol's customer-premise proposal (untrusted; validated against the customer's words before it is sealed). */
+    premise?: import('../../grounded-premise').PremiseProposal }>;
 }>;
 
 /** Necessary, never sufficient: structural and contextual checks must also pass. */
