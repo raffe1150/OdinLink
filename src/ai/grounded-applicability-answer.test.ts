@@ -50,7 +50,7 @@ const SAY: Record<Lang, { fact: (n: string, m: number) => string; WITHIN: (n: st
 
 const UNIT_WORD: Record<Lang, string> = { en: 'minutes', sv: 'minuter', de: 'Minuten', es: 'minutos', fa: 'دقیقه', ar: 'دقيقة' };
 type Options = {
-  language?: Lang; question?: string; service?: string; minutes?: number; premise?: unknown; grounded?: boolean;
+  language?: Lang; question?: string; service?: string; minutes?: number; premise?: unknown; grounded?: boolean; readback?: number | null;
   /** Mutate the scripted extraction (units) or verifier output to model a fault. */
   extract?: (units: any[], data: any) => any[]; verify?: (out: any, data: any) => void;
   fresh?: (call: number, evidence: Evidence[]) => Evidence[];
@@ -108,7 +108,8 @@ async function run(t: any, o: Options = {}) {
         };
         if (data.groundedReasoning) out.groundedChecks = data.groundedReasoning.conclusions.map((c: any) => ({ conclusionId: c.id,
           unitId: data.units.find((u: any) => u.conclusionIds?.includes(c.id))?.id ?? 'u1',
-          premiseReadingCorrect: true, comparisonMatchesQuestion: true, conclusionFaithful: true, limitationsRespected: true }));
+          premiseReadingCorrect: true, comparisonMatchesQuestion: true, conclusionFaithful: true, limitationsRespected: true,
+          ...(o.readback !== undefined ? { independentlyReadMinutes: o.readback } : {}) }));
         o.verify?.(out, data);
         return { text: JSON.stringify(out) };
       } } as any);
@@ -281,11 +282,55 @@ test('HOLDOUT (scripted inputs authored after implementation, never used to tune
     { language: 'ar', question: 'عندي ٧٥ دقيقة، هل تكفي لـ Deep Tissue Massage؟', service: 'Deep Tissue Massage', minutes: 75, p: premise('٧٥ دقيقة', 75), relation: 'EQUAL' },
   ];
   for (const h of holdouts) {
-    const r = await run(t, { language: h.language, question: h.question, service: h.service, minutes: h.minutes, premise: h.p });
+    const r = await run(t, { language: h.language, question: h.question, service: h.service, minutes: h.minutes, premise: h.p, ...(h.language === 'fa' ? { readback: 90 } : {}) });
     assert.ok(published(r.manifest), `${h.language}: ${r.manifest.fallbackReason}`);
     assert.ok(r.grounded.some(e => e.grounded.relation === h.relation), `${h.language}: ${JSON.stringify(r.grounded.map(e => e.grounded))}`);
     assert.deepEqual(r.manifest.units[0].conclusionIds, ['c1']);
   }
+});
+
+test('holdout: six source-language implicit or fractional durations require independent numeric agreement', async t => {
+  const cases = [
+    { language: 'fa', question: 'تا جلسه‌ام سه ربع وقت دارم، برای Classic Cut کافی است؟', quote: 'سه ربع', available: 45, configured: 45, relation: 'EQUAL' },
+    { language: 'en', question: 'My train is at 6. With three quarters of an hour free, can I fit in a Classic Cut?', quote: 'three quarters of an hour', available: 45, configured: 30, relation: 'WITHIN' },
+    { language: 'sv', question: 'Jag har en kvart på mig, hinner jag klippa mig med Classic Cut?', quote: 'en kvart', available: 15, configured: 20, relation: 'EXCEEDS' },
+    { language: 'ar', question: 'عندي ثلث ساعة قبل الاجتماع، هل تكفي لخدمة Classic Cut؟', quote: 'ثلث ساعة', available: 20, configured: 20, relation: 'EQUAL' },
+    { language: 'de', question: 'Mir bleibt eine Dreiviertelstunde. Schaffe ich noch einen Classic Cut?', quote: 'eine Dreiviertelstunde', available: 45, configured: 30, relation: 'WITHIN' },
+    { language: 'es', question: 'Dispongo de tres cuartos de hora. ¿Me da tiempo para un Classic Cut?', quote: 'tres cuartos de hora', available: 45, configured: 60, relation: 'EXCEEDS' },
+  ] as const;
+  for (const h of cases) {
+    const proposal = h.available === 45 ? premise(h.quote, 0.75, 'hour') : premise(h.quote, h.available);
+    const r = await run(t, { language: h.language, question: h.question, minutes: h.configured, premise: proposal, readback: h.available });
+    assert.deepEqual(r.stages, ['extraction', 'verification'], h.language);
+    const [extraction, verification] = r.calls;
+    assert.equal(extraction.data.groundedReasoning.premises[0].interpretation, 'semantic', h.language);
+    assert.equal(extraction.data.groundedReasoning.conclusions[0].relation, h.relation, h.language);
+    const check = verification.schema.schema.properties.groundedChecks.items;
+    assert.equal(new Set(check.required).size, check.required.length);
+    assert.ok(check.required.includes('independentlyReadMinutes'));
+    assert.deepEqual(check.properties.independentlyReadMinutes.anyOf.map((part: { type: string }) => part.type), ['integer', 'null']);
+    assert.ok(published(r.manifest), `${h.language}: ${r.manifest.fallbackReason}`);
+  }
+});
+
+test('semantic readback withholds conclusions on wrong amount, omitted or malformed readings, and false semantic agreement', async t => {
+  const question = 'Can I squeeze in a Classic Cut? I have a quarter of an hour free.';
+  for (const [name, o] of Object.entries({
+    wrongRouterAmount: { premise: premise('a quarter of an hour', 30), readback: 15 },
+    missingReadback: {},
+    invalidReadback: { verify: (o: any) => { o.groundedChecks[0].independentlyReadMinutes = '15'; } },
+    ambiguous: { question: 'I may have a quarter of an hour or half an hour. Can I fit in a Classic Cut?', readback: null },
+    falseAgreement: { readback: 15, verify: (o: any) => { o.groundedChecks[0].premiseReadingCorrect = false; } },
+    ungroundedInterpretation: { question: 'I only have a break. Can I fit in a Classic Cut?', premise: premise('a break', 15), readback: null },
+    arrivalDelay: { question: 'I am a quarter of an hour late. Can I still have the Classic Cut?', readback: null },
+  } satisfies Record<string, Options>)) {
+    const r = await run(t, { question, premise: premise('a quarter of an hour', 15), ...o });
+    assert.deepEqual(r.stages, ['extraction', 'verification'], name);
+    assert.ok(!published(r.manifest), name);
+    assert.ok(r.events.some(e => e.reason === 'GROUNDED_CONCLUSION_REJECTED'), name);
+  }
+  const literal = await run(t);
+  assert.ok(!literal.calls[1].schema.schema.properties.groundedChecks.items.required.includes('independentlyReadMinutes'));
 });
 
 test('measurement: incremental extraction and verification request size for a grounded turn (deliverable 13)', async t => {

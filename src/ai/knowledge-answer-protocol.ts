@@ -1,5 +1,5 @@
 import type { UnifiedAiStructuredOutputRequest } from './providers/provider';
-import { DURATION_UNITS, QUANTITY_ROLES, QUANTITY_SURFACE_MAX } from './grounded-premise';
+import { DURATION_UNITS, MAX_PREMISE_MINUTES, QUANTITY_ROLES, QUANTITY_SURFACE_MAX } from './grounded-premise';
 import { NATURAL_FLAGS } from './grounded-knowledge-composition';
 import { compactVerificationEnabled, compactVerificationSchema, COMPACT_VERIFICATION_NAME } from './knowledge-compact-verification';
 import { COVERAGE_WITNESS_PROTOCOL, COVERAGE_WITNESS_SCHEMA_NAME, coverageWitnessSchema, type CoverageWitnessAssessment } from './knowledge-coverage-witness';
@@ -112,7 +112,7 @@ export type KnowledgeDecision = {
   grounded?: Readonly<{ version: 'grounded-reasoning-v1'; obligation?: 'factual' | 'applicability'; relation?: 'WITHIN' | 'EQUAL' | 'EXCEEDS';
     unknown?: string; interpretation?: 'literal' | 'semantic'; conclusionUnits?: number;
     checks?: Readonly<{ premiseReadingCorrect: boolean | null; comparisonMatchesQuestion: boolean | null; conclusionFaithful: boolean | null;
-      limitationsRespected: boolean | null }>; rejection?: string }>;
+      limitationsRespected: boolean | null; independentDurationMatches?: boolean }>; rejection?: string }>;
 };
 
 /** Snapshot the existing remaining-minus-reserve guard and trace atomically. */
@@ -178,21 +178,26 @@ const naturalValidation = object({contractHash:str,proposalHash:str,
 /** Wire-derived schema options (Phase 2). Both the provider adapter and the spend policy derive them from the same request data, so the
  * policy's deep-equality rebuild keeps binding the exact schema. Absent fields leave every existing schema byte-identical. */
 export const EVIDENCE_INTEGRITY_CONTRACT = 'evidence-integrity-v1' as const;
-export type KnowledgeSchemaOptions = Readonly<{ evidenceIntegrity?: boolean; groundedConclusionIds?: readonly string[] }>;
+export type KnowledgeSchemaOptions = Readonly<{ evidenceIntegrity?: boolean; groundedConclusionIds?: readonly string[]; semanticPremise?: boolean }>;
 const CONCLUSION_ID = /^c[1-9]$/u;
 export function knowledgeSchemaOptionsFromWire(stage: string, data: unknown): KnowledgeSchemaOptions {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
-  const d = data as { evidenceContract?: unknown; groundedReasoning?: { conclusions?: unknown } };
+  const d = data as { evidenceContract?: unknown; groundedReasoning?: { conclusions?: unknown; premises?: unknown } };
   const conclusions = d.groundedReasoning && typeof d.groundedReasoning === 'object' ? d.groundedReasoning.conclusions : undefined;
   const ids = Array.isArray(conclusions) ? conclusions.map(c => c && typeof c === 'object' ? (c as { id?: unknown }).id : undefined) : [];
   const grounded = (stage === 'extraction' || stage === 'verification') && ids.length > 0 && ids.length <= 1 &&
     ids.every(id => typeof id === 'string' && CONCLUSION_ID.test(id)) ? ids as string[] : undefined;
-  return { ...(stage === 'verification' && d.evidenceContract === EVIDENCE_INTEGRITY_CONTRACT ? { evidenceIntegrity: true } : {}),
+  const premises = d.groundedReasoning?.premises;
+  const semanticPremise = stage === 'verification' && grounded && Array.isArray(premises) && premises.length === 1 &&
+    premises[0]?.interpretation === 'semantic';
+  return { ...(semanticPremise ? { semanticPremise: true } : {}),
+    ...(stage === 'verification' && d.evidenceContract === EVIDENCE_INTEGRITY_CONTRACT ? { evidenceIntegrity: true } : {}),
     ...(grounded ? { groundedConclusionIds: Object.freeze([...grounded]) } : {}) };
 }
-const groundedChecksSchema = (ids: readonly string[]) => ({ type: 'array', minItems: ids.length, maxItems: ids.length, items: object({
+const groundedChecksSchema = (ids: readonly string[], semanticPremise: boolean) => ({ type: 'array', minItems: ids.length, maxItems: ids.length, items: object({
   conclusionId: enumeration(ids), unitId: str, premiseReadingCorrect: bool, comparisonMatchesQuestion: bool, conclusionFaithful: bool,
-  limitationsRespected: bool }) });
+  limitationsRespected: bool,
+  ...(semanticPremise ? { independentlyReadMinutes: { anyOf: [{ type: 'integer', minimum: 1, maximum: MAX_PREMISE_MINUTES }, { type: 'null' }] } } : {}) }) });
 const withProperty = (schema: any, key: string, value: unknown) => ({
   ...schema,
   properties: { ...schema.properties, [key]: value },
@@ -210,7 +215,7 @@ export function knowledgeStructuredOutput(stage: keyof typeof schemas|'presentat
   if (!grounded) return structured;
   if (stage === 'verification') {
     if (!isSourceExhaustiveProtocol(verificationProtocol ?? selectKnowledgeVerificationProtocol())) throw Error('invalid_grounded_schema');
-    return { ...structured, schema: withProperty(structured.schema, 'groundedChecks', groundedChecksSchema(grounded)) };
+    return { ...structured, schema: withProperty(structured.schema, 'groundedChecks', groundedChecksSchema(grounded, options.semanticPremise === true)) };
   }
   // Extraction: every unit states its (at most one) supplied conclusion ID; factual units use [].
   const units = (structured.schema as any).properties.units;

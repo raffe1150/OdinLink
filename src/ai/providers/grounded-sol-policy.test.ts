@@ -78,6 +78,7 @@ function assertStrictSchema(schema: unknown, path = 'text.format.schema'): void 
 
 const groundedWire = { groundedReasoning: grounded };
 const integrityWire = { evidenceContract: EVIDENCE_INTEGRITY_CONTRACT };
+const semanticWire = { groundedReasoning: { ...grounded, premises: [{ id: 'p1', interpretation: 'semantic' }] }, ...integrityWire };
 
 for (const [name, stage, data] of [
   ['ordinary extraction', 'extraction', {}],
@@ -86,6 +87,7 @@ for (const [name, stage, data] of [
   ['ordinary verification', 'verification', {}],
   ['integrity verification', 'verification', integrityWire],
   ['grounded verification', 'verification', { ...groundedWire, ...integrityWire }],
+  ['semantic premise verification', 'verification', semanticWire],
 ] as const) {
   test(`${name}: serialized Sol schema is strict and reserved before dispatch`, async t => {
     const requests: { text: { format: { type: string; strict: boolean; schema: Record<string, unknown> } } }[] = [];
@@ -120,6 +122,8 @@ test('a schema that does not match the wire data (added, removed or widened) is 
     ['plain schema, grounded wire', 'extraction', { groundedReasoning: grounded }, {}],
     ['integrity schema, plain wire', 'verification', {}, { evidenceContract: EVIDENCE_INTEGRITY_CONTRACT }],
     ['plain schema, integrity wire', 'verification', { evidenceContract: EVIDENCE_INTEGRITY_CONTRACT }, {}],
+    ['missing semantic readback schema', 'verification', semanticWire, { ...groundedWire, ...integrityWire }],
+    ['unexpected semantic readback schema', 'verification', { ...groundedWire, ...integrityWire }, semanticWire],
     ['widened conclusion set', 'verification', { groundedReasoning: grounded }, { groundedReasoning: { conclusions: [{ id: 'c2' }] } }],
   ];
   for (const [name, stage, data, schemaFrom] of cases) await assert.rejects(generateWithOpenAi(request(stage, data, schemaFrom)), /strict_schema/u, name);

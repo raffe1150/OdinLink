@@ -60,7 +60,7 @@ test('paraphrases and equivalent units: hours, half hours and quantities in word
   const half = frameFor('I have 0.5 hour, is a Classic Cut possible?', premise('0.5 hour', 0.5, { unit: 'hour' }), 15);
   assert.equal(half.conclusions[0].relation, 'WITHIN');
   // Words, not digits: accepted only as a semantic reading that the independent verifier must confirm.
-  // The anchor must itself be a duration expression: it contains a minute/hour unit word of the existing shared grammar (any language).
+  // The provisional value cannot be published without an independently matching duration.
   for (const [q, quote] of [['I have half an hour, will a Classic Cut fit?', 'half an hour'], ['Ich habe eine halbe Stunde, passt ein Classic Cut?', 'eine halbe Stunde'],
     ['Tengo media hora, ¿cabe un Classic Cut?', 'media hora'], ['من نیم ساعت وقت دارم، Classic Cut جا می‌شود؟', 'نیم ساعت'],
     ['لدي نصف ساعة، هل يكفي لـ Classic Cut؟', 'نصف ساعة']] as const) {
@@ -71,8 +71,8 @@ test('paraphrases and equivalent units: hours, half hours and quantities in word
   // Number words the shared grammar reads are literal, not semantic.
   const words = frameFor('Jag har trettio minuter, hinner jag en Classic Cut?', premise('trettio minuter', 30), 15);
   assert.equal(words.premises[0].interpretation, 'literal');
-  // Known false negative (safe): a compound the grammar does not know ("halvtimme") is not an established duration; no conclusion.
-  assert.equal((validateCustomerPremise('Jag har en halvtimme. Hinner jag en Classic Cut?', premise('en halvtimme', 30)) as any).reason, 'ANCHOR_NOT_QUANTITY');
+  const compound = validateCustomerPremise('Jag har en halvtimme. Hinner jag en Classic Cut?', premise('en halvtimme', 30));
+  assert.ok(compound.ok && compound.premise.interpretation === 'semantic');
   const twoHours = frameFor('Jag har 2 timmar, hinner jag Color Treatment?', premise('2 timmar', 2, { unit: 'hour' }), 15, evidenceFor());
   assert.equal(twoHours.premises[0].value.minutes, 120);
 });
@@ -121,12 +121,19 @@ test('invalid anchors and manipulated values are refused with exact reasons; a n
   assert.equal(reason(premise('45 minutes', 45)), 'ANCHOR_NOT_CUSTOMER_WORDS', 'paraphrase or invented words');
   assert.equal(reason(premise('30 minutes', 45)), 'VALUE_MISMATCH', 'manipulated amount');
   assert.equal(reason(premise('30 minutes', 30, { unit: 'hour' })), 'MALFORMED', '30 hours exceeds the bounded premise range');
-  assert.equal(reason(premise('30 minutes', 0.5, { unit: 'hour' })), 'VALUE_MISMATCH', 'unit manipulation');
+  assert.equal(reason(premise('30 minutes', 0.5, { unit: 'hour' })), 'ok', 'equivalent units');
+  assert.equal(reason(premise('30 minutes', 0.75, { unit: 'hour' })), 'VALUE_MISMATCH', 'unit manipulation');
   assert.equal(reason(premise('30', 30), 'I only have 30. Is a Classic Cut enough time?'), 'UNIT_NOT_ESTABLISHED', 'a bare number has no established unit');
   // Release-audit F-2: an anchor that does not itself express the quantity is refused, wherever the real number is.
   assert.equal(reason(premise('I only have', 30)), 'ANCHOR_NOT_QUANTITY', 'clause without the quantity, digits elsewhere');
   assert.equal(reason(premise('minutes', 30)), 'ANCHOR_NOT_QUANTITY', 'unit word without its number beside a digit duration');
-  assert.equal(reason(premise('I only have', 30), 'I only have half an hour. Is a Classic Cut enough time?'), 'ANCHOR_NOT_QUANTITY', 'no unit word');
+  assert.equal(reason(premise('half', 30), 'I only have a half-day. Is a Classic Cut enough time?'), 'ok', 'only a provisional semantic reading');
+  assert.equal(reason(premise('alf', 30), 'I only have half an hour. Is a Classic Cut enough time?'), 'ANCHOR_NOT_CUSTOMER_WORDS', 'no substring of a word');
+  assert.equal(reason(premise('5 hours', 5, { unit: 'hour' }), 'I have 1.5 hours for a Classic Cut.'), 'ANCHOR_NOT_CUSTOMER_WORDS');
+  assert.equal(reason(premise('4 hours', 4, { unit: 'hour' }), 'I have 3/4 hours for a Classic Cut.'), 'ANCHOR_NOT_CUSTOMER_WORDS');
+  assert.equal(reason(premise('5 hours', 5, { unit: 'hour' }), 'I have − 5 hours for a Classic Cut.'), 'ANCHOR_NOT_CUSTOMER_WORDS');
+  assert.equal(reason(premise('−5 hours', 5, { unit: 'hour' }), 'I have −5 hours for a Classic Cut.'), 'VALUE_MISMATCH');
+  assert.equal(reason(premise('hal fan', 30), 'I only have half an hour. Is a Classic Cut enough time?'), 'ANCHOR_NOT_CUSTOMER_WORDS', 'no resegmented quote');
   assert.equal(reason(premise('half an hour today', 30), 'I only have half an hour today. Is a Classic Cut ok?'), 'ok', 'short duration expression: semantic');
   assert.equal(reason(premise('I really only have half an hour today', 30), 'I really only have half an hour today. Is a Classic Cut ok?'), 'ANCHOR_NOT_QUANTITY', 'a clause, not a quantity expression');
   assert.equal(reason(premise('30 minutes', 30), 'I have 30 minutes, or maybe 30 minutes, is a Classic Cut ok?'), 'ANCHOR_NOT_UNIQUE');

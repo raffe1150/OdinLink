@@ -8,7 +8,7 @@ import { isSourceExhaustiveProtocol, scopedPartialModalityBlocked, sourceExhaust
 import { assessSourceCoverageDetailed, describeSourceCoveragePrecondition, emitSourceCoverageAccepted, sourceCoverageField,
   withOwnerCompleteVeto, withGroundedConclusionVeto } from './source-coverage-decision-record';
 import { buildDurationApplicabilityFrame, conclusionCorrespondence, conclusionQuantitiesValid, configuredDurationFact, groundedConclusionIds, groundedWire,
-  GROUNDED_EXTRACTION_GUIDANCE, GROUNDED_VERIFICATION_GUIDANCE, GROUNDED_REASONING_VERSION, premiseDerivable, validateCustomerPremise,
+  GROUNDED_EXTRACTION_GUIDANCE, GROUNDED_VERIFICATION_GUIDANCE, SEMANTIC_PREMISE_VERIFICATION_GUIDANCE, GROUNDED_REASONING_VERSION, premiseDerivable, validateCustomerPremise,
   type GroundedQuantity, type ReasoningFrame } from './grounded-reasoning';
 import { EVIDENCE_INTEGRITY_CONTRACT } from './knowledge-answer-protocol';
 import { createHash } from 'node:crypto';
@@ -1034,7 +1034,8 @@ export async function buildEvidenceFirstAnswer(input: {
   try {
     const compact = verificationProtocol === 'compact-v1';
     const instruction = (input.foreground ? FOREGROUND_UNIT_VERIFICATION_INSTRUCTION : UNIT_VERIFICATION_INSTRUCTION)+questionResponsivenessGuidance+sourceApplicabilityGuidance;
-    const phase2Guidance = (evidenceIntegrity ? '\n' + EVIDENCE_INTEGRITY_GUIDANCE : '') + (groundedFrame ? '\n' + GROUNDED_VERIFICATION_GUIDANCE : '');
+    const phase2Guidance = (evidenceIntegrity ? '\n' + EVIDENCE_INTEGRITY_GUIDANCE : '') + (groundedFrame ? '\n' + GROUNDED_VERIFICATION_GUIDANCE : '') +
+      (groundedFrame?.premises[0]?.interpretation === 'semantic' ? '\n' + SEMANTIC_PREMISE_VERIFICATION_GUIDANCE : '');
     const result = await input.generate('verification', isSourceExhaustiveProtocol(verificationProtocol) ? instruction + '\n' + sourceExhaustiveInstruction(verificationProtocol) + phase2Guidance : compact ? compactVerificationInstruction(instruction) :
       verificationProtocol === COVERAGE_WITNESS_PROTOCOL ? coverageWitnessInstruction(instruction) : instruction, {
       question: input.question, requestedLanguage: language, facets:modelFacets, units: proposed.units.map(({verification,...u})=>({...u,evidenceRefs:u.evidenceRefs.map(({evidenceId,exactQuote})=>({evidenceId,exactQuote}))})), evidence: wireEvidence(availableEvidence), authoritativeEvidence: input.authoritativeEvidence,
@@ -1142,8 +1143,10 @@ export async function buildEvidenceFirstAnswer(input: {
       const rows = Array.isArray(parsed.groundedChecks) ? parsed.groundedChecks.filter((r: any) => object(r) && r.conclusionId === unit.conclusionIds![0]) : [];
       const row = rows.length === 1 && rows[0].unitId === unit.id ? rows[0] : undefined;
       const check = (key: string) => row && typeof row[key] === 'boolean' ? row[key] as boolean : null;
+      const premise = groundedFrame?.premises[0];
       groundedChecks = { premiseReadingCorrect: check('premiseReadingCorrect'), comparisonMatchesQuestion: check('comparisonMatchesQuestion'),
-        conclusionFaithful: check('conclusionFaithful'), limitationsRespected: check('limitationsRespected') };
+        conclusionFaithful: check('conclusionFaithful'), limitationsRespected: check('limitationsRespected'),
+        ...(premise?.interpretation === 'semantic' ? { independentDurationMatches: row?.independentlyReadMinutes === premise.value.minutes } : {}) };
       if (reason === 'ACCEPTED' && (!groundedFrame || !Object.values(groundedChecks).every(v => v === true))) reason = 'GROUNDED_CONCLUSION_REJECTED';
     }
     const localLanguage = reason === 'ACCEPTED' ? input.localLanguageRejection?.(unit) : undefined;

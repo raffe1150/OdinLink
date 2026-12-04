@@ -153,8 +153,9 @@ function indicativeActionNegation(text:string,context:string):string {
   return text;
 }
 
+const MAX_NUMERICAL_TEXT_LENGTH = 20_000;
 function parse(input: string, diagnoseBound = false): { constraints: Constraint[]; unsupported: boolean } {
-  if (input.length > 20_000) {
+  if (input.length > MAX_NUMERICAL_TEXT_LENGTH) {
     const oversized = { constraints: [], unsupported: true };
     numericForms.set(oversized, 'oversized');
     return oversized;
@@ -298,11 +299,12 @@ export function temporalConstraintSignature(text: string): string | null {
     ? JSON.stringify([constraint.seconds, constraint.bound, constraint.side]) : null;
 }
 
-/** Number of duration expressions the shared grammar reads in a text (null when the text holds an unsupported numerical form). Additive,
- * read-only view of the same parser; used by grounded-reasoning-v1 to tell competing durations from unrelated numbers such as a time of day. */
-export function durationExpressionCount(text: string): number | null {
+/** Count recognized durations. A provisional semantic reading can defer unrecognized comparative wording to the verifier.
+ * Recognized competing durations and the input length bound still apply. */
+export function durationExpressionCount(text: string, options?: { provisionalSemantic: boolean }): number | null {
+  if (text.length > MAX_NUMERICAL_TEXT_LENGTH) return null;
   const { constraints, unsupported } = parse(text);
-  return unsupported ? null : constraints.length;
+  return unsupported && !options?.provisionalSemantic ? null : constraints.length;
 }
 export function literalDurationSeconds(text: string): number | null {
   const { constraints, unsupported } = parse(text);

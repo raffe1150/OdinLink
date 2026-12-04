@@ -15,7 +15,7 @@ import { formatRetrievedBusinessKnowledge, type KnowledgeFormattingFailure } fro
 import {hierarchicalSearchEnabled} from './src/knowledge/hierarchical-search';
 import { installConfiguredKnowledgeBudgetOwner, refreshConfiguredKnowledgeBudgetOwner, knowledgeBudgetOwnerRefreshMs } from './src/ai/durable-knowledge-budget-owner';
 import { accuracyFirstEnabled, ACCURACY_FIRST_POLICY, accuracyFirstExtractionAllowance, continuityTestPlanningAllowance, durableExtendedExtractionAllowance, durableStageCapMs, nativeKnowledgeTiming, runAccuracyFirstNative, abortKnowledgeWork, runDetachedKnowledgeShadow } from './src/ai/knowledge-timing-policy';
-import { directServiceInformationPlan, hasConfiguredServiceAttributeAuthority } from './src/ai/direct-service-planning';
+import { directServiceInformationPlan, hasConfiguredServiceAttributeAuthority, matchConfiguredServiceRequest } from './src/ai/direct-service-planning';
 import { groundedReasoningEnabled, premiseDerivable } from './src/ai/grounded-reasoning';
 import { bindConfiguredSemantic, boundConfiguredServicePlan, configuredSemanticCarriageEnabled, configuredSemanticShapeValid, sealConfiguredSemantic,
   validateConfiguredSemantic, type BoundConfiguredRequest } from './src/ai/configured-service-semantics';
@@ -5679,7 +5679,8 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   if (!routed || routed.outcome === 'skipped') return null;
-  return { text: routedText, decision: routed.applied, currentLanguage: routed.currentLanguage };
+  return { text: routedText, decision: routed.applied, currentLanguage: routed.currentLanguage,
+    routingUnavailable: routing.mode !== 'shadow' && routed.outcome === 'unavailable' };
 }
 
 const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean}>();
@@ -5870,7 +5871,8 @@ function directConfiguredServicePlan(question:string,businessConfig:any,referenc
   // One configured-service request contract for every durable consumer (entry, planning, catalog evidence capture, model profile): a
   // request already bound from the task's validated semantic contract is the same request as a literal match, for exactly that text.
   const bound = knowledgeTurnScope.getStore()?.configuredRequest;
-  return bound && !bound.request.otherNeeds && bound.question === String(question || '').trim() ? boundConfiguredServicePlan(bound.question) : null;
+  if (bound && !bound.request.otherNeeds && bound.question === String(question || '').trim()) return boundConfiguredServicePlan(bound.question);
+  return configuredRoutingFallbackProposal(question, businessConfig) ? boundConfiguredServicePlan(question.trim()) : null;
 }
 function directConfiguredMixedPlan(question:string,businessConfig:any,referenceRequired=false) {
   return directMixedSourceInformationPlan(question,Number(getBusinessIdFromConfig(businessConfig)),businessConfig?.services,referenceRequired);
@@ -5878,6 +5880,7 @@ function directConfiguredMixedPlan(question:string,businessConfig:any,referenceR
 // Semantic routing (default OFF). Applies only to the exact turn text it classified.
 type SemanticRouteState = { text: string; decision: RouteDecision | null; native?: boolean;
   currentLanguage?: string;
+  routingUnavailable?: boolean;
   /** Clause-level semantic overrides for a semantically split mixed turn (information span -> admit; booking span -> deny). */
   clauses?: Map<string, 'admit' | 'deny'>;
   /** Set only while the Booking Engine processes a semantic FRAGMENT (the booking span of a split mixed turn). A fragment is a routing
@@ -5959,11 +5962,19 @@ function semanticInformationProposal(question: string) {
   const route = semanticRouteScope.getStore(), d = route?.decision;
   return d?.lane === 'knowledge' && d.information && route!.text === normalizeConversationText(question) ? d.information : undefined;
 }
+/** On a failed route, a whole-turn catalog match can carry only the explicitly requested configured attributes. */
+function configuredRoutingFallbackProposal(question: string, businessConfig: any) {
+  const route = semanticRouteScope.getStore();
+  if (!route?.routingUnavailable || route.text !== normalizeConversationText(question) || !configuredSemanticCarriageEnabled()) return undefined;
+  const match = matchConfiguredServiceRequest(question, Number(getBusinessIdFromConfig(businessConfig)), businessConfig?.services, true);
+  if (match?.outcome !== 'matched') return undefined;
+  return { serviceMention: String(match.service.name), attributes: match.attributes, otherNeeds: false };
+}
 /** Bind and seal the durable configured-service semantic contract for this attachment (carriage switch on only). Any binding refusal
  * simply omits the field: the task then behaves exactly as before. */
 function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, input: KnowledgeInput, businessConfig: any) {
   if (!configuredSemanticCarriageEnabled()) return undefined;
-  const proposal = semanticInformationProposal(input.question);
+  const proposal = semanticInformationProposal(input.question) ?? configuredRoutingFallbackProposal(input.question, businessConfig);
   if (!proposal) return undefined;
   const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services, { premises: groundedReasoningEnabled() });
   runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'bind', businessId: admission.scope.businessId,
@@ -19181,10 +19192,11 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
   const spendKey = inbound ? routingSpendKey({ businessId: businessIdForSpend, channel: params.platformName, account: inbound.account, eventId: inbound.eventId }) : undefined;
   const routed = await routing.route({ businessId: Number(getBusinessIdFromConfig(params.businessConfig)), channel: params.platformName, ...(spendKey ? { spendKey } : {}),
     conversationId: String(params.recipientUserId || ''), turnKey: `${params.customerMessageAt || ''}|${crypto.createHash('sha256').update(routedText).digest('hex')}`,
-    message: routedText, context: { activeBooking: active }, conversation: semanticRoutingConversation(params.sessionId, pending, params.history),
+    message: routedText, signal: nativeKnowledgeTiming()?.signal, context: { activeBooking: active }, conversation: semanticRoutingConversation(params.sessionId, pending, params.history),
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, params.businessConfig), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
-  return semanticRouteScope.run({ text: routedText, decision: routed?.applied ?? null }, () => executeLiteralTurn(params));
+  return semanticRouteScope.run({ text: routedText, decision: routed?.applied ?? null,
+    routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable' }, () => executeLiteralTurn(params));
 }
 
 async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<SharedTurnExecutionResult> {

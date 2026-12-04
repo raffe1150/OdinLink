@@ -85,7 +85,9 @@ function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'r
     const apiKey = env.OPENAI_API_KEY;
     if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error(`${name}_credential_missing`);
     signal.throwIfAborted();
-    const timeout = name === 'reference' ? referenceTransportTimeout(deadlineAt, deps.now ?? Date.now) : routingTimeoutMs!;
+    const timeout = name === 'reference' ? referenceTransportTimeout(deadlineAt, deps.now ?? Date.now)
+      : deadlineAt === undefined ? routingTimeoutMs! : Math.min(routingTimeoutMs!, deadlineAt - Date.now());
+    if (timeout <= 0) throw new Error(`${name}_transport_deadline`);
     const client = deps.createClient(Object.freeze({ apiKey, baseURL: MANAGED_OPENAI_BASE_URL, maxRetries: 0 as const }));
     const { data, response } = await client.responses.create(body, { signal, timeout, maxRetries: 0,
       headers: { 'OpenAI-Project': projectId } }).withResponse();

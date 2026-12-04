@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { ROUTING_MODEL, ROUTING_MONEY, routingRequestBody, createAccountedRoutingClassifier, createRoutingResponsesTransport, routingCostNanoUsd, routingMaximumNanoUsd, routingReservationKey } from './money';
-import { RoutingBudgetRefused } from './runtime';
+import { RoutingBudgetRefused, SemanticRoutingRuntime, readSemanticRoutingConfig } from './runtime';
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
 const input = { message: 'Måste jag komma tidigt?', history: [], booking: null, conversationLanguage: null, pendingClarification: null };
@@ -54,6 +54,99 @@ test('success: reserve → one dispatch → exact settlement; body is store:fals
   assert.equal(bodies[0].text.format.name, 'odinlink_semantic_routing_v2');
   assert.equal([...m.rows.values()][0].cost, 900 * 2000 + 70 * 10000);
 });
+function gate<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function timedRouting(t: import('node:test').TestContext, signal?: AbortSignal) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 });
+  const m = authority(), dispatched = gate<void>(), provider = gate<ReturnType<typeof okResponse>>();
+  const settling = gate<void>(), finish = gate<boolean>(), unknown = gate<void>();
+  let sends = 0;
+  let settlementSignal: AbortSignal | undefined;
+  const classifier = createAccountedRoutingClassifier({
+    authority: () => ({ ...m.a, async transition(command, payload, signal) {
+      if (command === 'settle') {
+        settlementSignal = signal;
+        settling.resolve();
+        if (!await finish.promise) return { settled: false };
+      }
+      const result = await m.a.transition(command, payload);
+      if (command === 'unknown') unknown.resolve();
+      return result;
+    } }),
+    transport: async (_body, _signal, _project, deadlineAt) => {
+      assert.equal(deadlineAt, 106_000);
+      sends++;
+      dispatched.resolve();
+      return provider.promise;
+    },
+  });
+  const config = readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '3',
+    ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: '3:telegram:c1' });
+  const runtime = new SemanticRoutingRuntime({ config, classifier });
+  const turn = { businessId: 3, channel: 'telegram', conversationId: 'c1', turnKey: 'timed', spendKey: identity.requestKey,
+    message: input.message, context: { activeBooking: null }, legacy: { knowledgeAdmitted: false, explicitAction: false }, signal };
+  const result = runtime.route(turn);
+  return { ...m, runtime, turn, result, dispatched, provider, settling, finish, unknown,
+    get sends() { return sends; }, get settlementSignal() { return settlementSignal; } };
+}
+
+test('timely receipt survives the transport cutoff and only applies after confirmed settlement and decode', async t => {
+  const f = timedRouting(t);
+  let applied = false;
+  void f.result.then(() => { applied = true; });
+  await f.dispatched.promise;
+  t.mock.timers.tick(5_999);
+  f.provider.resolve(okResponse());
+  await f.settling.promise;
+  t.mock.timers.tick(1_499);
+  assert.equal(f.settlementSignal?.aborted, false);
+  assert.equal(applied, false);
+  assert.equal(f.runtime.route(f.turn), f.result);
+  f.finish.resolve(true);
+  assert.equal((await f.result).applied?.lane, 'knowledge');
+  assert.equal(f.sends, 1);
+  assert.deepEqual(f.log, ['reserve', 'settle']);
+});
+
+test('transport timeout keeps the hold unknown and discards a late provider response', async t => {
+  const f = timedRouting(t);
+  await f.dispatched.promise;
+  t.mock.timers.tick(6_000);
+  f.provider.resolve(okResponse());
+  await f.unknown.promise;
+  assert.equal((await f.result).decision?.reason, 'unavailable:timeout');
+  assert.deepEqual(f.log, ['reserve', 'unknown']);
+  assert.equal([...f.rows.values()][0].state, 'unknown');
+  assert.equal(f.sends, 1);
+});
+
+for (const reason of ['completion timeout', 'cancellation', 'settlement refused', 'invalid semantics'] as const) {
+  test(`routing fails closed after receipt on ${reason}`, async t => {
+    const cancellation = new AbortController();
+    const f = timedRouting(t, cancellation.signal);
+    await f.dispatched.promise;
+    t.mock.timers.tick(5_900);
+    const response = okResponse();
+    if (reason === 'invalid semantics') response.json.output[0].content[0].text = '{}';
+    f.provider.resolve(response);
+    await f.settling.promise;
+    if (reason === 'completion timeout') t.mock.timers.tick(1_600);
+    else if (reason === 'cancellation') cancellation.abort();
+    else f.finish.resolve(reason !== 'settlement refused');
+    const result = await f.result;
+    assert.equal(result.applied, null);
+    assert.equal(result.decision?.reason, reason === 'invalid semantics' ? 'unavailable:invalid' :
+      reason === 'settlement refused' ? 'unavailable:provider_error' : 'unavailable:timeout');
+    if (reason !== 'invalid semantics') await f.unknown.promise;
+    assert.equal([...f.rows.values()][0].state, reason === 'invalid semantics' ? 'settled' : 'unknown');
+    assert.equal(f.sends, 1);
+  });
+}
+
 test('duplicate dispatch prevented: the same request identity cannot reserve twice', async () => {
   const m = authority(); let sends = 0;
   const c = createAccountedRoutingClassifier({ body: solBody, authority: () => m.a, transport: async () => { sends++; return okResponse(); } });

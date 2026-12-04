@@ -4,6 +4,7 @@
  * no retries; verify the provider project; settle the exact receipt; retain unknown exposure after any uncertain outcome.
  */
 import { createHash } from 'node:crypto';
+import { abortKnowledgeWork } from '../../knowledge-timing-policy';
 import { ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
   routingWireSchema, type RoutingContractVersion } from './contract';
 import { ROUTING_SYSTEM_INSTRUCTION, RoutingBudgetRefused, type AccountedRoutingClassifier, type RoutingClassifierInput, type RoutingDispatchIdentity } from './runtime';
@@ -29,7 +30,7 @@ export type RoutingMoneyAuthority = Readonly<{
   transition(command: 'reserve' | 'settle' | 'unknown', payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
 }>;
 /** projectId: the provider project of the SAME authority that made the reservation (never read from elsewhere at dispatch time). */
-export type RoutingTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string) => Promise<Readonly<{ status: number; json: any }>>;
+export type RoutingTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string, deadlineAt?: number) => Promise<Readonly<{ status: number; json: any }>>;
 
 export function routingRequestBody(input: RoutingClassifierInput, version: RoutingContractVersion = routingContractVersion()): Record<string, unknown> {
   const v3 = version === ROUTING_UNDERSTANDING_VERSION_V3, v4 = version === ROUTING_UNDERSTANDING_VERSION_V4;
@@ -55,7 +56,7 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
   body?: (input: RoutingClassifierInput) => Record<string, unknown> }>):
   AccountedRoutingClassifier {
   return {
-    async classify(input, identity: RoutingDispatchIdentity, signal) {
+    async classify(input, identity: RoutingDispatchIdentity, signal, completion) {
       const body = (deps.body ?? routingRequestBody)(input);
       // The prepared money stage prices ROUTING_MONEY.model only. A body for any other model (today: Sol) is refused before any hold.
       if (body.model !== ROUTING_MONEY.model) throw new RoutingBudgetRefused('routing_money_stage_not_prepared_for_model');
@@ -76,12 +77,17 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
         throw new RoutingBudgetRefused('routing_request_budget');
       signal.throwIfAborted();
       let hold: any;
-      try { hold = await owner.transition('reserve', { quote }, signal); }
+      try { hold = await abortKnowledgeWork(owner.transition('reserve', { quote }, signal), signal); }
       catch { await owner.transition('unknown', { id: null, quote }).catch(() => undefined); throw new RoutingBudgetRefused('routing_reserve_uncertain'); }
       if (!hold || typeof hold.id !== 'string' && typeof hold.id !== 'number' || hold.denied) throw new RoutingBudgetRefused('routing_money_denied');
       const id = String(hold.id);
       let response: Readonly<{ status: number; json: any }>;
-      try { response = await deps.transport(body, signal, owner.providerProjectId); }
+      try {
+        signal.throwIfAborted();
+        if (completion && Date.now() >= completion.transportDeadlineAt) throw new Error('routing_transport_deadline');
+        response = await abortKnowledgeWork(deps.transport(body, signal, owner.providerProjectId, completion?.transportDeadlineAt), signal);
+        completion?.acceptReceipt();
+      }
       catch (error) { await owner.transition('unknown', { id, quote }).catch(() => undefined); throw error; } // dispatched: never release
       const j = response.json, u = j?.usage;
       const n = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : NaN);
@@ -94,7 +100,9 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
       const usage = { model: ROUTING_MONEY.model, ownerId: owner.id, ratesVersion: ROUTING_MONEY.ratesVersion, requestSha256, ...usageCore,
         estimatedNanoUsd: routingCostNanoUsd(usageCore), providerResponseId: j.id, ...(owner.providerProjectId ? { providerProjectId: owner.providerProjectId } : {}) };
       try {
-        const settled: any = await owner.transition('settle', { id, quote, usage });
+        const settlementSignal = completion?.signal ?? signal;
+        settlementSignal.throwIfAborted();
+        const settled: any = await abortKnowledgeWork(owner.transition('settle', { id, quote, usage }, settlementSignal), settlementSignal);
         if (!settled || settled.settled !== true) throw new Error('routing_settlement_unconfirmed');
       } catch (error) { await owner.transition('unknown', { id, quote }).catch(() => undefined); throw error; }
       if (j.status !== 'completed') throw new Error('routing_provider_incomplete');

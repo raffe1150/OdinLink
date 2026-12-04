@@ -27,18 +27,27 @@ const cases = {
 type Lang = keyof typeof cases;
 
 async function execute(t: any, channel: 'telegram' | 'whatsapp' | 'instagram' | 'messenger', language: Lang, o: { grounded?: boolean; premises?: boolean;
-  tamper?: (semantic: any) => any; checks?: boolean } = {}) {
+  tamper?: (semantic: any) => any; checks?: boolean; factualOnly?: boolean; semanticReadback?: number | null } = {}) {
   const saved = process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING;
   process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING = o.grounded === false ? 'false' : 'true';
   t.after(() => { if (saved === undefined) delete process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING; else process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING = saved; });
   const logs: string[] = [];
   for (const level of ['log', 'warn', 'error'] as const) t.mock.method(console, level, () => {});
   t.mock.method(console, 'info', (label: string, payload: string) => { logs.push(`${label} ${payload}`); });
-  const { q, quote, say, fact, s } = cases[language];
+  const equality = o.semanticReadback !== undefined;
+  const serviceName = equality ? 'video for tiktok' : 'Classic Cut';
+  const catalog = equality ? [{ ...services[0], name: serviceName }, services[1]] : services;
+  const { q, quote, say, fact, s } = equality ? {
+    q: 'اگه دقیقاً یک ربع وقت داشته باشم، برای انجام سرویس video for tiktok کافیه؟',
+    quote: 'یک ربع',
+    say: 'video for tiktok دقیقاً ۱۵ دقیقه طول می‌کشد، یعنی همان ۱۵ دقیقه که وقت دارید و بدون زمان اضافه.',
+    fact: 'video for tiktok ۱۵ دقیقه طول می‌کشد.',
+    s: '۱۵ دقیقه',
+  } : cases[language];
   const scope = { businessId: 77, channel, providerAccount: 'account-' + channel, conversationId: randomUUID() }, eventId = randomUUID();
-  const input = { question: q, language, history: [] as { role: 'user' | 'assistant'; content: string }[] };
-  const bound = bindConfiguredSemantic(input, { serviceMention: 'Classic Cut', attributes: ['duration'], otherNeeds: false,
-    premise: { quote, role: 'available_time', amount: 30, unit: 'minute', comparison: 'fits_within', certainty: 'stated' } }, 77, services,
+  const input = { question: o.factualOnly ? 'How long is a Classic Cut?' : q, language, history: [] as { role: 'user' | 'assistant'; content: string }[] };
+  const bound = bindConfiguredSemantic(input, { serviceMention: serviceName, attributes: ['duration'], otherNeeds: false,
+    ...(o.factualOnly ? {} : { premise: { quote, role: 'available_time', amount: equality ? 15 : 30, unit: 'minute', comparison: 'fits_within', certainty: 'stated' } as const }) }, 77, catalog,
     { premises: o.premises !== false });
   assert.ok(bound.ok, JSON.stringify(bound));
   let semantic: any = sealConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, { businessId: 77, channel, account: scope.providerAccount,
@@ -49,17 +58,17 @@ async function execute(t: any, channel: 'telegram' | 'whatsapp' | 'instagram' | 
   const stages: string[] = [], wires: any[] = [];
   const forbidden = async () => assert.fail('No Booking or calendar effect');
   b.configure({ knowledgeSearch: async () => [], semanticKnowledgeSearch: async () => [], validateKnowledgeMatches: async (_id, m) => m,
-    knowledgeServiceCatalog: async () => services,
+    knowledgeServiceCatalog: async () => catalog,
     geminiGenerate: async (p: any) => {
       const instruction: string = p.config.systemInstruction, data = JSON.parse(p.contents[0].parts[0].text);
       if (instruction.includes('UNIT EXTRACTION')) {
         stages.push('extraction'); wires.push(data);
-        const entry = JSON.stringify(JSON.parse(data.evidence.find((e: any) => e.id === 'configured-services').text).services.find((s: any) => s.name === 'Classic Cut'));
-        const unit = (text: string, conclusionIds: string[]) => ({ facetIds: [data.facets[0].id], subject: 'Classic Cut', predicate: 'configured duration',
+        const entry = JSON.stringify(JSON.parse(data.evidence.find((e: any) => e.id === 'configured-services').text).services.find((s: any) => s.name === serviceName));
+        const unit = (text: string, conclusionIds: string[]) => ({ facetIds: [data.facets[0].id], subject: serviceName, predicate: 'configured duration',
           value: '15 minutes', modality: 'descriptive', negation: false, scope: 'configured service only', qualifiers: [], language, text,
           evidenceRefs: [{ evidenceId: 'configured-services', exactQuote: entry }], conclusionIds,
           ...(data.groundedReasoning ? { quantities: conclusionIds.length ? [{ role: 'service_duration', amount: 15, unit: 'minute', surface: s },
-            { role: 'available_time', amount: 30, unit: 'minute', surface: quote }] : [] } : {}) });
+            { role: 'available_time', amount: equality ? 15 : 30, unit: 'minute', surface: equality ? '۱۵ دقیقه' : quote }] : [] } : {}) });
         const units = data.groundedReasoning ? [unit(say, ['c1']), unit(fact, [])] : [unit(fact, [])];
         return { text: JSON.stringify({ oversized: false, units }) };
       }
@@ -74,7 +83,8 @@ async function execute(t: any, channel: 'telegram' | 'whatsapp' | 'instagram' | 
             evidenceIdsReviewed: data.evidence.map((e: any) => e.id), acceptedUnitIdsReviewed: ids,
             obligations: data.facets.flatMap((f: any) => f.obligations.map((ob: any) => ({ facetId: f.id, obligationId: ob.id, state: 'COMPLETE' }))) },
           ...(data.groundedReasoning ? { groundedChecks: [{ conclusionId: 'c1', unitId: data.units.find((u: any) => u.conclusionIds?.includes('c1'))?.id ?? 'u1',
-            premiseReadingCorrect: o.checks !== false, comparisonMatchesQuestion: true, conclusionFaithful: true, limitationsRespected: true }] } : {}) }) };
+            premiseReadingCorrect: o.checks !== false, comparisonMatchesQuestion: true, conclusionFaithful: true, limitationsRespected: true,
+            ...(equality ? { independentlyReadMinutes: o.semanticReadback } : {}) }] } : {}) }) };
       }
       assert.fail(`Unexpected model stage: ${instruction.slice(0, 80)}`);
     },
@@ -84,7 +94,7 @@ async function execute(t: any, channel: 'telegram' | 'whatsapp' | 'instagram' | 
   const task = { ...accepted.task!, publicationV2: true };
   const result = await executeDurableKnowledgeTask(task as never, { signal: new AbortController().signal, expiresAt: task.expiresAt,
     checkpoint: async () => {}, reserveModelAttempt: async () => {}, progress: () => {}, ownsLease: async () => true } as never,
-    { id: 77, businessId: 77, businessName: 'Synthetic salon', language, services }, async () => true);
+    { id: 77, businessId: 77, businessName: 'Synthetic salon', language, services: catalog }, async () => true);
   return { result: result as any, stages, wires, logs, scope };
 }
 
@@ -117,3 +127,22 @@ for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as cons
     assert.ok(!r.result || !String(r.result.text).includes(cases.fa.say), r.result?.text);
   });
 }
+
+test('the verified catalog fact survives durable execution with a configured binding and no validated premise', async t => {
+  const r = await execute(t, 'telegram', 'en', { factualOnly: true });
+  assert.deepEqual(r.stages, ['extraction', 'verification']);
+  assert.ok(r.wires.every(w => !('groundedReasoning' in w) && w.evidence.some((e: any) => e.id === 'configured-services')));
+  assert.equal(r.result?.text, cases.en.fact);
+});
+
+test('the exact Persian equality turn reaches the durable worker and publishes only on independent agreement', async t => {
+  const agreed = await execute(t, 'telegram', 'fa', { semanticReadback: 15 });
+  assert.deepEqual(agreed.stages, ['extraction', 'verification']);
+  assert.equal(agreed.wires[0].groundedReasoning.conclusions[0].relation, 'EQUAL');
+  assert.equal(agreed.wires[1].groundedReasoning.premises[0].customerWords, 'یک ربع');
+  assert.ok(agreed.result?.text.includes('بدون زمان اضافه'), agreed.result?.text);
+  const refused = await execute(t, 'telegram', 'fa', { semanticReadback: null });
+  assert.deepEqual(refused.stages, ['extraction', 'verification']);
+  assert.ok(!refused.result?.text.includes('بدون زمان اضافه'));
+  assert.ok(refused.logs.some(l => l.includes('GROUNDED_CONCLUSION_REJECTED')));
+});

@@ -7,6 +7,7 @@ import { normalizeConversationText } from '../../booking-intelligence';
 import { configureCanonicalMessageSpend } from '../../knowledge-model-policy';
 import type { KnowledgeInput } from '../../../p2/knowledge-lifecycle';
 import { validateConfiguredSemantic } from '../../configured-service-semantics';
+import { validateCustomerPremise } from '../../grounded-reasoning';
 import { withOwnerCanarySpend } from '../../owner-canary-spend';
 import { generateWithOpenAi } from '../../providers/openai';
 import { embedWithConfiguredProvider, transcribeWithConfiguredProvider } from '../../providers/router';
@@ -36,13 +37,13 @@ const quotes = { en: '30 minutes', sv: '30 minuter', de: '30 Minuten', es: '30 m
 type Lang = keyof typeof questions;
 
 let serial = 9000;
-async function nativeInbound(channel: IncidentChannel, text: string, _label: string) {
+async function nativeInbound(channel: IncidentChannel, text: string, _label: string, business = config) {
   const now = Date.now(), eventId = String(++serial);
-  if (channel === 'telegram') return boundary.telegramInbound({ update_id: eventId, message: { chat: { id: recipient }, text, date: Math.floor(now / 1000) } }, config);
+  if (channel === 'telegram') return boundary.telegramInbound({ update_id: eventId, message: { chat: { id: recipient }, text, date: Math.floor(now / 1000) } }, business);
   if (channel === 'whatsapp') return boundary.whatsappInbound({ id: eventId, from: recipient, text: { body: text }, type: 'text', timestamp: String(Math.floor(now / 1000)) },
-    { phone_number_id: '10001' }, config);
+    { phone_number_id: '10001' }, business);
   const event = { sender: { id: recipient }, recipient: { id: channel === 'instagram' ? '30001' : '40001' }, timestamp: now, message: { mid: eventId, text } };
-  return channel === 'instagram' ? boundary.instagramInbound(event, config) : boundary.messengerInbound(event, config);
+  return channel === 'instagram' ? boundary.instagramInbound(event, business) : boundary.messengerInbound(event, business);
 }
 
 function fixture(t: TestContext, language: Lang, env: Record<string, string>, proposal: unknown, override: (message: string) => object = () => ({}), ownerCanary = false) {
@@ -229,4 +230,71 @@ test('owner canary refuses unmanaged generation, embedding and transcription at 
     }), /owner_canary_unmanaged_ai/);
     await assert.rejects(transcribeWithConfiguredProvider({} as never), /owner_canary_unmanaged_ai/);
   });
+});
+
+const fallbackQuestions = {
+  en: 'How long is the Reklam?',
+  sv: 'Hur länge varar Reklam?',
+  de: 'Wie lange dauert Reklam?',
+  es: '¿Cuánto tiempo dura Reklam?',
+  fa: 'مدت Reklam چقدر است؟',
+  ar: 'ما مدة Reklam؟',
+} as const;
+
+for (const language of Object.keys(fallbackQuestions) as Lang[]) {
+  test(`Telegram/${language}: unavailable routing preserves explicit configured duration with no premise`, async t => {
+    const f = fixture(t, language, V4, proposalFor(language), () => { throw Error('offline transport failure'); }, true);
+    await nativeInbound('telegram', fallbackQuestions[language], 'routing unavailable');
+    assert.equal(f.bodies.length, 1);
+    assert.equal(f.reservations.length, 1);
+    assert.equal(f.languageCalls, 0);
+    assert.deepEqual(f.lanes, ['legacy']);
+    assert.equal(f.attached.length, 1);
+    const a = f.attached[0];
+    const validation = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, identity(a), a.input, a.input.semantic, config.services);
+    assert.ok(validation.ok, JSON.stringify(validation));
+    assert.deepEqual(a.input.semantic?.attributes, ['duration']);
+    assert.equal(a.input.semantic?.serviceId, REKLAM);
+    assert.equal(a.input.semantic?.premise, undefined);
+    assert.deepEqual(f.forbiddenCalls, []);
+  });
+}
+
+test('routing failure cannot infer a premise or select one among multiple service identities', async t => {
+  const f = fixture(t, 'en', V4, proposalFor('en'), () => { throw Error('offline transport failure'); }, true);
+  await nativeInbound('telegram', 'How long does Reklam or Golden video last?', 'ambiguous service');
+  await nativeInbound('telegram', questions.en, 'unverified premise');
+  assert.ok(f.attached.every(a => a.input.semantic === undefined));
+  assert.equal(f.bodies.length, 2);
+  assert.equal(f.languageCalls, 0);
+});
+
+const equalityQuestion = 'اگه دقیقاً یک ربع وقت داشته باشم، برای انجام سرویس video for tiktok کافیه؟';
+const equalityService = { ...config.services[1], name: 'video for tiktok', durationMinutes: 15 };
+const equalityBusiness = { ...config, services: [equalityService] };
+
+test('the original Persian equality question carries its exact implicit duration anchor for independent verification', async t => {
+  const question = equalityQuestion, service = equalityService;
+  const premise = { quote: 'یک ربع', role: 'available_time', amount: 15, unit: 'minute', comparison: 'fits_within', certainty: 'stated' };
+  const f = fixture(t, 'fa', V4, { serviceMention: service.name, attributes: ['duration'], otherNeeds: false, premise }, undefined, true);
+  await nativeInbound('telegram', question, 'equality anchor', equalityBusiness);
+  assert.deepEqual(f.lanes, ['knowledge']);
+  assert.equal(f.attached.length, 1);
+  assert.equal(f.attached[0].input.semantic?.serviceId, service.id);
+  assert.deepEqual(f.attached[0].input.semantic?.attributes, ['duration']);
+  assert.deepEqual(f.attached[0].input.semantic?.premise, premise);
+  const reading = validateCustomerPremise(question, premise, service.name);
+  assert.ok(reading.ok && reading.premise.interpretation === 'semantic');
+  assert.equal(f.bodies.length, 1);
+  assert.equal(f.languageCalls, 0);
+});
+
+test('without a routing result the exact Persian question cannot acquire a guessed attribute or premise', async t => {
+  const f = fixture(t, 'fa', V4, proposalFor('fa'), () => { throw Error('offline transport failure'); }, true);
+  await nativeInbound('telegram', equalityQuestion, 'no independent attribute', equalityBusiness);
+  assert.deepEqual(f.lanes, ['legacy']);
+  assert.ok(f.attached.every(a => a.input.semantic === undefined));
+  assert.equal(f.bodies.length, 1);
+  assert.equal(f.languageCalls, 0);
+  assert.deepEqual(f.forbiddenCalls, []);
 });
