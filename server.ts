@@ -28,7 +28,7 @@ import { serviceSelectionClarification } from './src/ai/knowledge-answer-present
 import { createCancellationEvidenceBridge } from './src/ai/configured-cancellation-evidence';
 import { cancellationRecoveryEligible, isDocumentaryLatenessPolicyQuestion, readOnlyCancellationProposalRequest } from './src/ai/cancellation-answer-recovery';
 import { selectCanonicalConfigurationProducer } from './src/ai/canonical-configuration-propositions';
-import { isArrivalInformationQuestion,isConditionalArrivalInformationQuestion,isPassiveCancellationPolicyQuestion } from './src/ai/information-request-contract';
+import { hasConditionalWording,isArrivalInformationQuestion,isConditionalArrivalInformationQuestion,isPassiveCancellationPolicyQuestion } from './src/ai/information-request-contract';
 import { compactKnowledgeVerifierInput } from './src/ai/knowledge-verifier-input';
 import { hasForeignAddressPreposition } from './src/ai/knowledge-prose-language';
 import { detectGrammaticalLatinLanguage, hasSharedGermanSwedishLexeme, resolveSharedGermanSwedishLexeme, scoreGrammaticalLatinLanguage, germanSwedishDuEvidence, unicodeWordPattern } from './src/ai/latin-language-markers';
@@ -233,7 +233,7 @@ import {
   selectTelegramDeliveryMode,
   type TelegramReplyPreference,
 } from "./src/ai/channel-reliability";
-import { applyNormalizedRequestToPending, availabilityFieldsFromConstraint, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
+import { applyNormalizedRequestToPending, availabilityFieldsFromConstraint, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
 import {
@@ -5670,7 +5670,8 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     ? `tg:${businessId}:${telegramTokenFingerprint(String(config?.telegramToken || ''))}:${event.recipient}`
     : getScopedChannelSessionId(channel, event.recipient, config, event.account);
   let pending: any;
-  try { pending = await loadPendingBooking(sessionId, channel, config, { throwOnReadFailure: true }); } catch { return null; }
+  try { pending = await loadPendingBooking(sessionId, channel, config, { throwOnReadFailure: true }); }
+  catch { return { text: routedText, decision: null, legacyBookingFallback: routing.mode !== 'shadow' }; }
   const phase = pending ? getBookingPhase(pending) : null;
   const active = phase && !['idle', 'completed'].includes(phase) ? { phase, awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null;
   const spendKey = routingSpendKey({ businessId, channel, account: String(event.account || ''), eventId: String(event.eventId || '') });
@@ -5678,9 +5679,10 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     message: routedText, context: { activeBooking: active }, conversation: semanticRoutingConversation(sessionId, pending, chatSessions[sessionId]),
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
-  if (!routed || routed.outcome === 'skipped') return null;
-  return { text: routedText, decision: routed.applied, currentLanguage: routed.currentLanguage,
-    routingUnavailable: routing.mode !== 'shadow' && routed.outcome === 'unavailable' };
+  if (routed?.outcome === 'skipped') return null;
+  return { text: routedText, decision: routed?.applied ?? null, currentLanguage: routed?.currentLanguage,
+    routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
+    legacyBookingFallback: routing.mode !== 'shadow' && (!routed || routed.decision?.lane === 'legacy') };
 }
 
 const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean}>();
@@ -5881,6 +5883,7 @@ function directConfiguredMixedPlan(question:string,businessConfig:any,referenceR
 type SemanticRouteState = { text: string; decision: RouteDecision | null; native?: boolean;
   currentLanguage?: string;
   routingUnavailable?: boolean;
+  legacyBookingFallback?: boolean;
   /** Clause-level semantic overrides for a semantically split mixed turn (information span -> admit; booking span -> deny). */
   clauses?: Map<string, 'admit' | 'deny'>;
   /** Set only while the Booking Engine processes a semantic FRAGMENT (the booking span of a split mixed turn). A fragment is a routing
@@ -16391,6 +16394,18 @@ function formatAmbiguousBookingIntentClarification(language: string): string {
   return "Do you mean a new booking, rescheduling, cancellation, or checking an existing booking?";
 }
 
+function formatLegacyBookingIntentClarification(language: string, availability: boolean): string {
+  const replies: Record<string, readonly [string, string]> = {
+    en: ["Are you asking about the service, checking available times, or asking me to book?", "Could you confirm the service and the date you want me to check for availability?"],
+    sv: ["Vill du veta mer om tjänsten, se lediga tider eller boka?", "Kan du bekräfta vilken tjänst och vilket datum du vill se lediga tider för?"],
+    de: ["Möchten Sie etwas über die Leistung wissen, freie Termine prüfen oder buchen?", "Für welche Leistung und welches Datum soll ich freie Termine prüfen?"],
+    es: ["¿Quieres información sobre el servicio, consultar horarios disponibles o reservar?", "¿Puedes confirmar para qué servicio y fecha quieres consultar la disponibilidad?"],
+    fa: ["دربارهٔ خدمت سؤال دارید، می‌خواهید زمان‌های خالی را بررسی کنید یا می‌خواهید رزرو کنید؟", "لطفاً بگویید برای کدام خدمت و چه تاریخی می‌خواهید زمان‌های خالی را بررسی کنم."],
+    ar: ["هل تريد معلومات عن الخدمة، أم الاستفسار عن المواعيد المتاحة، أم إجراء حجز؟", "هل يمكنك تأكيد الخدمة والتاريخ اللذين تريد الاستفسار عن توفرهما؟"],
+  };
+  return (replies[language] || replies.en)[availability ? 1 : 0];
+}
+
 function fallbackSelectedSlotConfirmationPrompt(language: string): string {
   if (language === "sv") return "Vill du att jag bokar den valda tiden?";
   if (language === "de") return "Soll ich die ausgewählte Zeit für Sie buchen?";
@@ -19196,7 +19211,10 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, params.businessConfig), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   return semanticRouteScope.run({ text: routedText, decision: routed?.applied ?? null,
-    routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable' }, () => executeLiteralTurn(params));
+    routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
+    legacyBookingFallback: routing.mode !== 'shadow' && (!routed
+      ? routing.eligible({ businessId: businessIdForSpend, channel: params.platformName, conversationId: String(params.recipientUserId || '') })
+      : routed.decision?.lane === 'legacy') }, () => executeLiteralTurn(params));
 }
 
 async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<SharedTurnExecutionResult> {
@@ -19239,7 +19257,7 @@ async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<S
     // delivered only on the provider's acknowledgement. The knowledge reply follows as its own message.
     const fragment = Boolean(semanticParts && routeState);
     if (fragment) routeState!.fragmentClause = true;
-    try { handled = await handleUnifiedBookingEngineTurn({ ...params, text: clause.text, history }); }
+    try { handled = await handleUnifiedBookingEngineTurn({ ...params, text: clause.text, history }, routeState?.legacyBookingFallback ? text : undefined); }
     finally { if (fragment) routeState!.fragmentClause = false; }
     if (preparation.kind === 'mixed' && clause.kind === 'action' && !handled) {
       const reply = mixedActionClarificationReply(getConversationLanguage(params.sessionId, clause.text, params.businessConfig));
@@ -19258,7 +19276,7 @@ async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<S
     : { kind: 'continue_conversation', preparation };
 }
 
-async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams): Promise<boolean> {
+async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams, legacyFallbackTurn?: string): Promise<boolean> {
   const {
     sessionId,
     platformName,
@@ -19645,6 +19663,33 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     return false;
   }
 
+  // Legacy classification can suggest an intent. Only the current customer's
+  // explicit, unconditional action can open a fresh booking after routing falls back.
+  // Read-only information above and tenant-bound continuations keep their own paths.
+  let legacyFreshBookingAuthorized = false;
+  if (legacyFallbackTurn && !pending) {
+    const intent = detectNormalizedIntent(text);
+    const availability = explicitAvailabilityRequest || isReadOnlyAvailabilityInquiry(legacyFallbackTurn);
+    const existingOperation = isExistingAppointmentLookupIntent(text) || isRescheduleIntent(text) || isCancellationIntent(text) ||
+      (intent !== "new_booking" && Boolean(getRescheduleContext(sessionId) || getCancellationContext(sessionId) || getAppointmentLookupContext(sessionId)));
+    const unquotedText = text.replace(/"[^"]*"|“[^”]*”|«[^»]*»|‘[^’]*’|(?<![\p{L}\p{N}])'[^']*'(?![\p{L}\p{N}])/gu, " ");
+    legacyFreshBookingAuthorized = !existingOperation && !availability && !hasConditionalWording(legacyFallbackTurn) &&
+      (isNewBookingOperationChoice(text) || isExplicitBusinessActionRequest(unquotedText) && !currentInformationQuestion);
+    if (!existingOperation && !legacyFreshBookingAuthorized) {
+      const language = getConversationLanguage(sessionId, text, businessConfig);
+      const reply = isGreetingOnlyText(text) ? formatGreetingDuringActiveBooking(language) : formatLegacyBookingIntentClarification(language, availability);
+      nonMutatingSupportTurns[sessionId] = Date.now();
+      if (await send(reply) !== false) {
+        appendLocalHistory(sessionId, text, reply);
+        try {
+          await postProcessMessage(recipientUserId, postProcessPlatform, text, reply,
+            businessConfig?.telegramToken, businessConfig?.apiKey, getBusinessIdFromConfig(businessConfig));
+        } catch { console.error("[BookingPostProcess]", { channel: platformName, stage: "legacy_intent_clarification", success: false }); }
+      }
+      return true;
+    }
+  }
+
   emitBookingLanguageTrace({
     stage: "pending_loaded",
     sessionId,
@@ -19773,11 +19818,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     activeLanguage: normalizationActiveLanguage as any, timezone: String(businessConfig?.timezone || "Europe/Stockholm"),
     ...(params.now === undefined ? {} : { now: params.now })
   }, structuredUnderstandingShadowOptions);
-  // Sol's structured new-booking intent for this exact text enters the booking flow when deterministic understanding found no booking
-  // intent (e.g. "Könnten Sie mich für Montagvormittag eintragen?"). It never overrides a deterministic booking-family intent, and the
-  // flow below keeps state, availability checks, explicit confirmation and mutation safeguards.
+  // An affirmative current-turn booking request may enter the booking flow when the legacy classifier missed it.
+  // Existing booking-family intents, authority checks and confirmation requirements still own the operation.
   const semanticBookingIntent = semanticBookingRequest(text);
-  if (semanticBookingIntent?.intent === "new_booking" && ["general_question", "unknown", "clarification"].includes(normalizedRequest.intent)) {
+  if ((semanticBookingIntent?.intent === "new_booking" || legacyFreshBookingAuthorized) &&
+    ["general_question", "unknown", "clarification"].includes(normalizedRequest.intent)) {
     normalizedRequest = { ...normalizedRequest, intent: "new_booking" };
   }
   let controlledUnderstandingCandidates: ControlledUnderstandingCandidates = Object.freeze({});

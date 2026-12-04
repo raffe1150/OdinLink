@@ -255,6 +255,13 @@ function isPreBookingInformationalQuestion(text: string): boolean {
   );
 }
 
+/** The explicit label offered by booking-intent clarification. It carries no appointment confirmation. */
+export function isNewBookingOperationChoice(text: string): boolean {
+  const operationChoice = normalizeConversationText(text).toLowerCase().replace(/[\u064B-\u065F\u0670]/gu, '')
+    .replace(/[.!،؛]+$/u, '').trim();
+  return /^(?:(?:en )?ny bokning|(?:a )?new booking|(?:eine )?neue buchung|(?:una )?nueva reserva|رزرو جدید|حجز(?:ا)? جديد(?:ا)?)$/u.test(operationChoice);
+}
+
 export function detectNormalizedIntent(text: string): NormalizedIntent {
   const raw = normalizeConversationText(withoutNegatedBookingClauses(text)).toLowerCase();
   if (!raw) return hasBookingInterruption(text) ? 'general_question' : 'unknown';
@@ -279,10 +286,7 @@ export function detectNormalizedIntent(text: string): NormalizedIntent {
   if (/\b(?:termin|buchung)\b.{0,50}\b(?:ändern|andern|verschieben|umbuchen)\b|\b(?:ändern|andern|verschieben|umbuchen)\b.{0,50}\b(?:termin|buchung)\b|\b(?:cambiar|mover|reprogramar)\b.{0,40}\b(?:cita|reserva)\b/iu.test(raw) ||
       /(?:وقت|رزرو).{0,30}(?:تغییر|عوض)|(?:تغيير|تعديل|نقل).{0,30}(?:موعد|حجز)/u.test(raw)) return 'reschedule';
 
-  // Exact operation labels offered by the clarification prompt are actionable
-  // intent choices, not confirmation or permission to mutate an appointment.
-  const operationChoice = raw.replace(/[\u064B-\u065F\u0670]/gu, '').replace(/[.!،؛]+$/u, '').trim();
-  if (/^(?:(?:en )?ny bokning|(?:a )?new booking|(?:eine )?neue buchung|(?:una )?nueva reserva|رزرو جدید|حجز(?:ا)? جديد(?:ا)?)$/u.test(operationChoice)) return 'new_booking';
+  if (isNewBookingOperationChoice(raw)) return 'new_booking';
 
   const germanBookingAction =
     /\bich\s+(?:möchte|moechte|will)\b.{0,120}\b(?:buchen|reservieren)\b/iu.test(raw) ||

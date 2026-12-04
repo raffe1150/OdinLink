@@ -21,13 +21,18 @@ export function isArrivalInformationQuestion(text: string): boolean {
   return !feeOrNotice && (late && arrival || !recordLookup && hasAppointmentReference(text) && consequence && (late || relative));
 }
 
+/** An existing conditional-language signal. A condition alone never authorizes an action. */
+export function hasConditionalWording(text: string): boolean {
+  return /\b(?:if|om|wenn|falls|si)\b|اگر|إذا|اذا/iu.test(text);
+}
+
 /** Future/passive automatic-cancellation questions describe policy, not a
  * request to execute cancellation. Recognize the speech act only; no threshold,
  * booking identity or policy answer is inferred. Past/completed status wording
  * and independent operation clauses retain their existing routing. */
 export function isPassiveCancellationPolicyQuestion(text: string): boolean {
   const automatic = /automatic\p{L}*|automatisk\p{L}*|automatisch\p{L}*|automátic\p{L}*|خودکار|تلقائي/iu.test(text);
-  const conditionalDelay = /\b(?:if|om|wenn|falls|si)\b|اگر|إذا|اذا/iu.test(text) &&
+  const conditionalDelay = hasConditionalWording(text) &&
     /\b(?:late|delay\p{L}*|sen|sent|försen\p{L}*|spät|verspät\p{L}*|tarde|retras\p{L}*)\b|دیر|تأخیر|تاخیر|تأخر|تأخير/iu.test(text);
   if (!automatic && !conditionalDelay) return false;
   return [

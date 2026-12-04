@@ -2,8 +2,8 @@
  * bind -> seal -> durable attachment). SCRIPTED routing output and mocked transport/accounting; no provider, network or database. */
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { incidentChannels, incidentConfig, incidentFlags, interceptedIncidentSend, type IncidentChannel } from '../../../../tests/helpers/p0-incident-knowledge';
-import { normalizeConversationText } from '../../booking-intelligence';
+import { incidentChannels, incidentConfig, incidentFlags, incidentSession, interceptedIncidentSend, type IncidentChannel } from '../../../../tests/helpers/p0-incident-knowledge';
+import { detectNormalizedIntent, normalizeConversationText } from '../../booking-intelligence';
 import { configureCanonicalMessageSpend } from '../../knowledge-model-policy';
 import type { KnowledgeInput } from '../../../p2/knowledge-lifecycle';
 import { validateConfiguredSemantic } from '../../configured-service-semantics';
@@ -46,7 +46,8 @@ async function nativeInbound(channel: IncidentChannel, text: string, _label: str
   return channel === 'instagram' ? boundary.instagramInbound(event, business) : boundary.messengerInbound(event, business);
 }
 
-function fixture(t: TestContext, language: Lang, env: Record<string, string>, proposal: unknown, override: (message: string) => object = () => ({}), ownerCanary = false) {
+function fixture(t: TestContext, language: Lang, env: Record<string, string>, proposal: unknown,
+  override: (message: string, signal: AbortSignal) => object | Promise<object> = () => ({}), ownerCanary = false, timeoutMs?: number) {
   const saved = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
   Object.assign(process.env, env);
   boundary.reset();
@@ -54,7 +55,7 @@ function fixture(t: TestContext, language: Lang, env: Record<string, string>, pr
   t.after(() => { boundary.reset(); configureCanonicalMessageSpend(null);
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
   const attached: { scope: any; eventId: string; input: KnowledgeInput }[] = [], sends: string[] = [], bodies: Record<string, unknown>[] = [];
-  const reservations: number[] = [], forbiddenCalls: string[] = [], lanes: string[] = [];
+  const reservations: number[] = [], forbiddenCalls: string[] = [], lanes: string[] = [], reasons: string[] = [], transitions: string[] = [];
   t.mock.method(globalThis, 'fetch', async (input: string, opts: RequestInit) => {
     sends.push(interceptedIncidentSend(input, opts));
     return Response.json({ ok: true, result: { message_id: 1 }, message_id: 'm', messages: [{ id: 'wamid.x' }] });
@@ -75,23 +76,24 @@ function fixture(t: TestContext, language: Lang, env: Record<string, string>, pr
     semanticRoutingRuntime: new SemanticRoutingRuntime({
       config: readSemanticRoutingConfig(ownerCanary
         ? { ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(config.id),
-            ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${config.id}:telegram:${recipient}` }
+            ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${config.id}:telegram:${recipient}`, ODINLINK_SEMANTIC_ROUTING_TIMEOUT_MS: String(timeoutMs ?? 6000) }
         : { ODINLINK_SEMANTIC_ROUTING_MODE: 'active', ODINLINK_BRAIN_V2_TENANT_AUTHORITY: 'ai-money-entitlements' }),
-      tenantAuthorized: id => id === config.id, observe: o => lanes.push(String(o.lane)),
+      tenantAuthorized: id => id === config.id, observe: o => { lanes.push(o.lane); reasons.push(o.reason); },
       classifier: createAccountedRoutingClassifier({
         authority: id => id === config.id ? { id: 'owner', approvalReference: 'test', providerProjectId: 'proj_test', maximumRequestNanoUsd: 100_000_000,
           maximumTurnNanoUsd: 900_000_000, transition: async (command, payload) => {
+            transitions.push(command);
             if (command === 'reserve') { reservations.push(Number((payload.quote as any).maximumNanoUsd)); return { id: 'hold' }; }
             return { settled: true };
           } } : undefined,
-        transport: async body => {
+        transport: async (body, signal) => {
           bodies.push(body);
           const input: RoutingClassifierInput = JSON.parse(String(body.input));
           const v3 = /odinlink_semantic_routing_v[34]$/u.test((body as any).text.format.name);
           const output = { primaryIntent: 'business_information', secondaryIntents: [], confidence: 0.98, requestsMutation: false, asksInformation: true,
             confirmation: 'none', continuesActiveBooking: false, language, resolvedQuestion: input.message, referencesResolved: false, languageSwitch: false,
             mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, bookingRequest: { serviceMention: '', affirmative: false },
-            evidence: [{ quote: input.message.slice(0, 180), intent: 'business_information' }], ...(v3 ? { informationRequest: proposal } : {}), ...override(input.message) };
+            evidence: [{ quote: input.message.slice(0, 180), intent: 'business_information' }], ...(v3 ? { informationRequest: proposal } : {}), ...await override(input.message, signal) };
           return { status: 200, json: { id: 'resp_test', status: 'completed', usage: { input_tokens: 400, output_tokens: 120 },
             output: [{ content: [{ type: 'output_text', text: JSON.stringify(output) }] }] } };
         },
@@ -104,7 +106,7 @@ function fixture(t: TestContext, language: Lang, env: Record<string, string>, pr
       cancelAppointment: forbidden, updateAppointment: forbidden },
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as Parameters<typeof boundary.configure>[0]);
-  return { attached, sends, bodies, reservations, forbiddenCalls, lanes, get languageCalls() { return languageCalls; } };
+  return { attached, sends, bodies, reservations, forbiddenCalls, lanes, reasons, transitions, get languageCalls() { return languageCalls; } };
 }
 const V4 = { ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v4', ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: 'true', ODINLINK_KNOWLEDGE_GROUNDED_REASONING: 'true' };
 const proposalFor = (language: Lang) => ({ serviceMention: 'Reklam', attributes: ['duration'], otherNeeds: false,
@@ -296,5 +298,88 @@ test('without a routing result the exact Persian question cannot acquire a guess
   assert.ok(f.attached.every(a => a.input.semantic === undefined));
   assert.equal(f.bodies.length, 1);
   assert.equal(f.languageCalls, 0);
+  assert.deepEqual(f.forbiddenCalls, []);
+});
+
+const fallbackBookingCases = {
+  en: { channel: 'telegram', explicit: 'Please book Golden video.', availability: 'Is Golden video available on Friday?', conditional: 'If Friday works, could you book Golden video?', clarification: /asking about the service|confirm the service/iu },
+  sv: { channel: 'whatsapp', explicit: 'Jag vill boka Golden video.', availability: 'Finns det lediga tider för Golden video på fredag?', conditional: 'Om fredag fungerar, kan du boka Golden video?', clarification: /veta mer om tjänsten|bekräfta vilken tjänst/iu },
+  de: { channel: 'instagram', explicit: 'Ich möchte Golden video buchen.', availability: 'Gibt es freie Termine für Golden video am Freitag?', conditional: 'Falls Freitag passt, könnten Sie Golden video buchen?', clarification: /über die Leistung|für welche Leistung/iu },
+  es: { channel: 'messenger', explicit: 'Quiero reservar Golden video.', availability: '¿Hay horarios disponibles para Golden video el viernes?', conditional: 'Si el viernes funciona, por favor reservar Golden video.', clarification: /información sobre el servicio|confirmar para qué servicio/iu },
+  fa: { channel: 'telegram', explicit: 'لطفاً Golden video را رزرو کنید.', availability: 'آیا برای Golden video جمعه وقت خالی دارید؟', conditional: 'اگر جمعه مناسب است، لطفاً Golden video را رزرو کنید.', clarification: /دربارهٔ خدمت|برای کدام خدمت/u },
+  ar: { channel: 'whatsapp', explicit: 'أريد حجز Golden video.', availability: 'هل هناك مواعيد متاحة لخدمة Golden video يوم الجمعة؟', conditional: 'إذا كان يوم الجمعة مناسبًا، أريد حجز Golden video.', clarification: /معلومات عن الخدمة|تأكيد الخدمة/u },
+} as const;
+
+for (const language of Object.keys(fallbackBookingCases) as Lang[]) {
+  const { channel, explicit, availability, conditional, clarification } = fallbackBookingCases[language];
+  test(`${channel}/${language}: fallback keeps availability and hypothetical action free of new booking state`, async t => {
+    const f = fixture(t, language, V4, proposalFor(language), () => { throw Error('offline routing failure'); }, channel === 'telegram');
+    const session = incidentSession(boundary, channel, recipient);
+    for (const question of [conditional, availability]) {
+      await nativeInbound(channel, question, 'clarify', { ...config, language });
+      assert.equal(boundary.pendingStateSnapshot(session), null);
+      assert.match(f.sends.at(-1) || '', clarification);
+    }
+    assert.deepEqual(f.lanes, ['legacy', 'legacy']);
+    assert.deepEqual(f.transitions, ['reserve', 'unknown', 'reserve', 'unknown']);
+    assert.deepEqual(f.forbiddenCalls, []);
+  });
+  test(`${channel}/${language}: fallback still accepts an affirmative request and a service selection for an owned draft`, async t => {
+    const f = fixture(t, language, V4, proposalFor(language), () => { throw Error('offline routing failure'); }, channel === 'telegram');
+    const business = { ...config, language };
+    const session = incidentSession(boundary, channel, recipient);
+    await nativeInbound(channel, explicit, 'affirmative', business);
+    const drafted = boundary.pendingStateSnapshot(session);
+    assert.equal(drafted?.service, 'Golden video');
+    assert.equal(drafted?.status, 'awaiting_date_or_time');
+    boundary.seedPending(session, { ...drafted, businessConfig: business, service: 'Bokning', serviceId: null,
+      serviceResolution: 'unresolved', status: 'awaiting_service', expectedInput: 'service' });
+    await nativeInbound(channel, 'Golden video', 'owned service selection', business);
+    assert.equal(boundary.pendingStateSnapshot(session)?.service, 'Golden video');
+    assert.equal(boundary.pendingStateSnapshot(session)?.status, 'awaiting_date_or_time');
+    assert.deepEqual(f.forbiddenCalls, []);
+  });
+}
+
+test('the incident question after a real transport abort does not open a fresh draft', async t => {
+  const question = 'I have an hour and a half before my next meeting, but I need to leave 20 minutes early. Would I have enough time for Golden video?';
+  assert.equal(detectNormalizedIntent(question), 'new_booking', 'reproduce the legacy classification the guard must stop');
+  const f = fixture(t, 'en', V4, null, async (_message, signal) => new Promise<never>((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }), true, 80);
+  const session = incidentSession(boundary, 'telegram', recipient);
+  await nativeInbound('telegram', question, 'transport timeout', { ...config, language: 'en' });
+  assert.deepEqual(f.reasons, ['unavailable:timeout']);
+  assert.deepEqual(f.transitions, ['reserve', 'unknown']);
+  assert.equal(f.bodies.length, 1);
+  assert.equal(f.languageCalls, 0);
+  assert.equal(boundary.pendingStateSnapshot(session), null);
+  assert.equal(f.attached.length, 0);
+  assert.match(f.sends.join(' '), /asking about the service/iu);
+  assert.doesNotMatch(f.sends.join(' '), /what date would you like to book|is bookable/iu);
+  assert.deepEqual(f.forbiddenCalls, []);
+});
+
+test('quoted booking instructions and an uncertain route do not authorize a fresh booking', async t => {
+  const f = fixture(t, 'en', V4, null, () => ({ confidence: 0.3 }), true);
+  const business = { ...config, language: 'en' };
+  const session = incidentSession(boundary, 'telegram', recipient);
+  await nativeInbound('telegram', 'What does "please book Golden video" mean?', 'quoted instruction', business);
+  assert.deepEqual(f.reasons, ['low_confidence']);
+  assert.equal(boundary.pendingStateSnapshot(session), null);
+  assert.match(f.sends.join(' '), /asking about the service/iu);
+  assert.deepEqual(f.forbiddenCalls, []);
+});
+
+test('owner Telegram draft-only stop clears the draft without reading or mutating the calendar', async t => {
+  const f = fixture(t, 'en', V4, null, () => { throw Error('offline routing failure'); }, true);
+  const business = { ...config, language: 'en' };
+  const session = incidentSession(boundary, 'telegram', recipient);
+  await nativeInbound('telegram', 'Please book Golden video.', 'create synthetic draft', business);
+  assert.equal(boundary.pendingStateSnapshot(session)?.status, 'awaiting_date_or_time');
+  await nativeInbound('telegram', 'Cancel this booking request.', 'stop draft only', business);
+  assert.equal(boundary.pendingStateSnapshot(session), null);
+  assert.match(f.sends.at(-1) || '', /stopped this booking request/iu);
   assert.deepEqual(f.forbiddenCalls, []);
 });
