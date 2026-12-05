@@ -86,9 +86,9 @@ test('Reference summary: a deadline abort reports the failing stage and the time
 
 test('Reference summary: bounded under hostile sizes and unknown labels', () => {
   const r = germanShaped();
-  const s = referenceResultSummary({ ...r, reasons: Array(40).fill({ code: 'not a code', stage: 'x y', fatal: 'yes', unitId: 'zz' }),
+  const s = referenceResultSummary({ ...r, reasons: Array(80).fill({ code: 'not a code', stage: 'x y', fatal: 'yes', unitId: 'zz' }),
     trace: { ...r.trace, units: Array(40).fill(r.trace.units[0]), verifierObligations: Array(40).fill({ ...r.trace.verifierObligations[0], kind: 'Free text kind!' }) } } as unknown as ReferenceResult);
-  assert.equal(s.reasons.length, 16); assert.equal(s.reasonsTruncated, true); assert.equal(s.units.length, 12); assert.equal(s.obligations.length, 8);
+  assert.equal(s.reasons.length, 64); assert.equal(s.reasonsTruncated, true); assert.equal(s.units.length, 24); assert.equal(s.obligations.length, 12);
   assert.deepEqual(s.reasons[0], { code: 'other', stage: 'other', fatal: false, unit: -1 }); assert.equal(s.obligations[0].kind, 'other');
 });
 

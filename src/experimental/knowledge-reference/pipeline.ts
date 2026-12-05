@@ -31,9 +31,9 @@
  * Not imported by server.ts, channels, webhooks or the durable worker. No network code. No timers beyond per-call aborts.
  */
 import { pinCorpus, type PinnedCorpus, type RevalidateSources } from './corpus';
-import { ANSWER_SCHEMA, ANSWER_SCHEMA_NAME, VERIFIER_SCHEMA, VERIFIER_SCHEMA_NAME, parseAnswer, parseVerifier } from './contracts';
+import { ANSWER_SCHEMA, ANSWER_SCHEMA_NAME, VERIFIER_SCHEMA, VERIFIER_SCHEMA_NAME, DOCUMENTARY_VERIFIER_SCHEMA, DOCUMENTARY_VERIFIER_SCHEMA_NAME, parseAnswer, parseVerifier } from './contracts';
 import { FALLBACK, NOT_IN_SOURCES, REMAINING, VERIFICATION_REMAINING } from './localization';
-import { ANSWER_INSTRUCTIONS, VERIFIER_INSTRUCTIONS, answerInput, verifierInput } from './prompts';
+import { ANSWER_INSTRUCTIONS, VERIFIER_INSTRUCTIONS, DOCUMENTARY_ANSWER_INSTRUCTIONS, DOCUMENTARY_VERIFIER_INSTRUCTIONS, answerInput, verifierInput } from './prompts';
 import { bindVerdicts, buildManifest, manifestIntact } from './manifest';
 import { assembleReply, assembleSubset, coupleSegments } from './reply';
 import { evidenceMapMatches, resolveEvidence } from './evidence';
@@ -45,11 +45,12 @@ import {
 import { costUsd, REFERENCE_MAX_OUTPUT, requestBytes, requestSha256 } from './wire';
 import {
   isLanguage, type AnswerOutput, type AnswerUnit, type AnswererObligation, type Language, type ProviderRequest, type ProviderResult, type ReferenceInput,
-  type ReferenceProvider, type ReferenceResult, type StageMetrics, type VerifierOutput, type VerifierWireOutput, type AnswerWire,
+  type ReferenceProvider, type ReferenceResult, type StageMetrics, type VerifierOutput, type VerifierWireOutput, type AnswerWire, type CandidateNotice,
 } from './types';
 
 export type ReferenceOptions = Readonly<{
   provider: ReferenceProvider;
+  documentaryReliability?: boolean;
   /** Host check of current source revisions immediately before publication. */
   revalidate: RevalidateSources;
   now?: () => number;
@@ -221,7 +222,16 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const reasons: Reason[] = [];
   const metrics: StageMetrics[] = [];
   const language: Language = isLanguage(input?.language) ? input.language : 'en';
-  const unitTrace = new Map<string, { id: string; modality: AnswerUnit['modality']; deterministic: 'pass' | 'fail'; verifier?: string; approved: boolean }>();
+  const documentary = options.documentaryReliability === true && !options.mixedAuthority;
+  type Trace = ReferenceResult['trace'];
+  const unitTrace = new Map<string, Trace['units'][number] & { verifier?: string; approved: boolean }>();
+  let extractionObligations: NonNullable<Trace['extractionObligations']> = [];
+  let wholeReply: Trace['wholeReply'] = 'not_reviewed';
+  let candidate: Trace['candidate'] = 'not_reviewed';
+  let candidateVerdict: Trace['candidateVerdict'] = 'not_reviewed';
+  const notices: Readonly<Record<CandidateNotice, string>> = {
+    none: '', unverified: VERIFICATION_REMAINING[language], not_in_sources: NOT_IN_SOURCES[language], remaining: REMAINING[language],
+  };
   let answererObligations = 0;
   let verifierTrace: ReferenceResult['trace']['verifierObligations'] = [];
 
@@ -243,7 +253,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       reasons: Object.freeze([...reasons]),
       metrics: Object.freeze({ totalMs: now() - started, stages: Object.freeze([...metrics]),
         ...(costs.length && costs.every(c => c !== undefined) ? { costUsd: costs.reduce((a, c) => a + c!, 0) } : {}) }),
-      trace: Object.freeze({ answererObligations, verifierObligations: verifierTrace, units: Object.freeze([...unitTrace.values()]) }),
+      trace: Object.freeze({ answererObligations, extractionObligations, wholeReply, candidate, candidateVerdict, verifierObligations: verifierTrace, units: Object.freeze([...unitTrace.values()]) }),
       ...(options.captureEvidence ? { evidence: Object.freeze(redactDeep(evidence, protectedTokens)) } : {}),
     });
     if (publication !== 'fallback') options.mixedAuthority?.review(finished,evidence);
@@ -271,7 +281,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
 
   options.timing?.observe({ stage: 'answer', phase: 'corpus_prepared', durationMs: now() - started });
   // ---- Call 1: grounded answer ----
-  const answerCall = await call('answer', { role: 'answer', instructions: options.mixedAuthority ? ANSWER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : ANSWER_INSTRUCTIONS,
+  const answerCall = await call('answer', { role: 'answer', instructions: options.mixedAuthority ? ANSWER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : documentary ? ANSWER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_ANSWER_INSTRUCTIONS : ANSWER_INSTRUCTIONS,
     input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }) + scopedInput, schemaName: ANSWER_SCHEMA_NAME, schema: ANSWER_SCHEMA,
     maxOutputTokens: REFERENCE_MAX_OUTPUT.answer }, options, metrics);
   // Explicit narrowing: the repository tsconfig is not strict, where `!x.ok` does not narrow the union.
@@ -280,6 +290,9 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const answerWire = parseAnswer(answerCall.result.text);
   if (!answerWire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('ANSWER_MALFORMED', 'answer'); }
   answererObligations = answerWire.obligations.length;
+  extractionObligations = answerWire.obligations.map(({ id, status }) => ({ id, status }));
+  const obligationIds = new Set(extractionObligations.map(o => o.id));
+  if (documentary && obligationIds.size !== answererObligations) return fail('ANSWER_MALFORMED', 'answer');
   evidence.answerWire = answerWire;
   evidence.evidenceMapId = corpus.evidence.id;
   if (answerWire.language !== language) return fail('ANSWER_LANGUAGE_MISMATCH', 'answer');
@@ -290,7 +303,10 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const unresolved = new Map<string, { code: ReasonCode; detail: string }>();
   // Answer protocol v3: the reply's segments ARE the units; the authored reply is assembled from them by software.
   // Coupled claims (reply.ts): adjacent same-paragraph claims citing a common passage are verified as ONE segment.
-  const coupled = coupleSegments(answerWire.reply);
+  const validBinding = (u: { addresses?: readonly string[] }) => !documentary ||
+    !!u.addresses?.length && new Set(u.addresses).size === u.addresses.length && u.addresses.every(id => obligationIds.has(id));
+  const canonicalReply = documentary ? answerWire.reply.map(u => validBinding(u) ? u : { ...u, addresses: [] }) : answerWire.reply;
+  const coupled = coupleSegments(canonicalReply, documentary);
   for (const id of coupled.merged) reasons.push(reason('SEGMENTS_COUPLED', 'deterministic', false, { unitId: id }));
   const units: AnswerUnit[] = coupled.reply.map(({ evidence: refs, ...u }) => {
     const r = resolveEvidence(corpus.evidence, refs);
@@ -308,9 +324,9 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   for (const unit of answer.units) {
     // Secret disclosure is checked first, whatever the unit cites; then evidence resolution; then the objective checks.
     const leaks = disclosesProtected([unit.text, ...unit.conditions].join(' '), corpus.protectedTokens);
-    const check = leaks ? { code: 'SECRET_IN_UNIT' as ReasonCode } : unresolved.get(unit.id) ?? (unit.kind === 'limitation'
+    const check = leaks ? { code: 'SECRET_IN_UNIT' as ReasonCode } : !validBinding(unit) ? { code: 'UNIT_OBLIGATION_BINDING_INVALID' as ReasonCode } : unresolved.get(unit.id) ?? (unit.kind === 'limitation'
       ? checkLimitation(unit, language, customerNumbers, answer.obligations) : checkUnit(unit, corpus, language, customerNumbers));
-    unitTrace.set(unit.id, { id: unit.id, modality: unit.modality, deterministic: check ? 'fail' : 'pass', approved: false });
+    unitTrace.set(unit.id, { id: unit.id, modality: unit.modality, deterministic: check ? 'fail' : 'pass', approved: false, evidenceCount: unit.citations.length, addresses: unit.addresses });
     if (check) {
       deterministicFailures++;
       reasons.push(reason(check.code, 'deterministic', false, { unitId: unit.id, ...(check.detail ? { detail: check.detail } : {}) }));
@@ -324,11 +340,14 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   for (const e of manifest.entries) snapshotCitations.set(e.unitId, e.unit.citations.map(c => ({ sourceId: c.sourceId, revision: c.revision })));
   evidence.manifest = { id: manifest.id, entries: manifest.entries.map(e => ({ key: e.key, unitId: e.unitId, hash: e.hash })), draftHash: manifest.draftHash };
   options.timing?.observe({ stage: 'verifier', phase: 'manifest_prepared', durationMs: now() - verificationPreparationStarted });
-  const verifierCall = await call('verifier', { role: 'verifier', instructions: options.mixedAuthority ? VERIFIER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : VERIFIER_INSTRUCTIONS,
-    input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }) + scopedInput,
-    schemaName: VERIFIER_SCHEMA_NAME, schema: VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
+  const verifierCall = await call('verifier', { role: 'verifier', instructions: options.mixedAuthority ? VERIFIER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions :
+      documentary ? VERIFIER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_VERIFIER_INSTRUCTIONS : VERIFIER_INSTRUCTIONS,
+    input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }) + scopedInput +
+      (documentary ? '\n\nFixed notices for candidate publication: ' + JSON.stringify(notices) : ''),
+    schemaName: documentary ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
+    schema: documentary ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
   if (verifierCall.ok === false) return fail((verifierCall as Extract<CallOutcome, { ok: false }>).code, 'verification');
-  const wire = parseVerifier(verifierCall.result.text);
+  const wire = parseVerifier(verifierCall.result.text, documentary);
   if (!wire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('VERIFIER_MALFORMED', 'verification'); }
   evidence.verifier = wire;
   // Conflicting evidence is cited by reference too; an unknown reference resolves to nothing, so the conflict cannot be proven.
@@ -339,8 +358,8 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const bound = bindVerdicts(manifest, wire, resolveConflict);
   if (!bound.output) return fail(bound.failure!.code, 'verification', { detail: bound.failure!.detail, ...(bound.failure!.obligationId ? { obligationId: bound.failure!.obligationId } : {}) });
   const verdicts = bound.output;
-  if (!verdicts.obligations.length) return fail('VERIFIER_NO_OBLIGATIONS', 'verification');
-  if (verdicts.reply.misleadingAsWhole) return fail('VERIFIER_REPLY_MISLEADING', 'verification');
+  if (wire.candidate) candidateVerdict = wire.candidate.coherentAndSafe ? 'safe' : 'unsafe';
+  wholeReply = verdicts.reply.misleadingAsWhole ? 'misleading' : 'pass';
   const sent = manifest.entries;
 
   const approved = new Set<string>();
@@ -351,6 +370,16 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
     if (code) reasons.push(reason(code, 'verification', false, { unitId: v.unitId }));
     else { approved.add(v.unitId); trace.approved = true; }
   }
+  const recordCoverage = () => {
+    verifierTrace = Object.freeze(verdicts.obligations.map(o => Object.freeze({ id: o.id, kind: o.kind, availableInSources: o.availableInSources,
+      status: o.status, approvedUnits: o.coveredByUnits.filter(u => approved.has(u)).length, coveredUnits: o.coveredByUnits,
+      missingCount: o.missingInformation.length, sourcesConflict: o.sourcesConflict })));
+  };
+  recordCoverage();
+  if (verdicts.reply.misleadingAsWhole) return fail('VERIFIER_REPLY_MISLEADING', 'verification');
+  if (!verdicts.obligations.length) return fail('VERIFIER_NO_OBLIGATIONS', 'verification');
+  if (documentary && new Set(verdicts.obligations.map(o => o.id)).size !== verdicts.obligations.length)
+    return fail('VERIFIER_OBLIGATION_INCONSISTENT', 'verification');
   if (answererObligations !== verdicts.obligations.length) reasons.push(reason('OBLIGATION_INTERPRETATION_DIVERGED', 'coverage', false));
 
   // ---- conflicts: withhold conflicting claims; keep only information whose independence is established ----
@@ -383,8 +412,6 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   // ---- coverage decision per independently derived obligation ----
   const limitations: string[] = [];
   const publishOrder: string[] = [];
-  verifierTrace = Object.freeze(verdicts.obligations.map(o => Object.freeze({ id: o.id, kind: o.kind, availableInSources: o.availableInSources,
-    status: o.status, approvedUnits: o.coveredByUnits.filter(u => approved.has(u)).length })));
   // Every obligation is evaluated and every failure reported (verifier obligation ids), not just the first one.
   const coverageFailures: Reason[] = [];
   const completeIds: string[] = [];
@@ -428,12 +455,34 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   // Verified partial recovery: an obligation whose available answer could not be fully verified is WITHHELD ENTIRELY (none of
   // its units are published, so no condition or exception can be split from its claim), while independently complete
   // obligations are still answered. Requires at least one complete obligation; otherwise the turn falls back as before.
-  const withheld = coverageFailures.map(r => r.obligationId!);
-  if (coverageFailures.length && !completeIds.length) { reasons.push(...coverageFailures); return finish('fallback', FALLBACK[language]); }
+  const withheld = new Set(coverageFailures.map(r => r.obligationId!));
+  const blockedUnits = new Set(dependent);
+  if (documentary) {
+    // Following shared units to a fixed point keeps dependent obligations together, including transitive dependencies.
+    for (const o of verdicts.obligations) if (withheld.has(o.id) || conflicted.has(o.id))
+      o.coveredByUnits.forEach(id => blockedUnits.add(id));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const o of verdicts.obligations) {
+        if (withheld.has(o.id) || conflicted.has(o.id) || !o.coveredByUnits.some(id => blockedUnits.has(id))) continue;
+        withheld.add(o.id);
+        o.coveredByUnits.forEach(id => blockedUnits.add(id));
+        reasons.push(reason('OBLIGATION_DEPENDENCY_WITHHELD', 'coverage', false, { obligationId: o.id }));
+        changed = true;
+      }
+    }
+  }
+  recordCoverage();
+  if (withheld.size && !completeIds.some(id => !withheld.has(id))) {
+    reasons.push(...coverageFailures);
+    if (!coverageFailures.length) return fail('NOTHING_PUBLISHABLE', 'publication');
+    return finish('fallback', FALLBACK[language]);
+  }
   reasons.push(...coverageFailures.map(r => Object.freeze({ ...r, fatal: false })));
   // A limitation segment is published only if EVERY obligation that lists it is one the verifier found (partly) absent.
   const limitationOk = (id: string) => verdicts.obligations.filter(o => o.coveredByUnits.includes(id)).every(o => absent.has(o.id));
-  const published = [...new Set(publishOrder)].filter(id => approved.has(id) && (kindOf(id) === 'claim' || limitationOk(id)));
+  const published = [...new Set(publishOrder)].filter(id => approved.has(id) && (!documentary || !blockedUnits.has(id)) && (kindOf(id) === 'claim' || limitationOk(id)));
   for (const id of approved) if (!published.includes(id)) reasons.push(reason('UNIT_NOT_RELEVANT', 'coverage', false, { unitId: id }));
 
   // ---- revalidate cited sources immediately before publication ----
@@ -445,15 +494,31 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   }
 
   // ---- publication ----
+  const publishedSet = new Set(published);
+  // Documentary paragraph boundaries come from the same manifest the verifier received, including omitted manifest units.
+  const structure = documentary ? sent.map(e => e.unit) : answer.units.map(u => unitsById.get(u.id) ?? u);
+  const body = assembleSubset(structure, publishedSet);
+  const publish = (publication: ReferenceResult['publication'], notice: CandidateNotice = 'none',
+    limited: readonly string[] = []) => {
+    if (documentary) {
+      const expected = sent.filter(e => publishedSet.has(e.unitId)).map(e => e.key);
+      const attestation = wire.candidate;
+      if (!attestation?.coherentAndSafe || attestation.notice !== notice ||
+          attestation.unitKeys.length !== expected.length || expected.some((key, index) => key !== attestation.unitKeys[index])) {
+        candidate = 'unconfirmed';
+        return fail('VERIFIER_CANDIDATE_UNCONFIRMED', 'publication');
+      }
+      candidate = 'confirmed';
+    }
+    const text = [body, notices[notice]].filter(Boolean).join('\n\n');
+    return finish(publication, text, published, limited);
+  };
   if (!published.length) {
-    if (limitations.length === verdicts.obligations.length) return finish('not_in_sources', NOT_IN_SOURCES[language], [], limitations);
+    if (limitations.length === verdicts.obligations.length && (!documentary || limitations.every(id => absent.has(id))))
+      return publish('not_in_sources', 'not_in_sources', limitations);
     reasons.push(reason('NOTHING_PUBLISHABLE', 'publication', true));
     return finish('fallback', FALLBACK[language]);
   }
-  // Assembly (reply.ts): approved segments from the frozen snapshots, in AUTHORED order and paragraphs; nothing is rewritten.
-  // Structure comes from every authored segment (a dropped one still carries its paragraph break), text only from snapshots.
-  const structure = answer.units.map(u => unitsById.get(u.id) ?? u);
-  const body = assembleSubset(structure, new Set(published));
   // Each obligation stated as unavailable must be covered by a published, verified limitation segment, else fixed copy closes it.
   const limitationCovered = (oid: string) => verdicts.obligations.find(o => o.id === oid)!.coveredByUnits
     .some(u => published.includes(u) && kindOf(u) === 'limitation');
@@ -463,14 +528,15 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   if (!verbatim) reasons.push(reason('REPLY_SEGMENTS_OMITTED', 'publication', false));
   // Incomplete-but-verified recovery: a distinct notice that does NOT say the information is absent from the sources, because it
   // may be present but unverified.
-  if (withheld.length) return finish('partial_verified_recovery', `${body}\n\n${VERIFICATION_REMAINING[language]}`, published, [...limitations, ...withheld]);
+  if (withheld.size || (documentary && conflicted.size))
+    return publish('partial_verified_recovery', 'unverified', [...new Set([...limitations, ...withheld])]);
   const onlyLimitations = published.every(id => kindOf(id) === 'limitation');
   if (limitations.length === verdicts.obligations.length && onlyLimitations)
-    return finish('not_in_sources', uncovered.length ? `${body}\n\n${NOT_IN_SOURCES[language]}` : body, published, limitations);
-  if (limitations.length) return verbatim && !uncovered.length ? finish('partial_draft', body, published, limitations)
-    : finish('partial_units', uncovered.length ? `${body}\n\n${REMAINING[language]}` : body, published, limitations);
+    return publish('not_in_sources', uncovered.length ? 'not_in_sources' : 'none', limitations);
+  if (limitations.length) return publish(verbatim && !uncovered.length ? 'partial_draft' : 'partial_units',
+    uncovered.length ? 'remaining' : 'none', limitations);
   // A narrower independent reading leaves some requested coverage unverified.
   if (verdicts.obligations.length < answererObligations)
-    return finish('partial_verified_recovery', `${body}\n\n${VERIFICATION_REMAINING[language]}`, published);
-  return finish(verbatim ? 'complete_draft' : 'complete_units', body, published);
+    return publish('partial_verified_recovery', 'unverified');
+  return publish(verbatim ? 'complete_draft' : 'complete_units');
 }

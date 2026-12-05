@@ -15,12 +15,13 @@ import type { AnswerSegmentWire, AnswerUnit } from './types';
  * paragraph that cite a common passage into one segment. The published text is unchanged (same paragraph → joined by a space);
  * the verifier judges the joined text as one unit, so its verdict, positive or negative, applies to both parts.
  */
-export function coupleSegments(reply: readonly AnswerSegmentWire[]): { reply: AnswerSegmentWire[]; merged: string[] } {
+export function coupleSegments(reply: readonly AnswerSegmentWire[], separateObligations = false): { reply: AnswerSegmentWire[]; merged: string[] } {
   const out: AnswerSegmentWire[] = [];
   const merged: string[] = [];
   for (const s of reply) {
     const prev = out.at(-1);
-    if (prev && prev.kind === 'claim' && s.kind === 'claim' && !s.newParagraph && s.evidence.some(r => prev.evidence.includes(r))) {
+    if (prev && prev.kind === 'claim' && s.kind === 'claim' && !s.newParagraph && s.evidence.some(r => prev.evidence.includes(r)) &&
+        (!separateObligations || s.addresses.some(id => prev.addresses.includes(id)))) {
       out[out.length - 1] = { ...prev, text: `${prev.text.trim()} ${s.text.trim()}`,
         modality: prev.modality === s.modality ? prev.modality : 'descriptive',
         conditions: [...new Set([...prev.conditions, ...s.conditions])], evidence: [...new Set([...prev.evidence, ...s.evidence])],

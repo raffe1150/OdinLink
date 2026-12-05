@@ -14,7 +14,7 @@ import type { ReferenceResult } from '../experimental/knowledge-reference/types'
 const LABEL = /^[A-Za-z][A-Za-z0-9_.-]{0,47}$/u;
 const label = (value: unknown): string => typeof value === 'string' && LABEL.test(value) ? value : 'other';
 const count = (n: unknown, max = 9999): number => typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(max, Math.floor(n))) : 0;
-const LIMITS = Object.freeze({ obligations: 8, units: 12, reasons: 16, stages: 4 });
+const LIMITS = Object.freeze({ obligations: 12, units: 24, reasons: 64, stages: 4 });
 
 /** Which flags shape semantic authority in this process. Values are the switches' effective meaning, never raw environment text. */
 export function semanticAuthorityWiring(env: Readonly<Record<string, string | undefined>>, routingContract: string, carriageEnabled: boolean) {
@@ -47,6 +47,10 @@ export function knowledgeEngineSelection(input: Readonly<{ referenceBound: boole
 export function referenceResultSummary(result: ReferenceResult) {
   const obligations = result.trace?.verifierObligations ?? [];
   const units = result.trace?.units ?? [];
+  const extracted = result.trace?.extractionObligations ?? [];
+  const published = new Set(result.publishedUnitIds);
+  const deterministicReasons = new Map(result.reasons.filter(r => r.stage === 'deterministic' && r.code !== 'SEGMENTS_COUPLED')
+    .map(r => [r.unitId, r.code]));
   const position = (list: readonly { id: string }[], id: unknown) => typeof id === 'string' ? list.findIndex(x => x.id === id) : -1;
   const reasons = result.reasons.slice(0, LIMITS.reasons).map(r => Object.freeze({
     code: label(r.code), stage: label(r.stage), fatal: r.fatal === true,
@@ -62,11 +66,20 @@ export function referenceResultSummary(result: ReferenceResult) {
     reasons: Object.freeze(reasons),
     reasonsTruncated: result.reasons.length > LIMITS.reasons,
     answererObligations: count(result.trace?.answererObligations, 99),
+    extractionObligations: Object.freeze(extracted.slice(0, LIMITS.obligations).map(o => label(o.status))),
+    wholeReply: result.trace?.wholeReply ?? 'not_reviewed',
+    candidate: result.trace?.candidate ?? 'not_reviewed',
+    candidateVerdict: result.trace?.candidateVerdict ?? 'not_reviewed',
     obligations: Object.freeze(obligations.slice(0, LIMITS.obligations).map(o => Object.freeze({
-      kind: label(o.kind), status: label(o.status), availableInSources: o.availableInSources === true, approvedUnits: count(o.approvedUnits, 99) }))),
+      kind: label(o.kind), status: label(o.status), availableInSources: o.availableInSources === true, approvedUnits: count(o.approvedUnits, LIMITS.units),
+      coveredUnits: (o.coveredUnits ?? []).slice(0, LIMITS.units).map(id => position(units, id)),
+      missingCount: count(o.missingCount, 8), sourcesConflict: o.sourcesConflict === true }))),
     units: Object.freeze(units.slice(0, LIMITS.units).map(u => Object.freeze({
       modality: label(u.modality), deterministic: u.deterministic === 'pass' ? 'pass' : 'fail', verifier: u.verifier === undefined ? 'none' : label(u.verifier),
-      approved: u.approved === true }))),
+      evidenceCount: count(u.evidenceCount, 8),
+      addresses: (u.addresses ?? []).slice(0, LIMITS.obligations).map(id => position(extracted, id)),
+      deterministicReason: deterministicReasons.get(u.id) ?? 'NONE',
+      approved: u.approved === true, published: published.has(u.id) }))),
     published: count(result.publishedUnitIds.length, 99),
     limitations: count(result.limitationObligationIds.length, 99),
     providerStages: Object.freeze((result.metrics?.stages ?? []).slice(0, LIMITS.stages).map(s => Object.freeze({

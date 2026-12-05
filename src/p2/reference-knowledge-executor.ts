@@ -413,6 +413,11 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   if (!a.records) { emit({ stage: 'admission', refusal: a.refusal, estimate: a.estimate }); return { admitted: false, refusal: a.refusal! }; }
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };
   const pinned = a.records.map(r => ({ id: r.id, revision: r.revision! }));
+  if (!mixed) emit({ stage: 'preparation', phase: 'source_pins', sources: pinned.map(({ id, revision }, index) => ({
+    index,
+    ...(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(id) ? { id } : {}),
+    ...(/^[0-9a-f]{64}$/u.test(revision) ? { revision } : {}),
+  })) });
   const records = mixed ? [...a.records, ...mixed.sources] : a.records;
   if (mixed) {
     const added = bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify([mixed.configuredIdentities,mixed.regions]));
@@ -436,7 +441,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: records,
     ...(task.input.interpretation ? { interpretation: task.input.interpretation } : {}) },
   { provider: moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
-      current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now,
+      current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now, documentaryReliability: !mixed,
     ...(mixed ? {mixedAuthority: { instructions: MIXED_REFERENCE_INSTRUCTIONS, scope: { configuredIdentities:mixed.configuredIdentities, documentaryRegions:mixed.regions },
       review: (published, evidence) => {
         typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value)=>numbersIn(text,[a.language!]).has(value));
@@ -477,7 +482,9 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       pinned.every(p => ready.some(s => s.id === p.id && knowledgeSourceRevision(s) === p.revision));
     if (!same) { emit({ stage: 'publication', refusal: 'SNAPSHOT_CHANGED' }); return { admitted: true, result: null }; }
   }
-  return { admitted: true, result: toVerifiedKnowledge(result, pinned) };
+  const verified = toVerifiedKnowledge(result, pinned);
+  emit({ stage: 'publication', outcome: verified ? 'documentary_verified' : 'documentary_refused' });
+  return { admitted: true, result: verified };
 }
 
 // ---------------------------------------------------------------- production transport (existing credential architecture)

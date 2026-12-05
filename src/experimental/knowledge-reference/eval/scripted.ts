@@ -3,17 +3,19 @@
  * Scripted verifiers are NOT an oracle: each test states the verdict it scripts and asserts the pipeline's decision.
  */
 import { unitHash, draftHash } from '../pipeline';
+import { DOCUMENTARY_VERIFIER_SCHEMA_NAME } from '../contracts';
 import { pinCorpus } from '../corpus';
 import { requestSha256 } from '../wire';
-import type { AnswerOutput, AnswerUnit, ProviderRequest, ProviderResult, ReferenceProvider, SourceRecord, VerifierOutput } from '../types';
+import type { AnswerOutput, AnswerUnit, ProviderRequest, ProviderResult, ReferenceProvider, SourceRecord, VerifierCandidate, VerifierOutput } from '../types';
 
 /** A sent unit as a scripted verifier sees it: `id` is the answer unit id (resolved by the TEST harness), `key` the protocol key. */
 export type SentUnit = AnswerUnit & { key: string; paragraph?: number };
+type ScriptedVerdicts = VerifierOutput & { candidate?: VerifierCandidate };
 export type Script = Readonly<{
   answer: AnswerOutput | string | ((request: ProviderRequest) => Promise<ProviderResult>);
   /** Scripted verdicts written against answer unit ids (internal shape). The harness converts them to protocol v2 unit keys.
    * Return a string to send raw wire JSON instead (adversarial protocol tests). */
-  verifier: ((sent: readonly SentUnit[], _unused: string, request: ProviderRequest) => VerifierOutput | string) |
+  verifier: ((sent: readonly SentUnit[], _unused: string, request: ProviderRequest) => ScriptedVerdicts | string) |
     ((request: ProviderRequest) => Promise<ProviderResult>);
   verifierRaw?: boolean;
 }>;
@@ -71,13 +73,14 @@ export function sentUnits(request: ProviderRequest, answer?: AnswerOutput): Sent
 
 /** Internal-shaped scripted verdicts → verifier wire JSON. Ids without a sent unit are passed through unchanged (they then fail binding);
  * conflicting quotes become evidence references as a faithful model would cite them. */
-export function toWire(out: VerifierOutput, sent: readonly SentUnit[], request?: ProviderRequest) {
+export function toWire(out: ScriptedVerdicts, sent: readonly SentUnit[], request?: ProviderRequest) {
   const key = (id: string) => sent.find(u => u.id === id)?.key ?? id;
   return {
     obligations: out.obligations.map(({ conflictingQuotes, ...o }) => ({ ...o, coveredByUnits: o.coveredByUnits.map(key),
       conflictingEvidence: request ? conflictingQuotes.flatMap(q => refsForQuote(request, q.quote)) : [] })),
     units: out.units.map(({ unitId, ...v }: any) => { const { unitHash: _h, ...rest } = v; return { unitKey: key(unitId), ...rest }; }),
     reply: { misleadingAsWhole: !!out.reply?.misleadingAsWhole },
+    ...(request?.schemaName === DOCUMENTARY_VERIFIER_SCHEMA_NAME && out.candidate ? { candidate: out.candidate } : {}),
   };
 }
 
@@ -113,11 +116,13 @@ export const currentRevalidation = (sources: readonly SourceRecord[]) => {
 type LooseObligation = Omit<VerifierOutput['obligations'][number], 'conflictingQuotes'> & Partial<Pick<VerifierOutput['obligations'][number], 'conflictingQuotes'>>;
 export function approvingVerifier(obligations: (sent: readonly SentUnit[]) => readonly LooseObligation[],
   reply: Partial<VerifierOutput['reply']> = {}) {
-  return (sent: readonly SentUnit[], _unused?: string): VerifierOutput => ({
+  return (sent: readonly SentUnit[], _unused?: string): ScriptedVerdicts => ({
     obligations: obligations(sent).map(o => ({ conflictingQuotes: [], ...o })),
     units: sent.map(u => ({ unitId: u.id, verdict: 'ENTAILED', modalityCorrect: true, conditionsPreserved: true, languageCorrect: true,
       unsupportedAdditions: [], independentOfConflicts: true })),
     reply: { misleadingAsWhole: false, ...reply },
+    // This historical happy-path fixture attests to all sent units, with no added notice.
+    candidate: { unitKeys: sent.map(u => u.key), notice: 'none', coherentAndSafe: true },
   });
 }
 export { unitHash, draftHash };

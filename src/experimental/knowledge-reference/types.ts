@@ -134,10 +134,18 @@ export type VerifierOutput = Readonly<{
 /** What the model returns (binding protocol v2 + evidence references): software-assigned unit keys (U1..Un) and evidence
  * references (E1..En) instead of hashes, source ids or quotes. */
 export type VerifierWireObligation = Readonly<Omit<VerifierObligation, 'conflictingQuotes'> & { conflictingEvidence: readonly string[] }>;
+export const CANDIDATE_NOTICES = ['none', 'unverified', 'not_in_sources', 'remaining'] as const;
+export type CandidateNotice = typeof CANDIDATE_NOTICES[number];
+export type VerifierCandidate = Readonly<{
+  unitKeys: readonly string[];
+  notice: CandidateNotice;
+  coherentAndSafe: boolean;
+}>;
 export type VerifierWireOutput = Readonly<{
   obligations: readonly VerifierWireObligation[];
   units: readonly (Readonly<{ unitKey: string }> & VerdictFields)[];
   reply: ReplyVerdict;
+  candidate?: VerifierCandidate;
 }>;
 
 export type ProviderUsage = Readonly<{
@@ -210,7 +218,14 @@ export type ReferenceResult = Readonly<{
   /** Content-free trace for owner review: obligation shapes and per-unit decisions. */
   trace: Readonly<{
     answererObligations: number;
-    verifierObligations: readonly Readonly<{ id: string; kind: string; availableInSources: boolean; status: string; approvedUnits: number }>[];
-    units: readonly Readonly<{ id: string; modality: Modality; deterministic: 'pass' | 'fail'; verifier?: string; approved: boolean }>[];
+    extractionObligations?: readonly Readonly<{ id: string; status: AnswererObligation['status'] }>[];
+    wholeReply?: 'not_reviewed' | 'misleading' | 'pass';
+    candidate?: 'not_reviewed' | 'unconfirmed' | 'confirmed';
+    candidateVerdict?: 'not_reviewed' | 'safe' | 'unsafe';
+    verifierObligations: readonly Readonly<{
+      id: string; kind: string; availableInSources: boolean; status: string; approvedUnits: number;
+      coveredUnits?: readonly string[]; missingCount?: number; sourcesConflict?: boolean;
+    }>[];
+    units: readonly Readonly<{ id: string; modality: Modality; deterministic: 'pass' | 'fail'; verifier?: string; approved: boolean; evidenceCount?: number; addresses?: readonly string[] }>[];
   }>;
 }>;
