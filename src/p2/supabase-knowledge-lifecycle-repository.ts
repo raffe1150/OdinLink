@@ -1,8 +1,8 @@
 import { configuredResultBound, configuredResultBytes, configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
 import { knowledgeDatabaseRead } from './knowledge-operation';
 import {
-  boundedInteger, captureInput, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, requireProviderId, snapshot, validateScope,
-  type Acceptance, type Checkpoint, type DeliveryOutcome, type DeliveryToken, type KnowledgeAuthority,
+  finalizationRefusals, boundedInteger, captureInput, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, requireProviderId, snapshot, validateScope,
+  type Acceptance, type Checkpoint, type FinalizationRefusal, type KnowledgeFinalizationOutcome, type DeliveryOutcome, type DeliveryToken, type KnowledgeAuthority,
   type KnowledgeDelivery, type KnowledgeInput, type KnowledgeLifecycleRepository, type KnowledgeScope,
   type KnowledgeTask, type TaskToken,
 } from './knowledge-lifecycle';
@@ -36,12 +36,15 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
     return data;
   }
   protected async scope(s: KnowledgeScope): Promise<boolean> {
+    return (await this.scopedConversationKey(s)) !== null;
+  }
+  private async scopedConversationKey(s: KnowledgeScope): Promise<string | null> {
     s = snapshot(s);
     validateScope(s); uuid(s.conversationId);
     const row = await this.result(this.db.from('odin_conversations').select('conversation_key,knowledge_channel,knowledge_account')
       .eq('business_id', s.businessId).eq('id', s.conversationId).maybeSingle());
-    return Boolean(row && row.conversation_key === await this.canonicalKey(s) &&
-      (row.knowledge_channel === null || row.knowledge_channel === s.channel && row.knowledge_account === s.providerAccount));
+    return row && row.conversation_key === await this.canonicalKey(s) &&
+      (row.knowledge_channel === null || row.knowledge_channel === s.channel && row.knowledge_account === s.providerAccount) ? row.conversation_key : null;
   }
   protected async task(s: KnowledgeScope, row: any): Promise<KnowledgeTask | null> {
     if (!row) return null;
@@ -70,6 +73,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
       runAttempts: row.knowledge_run_attempts, maxRunAttempts: row.knowledge_max_runs,
       modelAttempts: row.knowledge_model_attempts, maxModelAttempts: row.knowledge_max_models,
       ...(row.knowledge_publication_v2 === true ? { publicationV2: true, finalOnly: Number(row.knowledge_fence) > row.knowledge_run_attempts } : {}),
+      ...(row.finalizationOutcomeVersion === 1 ? { finalizationOutcomeV1: true } : {}),
       checkpoint: row.knowledge_checkpoint, result: stored,
       resultDigest: row.knowledge_result_digest });
   }
@@ -92,14 +96,19 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
       }));
       return null;
     }
-    return this.result(this.db.rpc(this.lifecycleV2?'odin_transition_knowledge_v2':'odin_transition_knowledge_v1', { p_business: s.businessId, p_conversation: s.conversationId,
+    return this.result(this.transitionRequest(s, taskId, command, args));
+  }
+  private transitionRequest(s: KnowledgeScope, taskId: string, command: string, args: Record<string, unknown>) {
+    return this.db.rpc(this.lifecycleV2?'odin_transition_knowledge_v2':'odin_transition_knowledge_v1', { p_business: s.businessId, p_conversation: s.conversationId,
       p_task: taskId, p_channel: s.channel, p_account: s.providerAccount, p_command: command,
-      p_args: this.lifecycleV2 && ['claim','recover','finalize','claim_delivery','withdraw_result','native_dispatch'].includes(command)
-        ? { ...args, resultReaderVersion: 1 } : args }));
+      p_args: this.lifecycleV2 && ['claim','recover','finalize','finalize_outcome_v1','claim_delivery','withdraw_result','native_dispatch'].includes(command)
+        ? { ...args, resultReaderVersion: 1 } : args });
   }
   private token(t: TaskToken | DeliveryToken) { requireId(t.owner); boundedInteger(t.fence, 1, Number.MAX_SAFE_INTEGER); return { owner: t.owner, fence: t.fence }; }
-  private async receipt(s: KnowledgeScope, id: string, phase: 'finalize' | 'send', withdrawResult = false) {
-    const task = await this.get(s, id);
+  private async receipt(s: KnowledgeScope, id: string, phase: 'finalize' | 'send', withdrawResult = false, boundScope = false) {
+    const conversationKey = boundScope ? await this.scopedConversationKey(s) : null;
+    if (boundScope && conversationKey === null) return null;
+    const task = boundScope ? await this.readScopedTask(s, id) : await this.get(s, id);
     if (!task) return null;
     let candidate = task;
     if (withdrawResult) {
@@ -116,6 +125,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
     return { allowed: true, businessId: s.businessId, conversationId: s.conversationId, channel: s.channel,
       account: s.providerAccount, taskId: id, turnId: task.turnId, sequence: task.sequence,
       resultDigest: task.resultDigest, phase, checkedAt: new Date().toISOString(),
+      ...(conversationKey !== null ? { conversationKey } : {}),
       ...(withdrawResult ? { withdrawResult: true } : {}) };
   }
   async withdrawFinal(s: KnowledgeScope, taskId: string, deliveryId: string) {
@@ -144,6 +154,10 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
   async get(s: KnowledgeScope, id: string): Promise<KnowledgeTask | null> {
     s = snapshot(s);
     uuid(id); if (!await this.scope(s)) return null;
+    return this.readScopedTask(s, id);
+  }
+  private async readScopedTask(s: KnowledgeScope, id: string) {
+    uuid(id);
     return this.task(s, await this.result(this.db.from('odin_tasks').select('*').eq('business_id', s.businessId)
       .eq('conversation_id', s.conversationId).eq('knowledge_channel', s.channel).eq('knowledge_account', s.providerAccount)
       .eq('id', id).eq('task_type', 'knowledge_async_v1').not('knowledge_turn_id', 'is', null).maybeSingle()));
@@ -151,7 +165,7 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
   async claim(s: KnowledgeScope, id: string, owner: string, leaseMs: number) {
     s = snapshot(s);
     requireId(owner); boundedInteger(leaseMs, 1, 30000);
-    return this.task(s, await this.transition(s, id, 'claim', { owner, leaseMs }));
+    return this.task(s, await this.transition(s, id, 'claim', { owner, leaseMs, finalizationOutcomeVersion: 1 }));
   }
   async renew(s: KnowledgeScope, t: TaskToken, leaseMs: number) { boundedInteger(leaseMs, 1, 30000); return Boolean(await this.transition(s, t.taskId, 'renew', { ...this.token(t), leaseMs })); }
   async ownsLease(s: KnowledgeScope, t: TaskToken): Promise<boolean> {
@@ -188,16 +202,58 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
   async rejectDelivery(s:KnowledgeScope,taskId:string,deliveryId:string) {
     return this.lifecycleV2?Boolean(await this.transition(s,taskId,'reject_delivery',{deliveryId})):false;
   }
+  private async prepareFinalizationReceipt(s: KnowledgeScope, taskId: string, token: ReturnType<typeof this.token>, boundScope = false) {
+    let authority = await this.receipt(s, taskId, 'finalize', false, boundScope);
+    if (!authority && this.lifecycleV2) {
+      const withdrawal = await this.receipt(s, taskId, 'finalize', true);
+      if (withdrawal && await this.transition(s, taskId, 'withdraw_result', { ...token, authority: withdrawal }))
+        authority = await this.receipt(s, taskId, 'finalize', false, boundScope);
+    }
+    return authority;
+  }
   async finalize(s: KnowledgeScope, t: TaskToken) {
     s = snapshot(s);
     t = snapshot(t);
-    let authority = await this.receipt(s, t.taskId, 'finalize');
-    if (!authority && this.lifecycleV2) {
-      const withdrawal = await this.receipt(s, t.taskId, 'finalize', true);
-      if (withdrawal && await this.transition(s, t.taskId, 'withdraw_result', { ...this.token(t), authority: withdrawal }))
-        authority = await this.receipt(s, t.taskId, 'finalize');
-    }
-    return authority ? this.delivery(await this.transition(s, t.taskId, 'finalize', { ...this.token(t), authority })) : null;
+    const token = this.token(t);
+    const authority = await this.prepareFinalizationReceipt(s, t.taskId, token);
+    return authority ? this.delivery(await this.transition(s, t.taskId, 'finalize', { ...token, authority })) : null;
+  }
+  async finalizeWithOutcome(s: KnowledgeScope, t: TaskToken): Promise<KnowledgeFinalizationOutcome> {
+    s = snapshot(s);
+    t = snapshot(t);
+    const args = this.token(t);
+    // Receipt creation follows the final live authority check. The RPC
+    // rechecks the captured canonical key under its conversation row lock.
+    const authority = await this.prepareFinalizationReceipt(s, t.taskId, args, true);
+    if (!authority) return { kind: 'REFUSED', reason: 'LIVE_AUTHORITY_UNAVAILABLE' };
+    try {
+      const { data: result, error } = await knowledgeDatabaseRead(
+        this.transitionRequest(s, t.taskId, 'finalize_outcome_v1', { ...args, authority }));
+      if (error && ['55P03', '40001', '40P01'].includes(error.code))
+        return { kind: 'INFRASTRUCTURE_ROLLED_BACK' };
+      if (error || result?.finalizationOutcomeVersion !== 1)
+        return this.reconcileFinalization(s, t, authority);
+      if (result.kind === 'ALREADY_COMMITTED') return { kind: 'ALREADY_COMMITTED' };
+      if (result.kind === 'REFUSED' && finalizationRefusals.includes(result.reason as FinalizationRefusal))
+        return { kind: 'REFUSED', reason: result.reason };
+      const delivery = result.kind === 'COMMITTED' ? this.delivery(result.delivery) : null;
+      if (delivery?.taskId === t.taskId && delivery.kind === 'final') return { kind: 'COMMITTED', delivery };
+    } catch { /* The database may have committed even if the response was lost. */ }
+    return this.reconcileFinalization(s, t, authority);
+  }
+  private async reconcileFinalization(s: KnowledgeScope, t: TaskToken, authority: { resultDigest: string | null; conversationKey?: string }): Promise<KnowledgeFinalizationOutcome> {
+    try {
+      const task = await this.get(s, t.taskId);
+      if (task?.state === 'FINALIZED' && task.result && task.resultDigest === authority.resultDigest) {
+        const row = await this.result(this.db.from('odin_outbox').select('delivery_key,recipient_key,artifact')
+          .eq('business_id', s.businessId).eq('conversation_id', s.conversationId).eq('channel', s.channel)
+          .eq('knowledge_task_id', t.taskId).eq('knowledge_kind', 'final').maybeSingle());
+        if (row?.delivery_key === `knowledge:v1:${task.turnId}:final` &&
+          row.recipient_key === authority.conversationKey && row.artifact?.requiresLiveAuthorization === true && row.artifact.text === task.result.text)
+          return { kind: 'ALREADY_COMMITTED' };
+      }
+    } catch { /* A failed reconciliation read cannot prove whether the commit happened. */ }
+    return { kind: 'INFRASTRUCTURE_AMBIGUOUS' };
   }
   async enqueueProgress(s: KnowledgeScope, id: string, text: string) {
     s = snapshot(s);

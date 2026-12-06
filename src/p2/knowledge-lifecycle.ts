@@ -46,7 +46,7 @@ export type KnowledgeTask = Readonly<{
   acceptedAt: number; expiresAt: number; input: KnowledgeInput;
   state: ProcessingState; revision: number; fence: number; lease: Lease | null;
   runAttempts: number; maxRunAttempts: number; modelAttempts: number; maxModelAttempts: number;
-  publicationV2?: boolean; finalOnly?: boolean;
+  publicationV2?: boolean; finalOnly?: boolean; finalizationOutcomeV1?: boolean;
   checkpoint: Checkpoint | null; result: VerifiedKnowledge | ConfiguredResult | null; resultDigest: string | null;
 }>;
 export type KnowledgeDelivery = Readonly<{
@@ -62,6 +62,17 @@ export type DeliveryOutcome =
   | Readonly<{ kind: 'API_ACCEPTED'; providerMessageId: string }>
   | Readonly<{ kind: 'DEFINITIVELY_UNSENT'; retryable: boolean; retryAfterMs?:number }>
   | Readonly<{ kind: 'AMBIGUOUS' }>;
+
+export const finalizationRefusals = [
+  'SCOPE_OR_BINDING_REFUSED', 'CONVERSATION_SUPERSEDED', 'HARD_DEADLINE_EXPIRED',
+  'INVALID_LEASE', 'STALE_FENCE', 'RESULT_OR_DIGEST_MISMATCH', 'CONFIGURED_AUTHORITY_MISMATCH',
+  'AUTHORITY_RECEIPT_EXPIRED', 'AUTHORITY_RECEIPT_FUTURE',
+] as const;
+export type FinalizationRefusal = typeof finalizationRefusals[number];
+export type KnowledgeFinalizationOutcome =
+  | Readonly<{ kind: 'COMMITTED'; delivery: KnowledgeDelivery }>
+  | Readonly<{ kind: 'ALREADY_COMMITTED' | 'INFRASTRUCTURE_AMBIGUOUS' | 'INFRASTRUCTURE_ROLLED_BACK' }>
+  | Readonly<{ kind: 'REFUSED'; reason: FinalizationRefusal | 'LIVE_AUTHORITY_UNAVAILABLE' | 'LEGACY_UNCLASSIFIED' }>;
 
 /** Trusted server-side reauthorization port, NOT a customer-supplied proof.
  * Must validate live tenant/provider scope, every captured source revision and
@@ -95,6 +106,7 @@ export interface KnowledgeLifecycleRepository {
   withdrawFinal?(scope: KnowledgeScope, taskId: string, deliveryId: string): Promise<KnowledgeTask | null>;
   rejectDelivery?(scope:KnowledgeScope,taskId:string,deliveryId:string):Promise<boolean>;
   finalize(scope: KnowledgeScope, token: TaskToken): Promise<KnowledgeDelivery | null>;
+  finalizeWithOutcome?(scope: KnowledgeScope, token: TaskToken): Promise<KnowledgeFinalizationOutcome>;
   enqueueProgress(scope: KnowledgeScope, taskId: string, text: string): Promise<KnowledgeDelivery | null>;
   claimDelivery(scope: KnowledgeScope, deliveryId: string, owner: string, leaseMs: number): Promise<KnowledgeDelivery | null>;
   settleDelivery(scope: KnowledgeScope, token: DeliveryToken, outcome: DeliveryOutcome): Promise<boolean>;

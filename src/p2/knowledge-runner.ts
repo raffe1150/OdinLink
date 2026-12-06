@@ -2,7 +2,7 @@ import { configuredResultProtocol, type ConfiguredResult } from './configured-re
 import { knowledgeOperation, knowledgeOperationSignal, knowledgeExecutionDeadline, KNOWLEDGE_OPERATION_LIMITS } from './knowledge-operation';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
 import { durableTiming, durableTraceFor, emitDurableExecutionSummary, emitDurableTiming, inDurableTrace, timeDurableWork } from './durable-knowledge-trace';
-import { boundedInteger, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, snapshot, type Checkpoint, type DeliveryOutcome, type DeliveryToken,
+import { boundedInteger, type KnowledgeFinalizationOutcome, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, snapshot, type Checkpoint, type DeliveryOutcome, type DeliveryToken,
   type KnowledgeAuthority, type KnowledgeDelivery, type KnowledgeLifecycleRepository, type KnowledgeScope, type KnowledgeTask,
   type TaskToken, type VerifiedKnowledge } from './knowledge-lifecycle';
 
@@ -168,11 +168,24 @@ export class KnowledgeRunner {
         current();
         // Repository invokes its trusted live authority dependency anew here,
         // including for recovered VERIFIED tasks. Stored flags grant no authority.
-        const delivery = await timeDurableWork('finalize', () =>
-          knowledgeOperation(()=>this.repository.finalize(scope, token),{signal,deadlineAt:claimed.expiresAt,timeoutMs:15000}));
-        if (delivery) this.event(claimed, 'finalized');
-        else this.event(claimed,await knowledgeOperation(()=>this.repository.fail(scope,token),{signal})?'failed':'lease_lost');
-        return delivery;
+        const outcome = await timeDurableWork('finalize', () =>
+          knowledgeOperation(async (): Promise<KnowledgeFinalizationOutcome> => {
+            if (claimed.finalizationOutcomeV1 && this.repository.finalizeWithOutcome) return this.repository.finalizeWithOutcome(scope, token);
+            const delivery = await this.repository.finalize(scope, token);
+            return delivery ? { kind: 'COMMITTED', delivery } : { kind: 'REFUSED', reason: 'LEGACY_UNCLASSIFIED' };
+          }, { signal, deadlineAt: claimed.expiresAt, timeoutMs: 15000 }));
+        emitDurableTiming(claimedTrace.turn, 'finalization_outcome', {
+          outcome: outcome.kind, ...(outcome.kind === 'REFUSED' ? { reason: outcome.reason } : {}),
+        });
+        if (outcome.kind === 'COMMITTED') {
+          this.event(claimed, 'finalized');
+          return outcome.delivery;
+        }
+        // Discovery owns an existing outbox. The fenced fail transition cannot
+        // change a committed task if the RPC response was ambiguous.
+        if (outcome.kind !== 'ALREADY_COMMITTED')
+          this.event(claimed,await knowledgeOperation(()=>this.repository.fail(scope,token),{signal})?'failed':'lease_lost');
+        return null;
       });
     } catch (error) {
       primaryFailure = error;

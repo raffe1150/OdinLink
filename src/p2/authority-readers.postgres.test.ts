@@ -10,7 +10,7 @@ import { captureVerified, type KnowledgeScope, type KnowledgeTask, resultDigest,
 import { NativeKnowledgeRuntime } from './native-knowledge-runtime';
 import { createKnowledgeAuthority } from './knowledge-authority';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
-import { deliverKnowledge } from './knowledge-runner';
+import { deliverKnowledge, KnowledgeRunner } from './knowledge-runner';
 import { configureDurablePublicationScope } from './durable-publication-scope';
 import { SupabaseOrderedKnowledgeRepository } from './supabase-ordered-knowledge-repository';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
@@ -19,6 +19,7 @@ const file = (path: string) => readFileSync(path, 'utf8');
 const literal = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 const json = (value: unknown) => literal(JSON.stringify(value)) + '::jsonb';
 const migrations = 'supabase/migrations/';
+const finalizationPackage = 'docs/designs/verified-finalization-outcome-v1/';
 const candidate = file(migrations + '20261202191534_odin_authority_readers.sql');
 const baseline = file('tests/security/production-shaped-fixture.sql')
   .replace(/^CREATE TABLE public\.(?:knowledge_sources|knowledge_chunks|channel_connections|channel_authorization_sessions)\s*\(.*;$/gmu, '');
@@ -431,6 +432,17 @@ test('reader-first migration over the actual checked-in lifecycle, Knowledge and
          pins:[pinKey(livePin.id,'documentary')],state:'verified',reason:'none'},
       ]};
   }
+  const fingerprintQuery = file(finalizationPackage+'capture-fingerprints.sql');
+  const fingerprintSelect = fingerprintQuery.slice(fingerprintQuery.indexOf('with expected('), fingerprintQuery.lastIndexOf('rollback;')).trim().replace(/;$/u,'');
+  const fingerprints = () => JSON.parse(pg.sql(`SELECT jsonb_agg(q ORDER BY q.signature) FROM (${fingerprintSelect}) q;`));
+  const baselineFunctions = fingerprints();
+  pg.sql(file(finalizationPackage+'forward.sql'));
+  const publishedFunctions = fingerprints();
+  const functionMetadata = (rows: ReturnType<typeof fingerprints>) =>
+    rows.map(({definition, definition_sha256, body_sha256, ...metadata}: Record<string, unknown>)=>metadata);
+  assert.deepEqual(functionMetadata(publishedFunctions),functionMetadata(baselineFunctions));
+  assert.ok(publishedFunctions.every((row: {service_role_execute:boolean; anon_execute:boolean; authenticated_execute:boolean})=>
+    row.service_role_execute && !row.anon_execute && !row.authenticated_execute));
   const fresh = await forAcceptance();
   const mixed = mixedResult(fresh.task);
   const bytes = configuredResultBytes(mixed);
@@ -445,7 +457,60 @@ test('reader-first migration over the actual checked-in lifecycle, Knowledge and
   assert.equal(await repo.verified(fresh.task.scope,fresh.token,mixed),true);
   assert.equal(await repo.verified(fresh.task.scope,fresh.token,mixed),false);
   assert.equal((await repo.get(fresh.task.scope,fresh.task.id))?.resultDigest,envelopeDigest(mixed));
-  const mixedDelivery=await repo.finalize(fresh.task.scope,fresh.token);
+  const configuredTask=(await repo.get(fresh.task.scope,fresh.task.id))!;
+  const finalizeCommand=(task:KnowledgeTask,token:typeof fresh.token, action:string,allowed=true)=>
+    command(task,action,{...token,resultReaderVersion:1,
+      authority:{...replyReceipt(task,'finalize'),conversationKey:key(task.scope),allowed}});
+  const holdParent=()=>pg.holdTransaction('SELECT id FROM public.businesses WHERE id=3 FOR UPDATE;');
+  const transitionSignature='public.odin_transition_knowledge_v2(bigint,uuid,uuid,text,text,text,jsonb)';
+  const configuredRows=()=>JSON.parse(pg.sql(`SELECT jsonb_build_object(
+    'task',(SELECT to_jsonb(t) FROM odin_tasks t WHERE t.id=${literal(configuredTask.id)}),
+    'outbox',(SELECT coalesce(jsonb_agg(to_jsonb(o) ORDER BY o.id),'[]'::jsonb) FROM odin_outbox o
+      WHERE o.knowledge_task_id=${literal(configuredTask.id)}));`));
+  const unchanged=configuredRows();
+  for (const action of ['finalize','finalize_outcome_v1']) {
+    await t.test(action+' takes the configured parent lock before conversation and task',async t=>{
+      // Widen the observation window only. Exercise the installed 50ms setting separately below.
+      pg.sql('ALTER FUNCTION '+transitionSignature+" SET lock_timeout='2s';");
+      try {
+        const releaseParent=await holdParent();
+        const waiter='configured_order_'+action;
+        const pending=pg.sqlAsync(finalizeCommand(configuredTask,fresh.token,action,false),waiter);
+        const drained=pending.catch(()=>undefined);
+        try {
+          await blocked(pg,waiter);
+          const probe=pg.sql(`BEGIN;
+            SELECT id FROM public.odin_conversations WHERE id=${literal(configuredTask.scope.conversationId)} FOR UPDATE NOWAIT;
+            SELECT id FROM public.odin_tasks WHERE id=${literal(configuredTask.id)} FOR UPDATE NOWAIT;
+            ROLLBACK;`);
+          assert.deepEqual(probe.split('\n'),[configuredTask.scope.conversationId,configuredTask.id]);
+          t.diagnostic('Both child rows were immediately lockable while the finalizer waited on the business row');
+        } finally {
+          await releaseParent();
+          await drained;
+        }
+        const result=await pending;
+        if (action==='finalize') assert.equal(result,'');
+        else assert.equal(JSON.parse(result).reason,'SCOPE_OR_BINDING_REFUSED');
+      } finally {
+        pg.sql('ALTER FUNCTION '+transitionSignature+" SET lock_timeout='50ms';");
+      }
+    });
+  }
+  await t.test('configured lock timeout leaves the sealed result and outbox unchanged',async()=>{
+    assert.deepEqual(fingerprints(),publishedFunctions);
+    for(const action of ['finalize','finalize_outcome_v1']) {
+      const releaseParent=await holdParent();
+      try {
+        await assert.rejects(pg.sqlAsync(finalizeCommand(configuredTask,fresh.token,action),'configured_timeout_'+action),
+          /lock timeout/u);
+      } finally { await releaseParent(); }
+      assert.deepEqual(configuredRows(),unchanged);
+    }
+  });
+  const mixedOutcome=await repo.finalizeWithOutcome(fresh.task.scope,fresh.token);
+  assert.equal(mixedOutcome.kind,'COMMITTED');
+  const mixedDelivery=mixedOutcome.kind==='COMMITTED' ? mixedOutcome.delivery : null;
   assert.equal(mixedDelivery?.text,mixed.text);
   assert.ok(mixedDelivery);
   const claimedMixed=await repo.claimDelivery(fresh.task.scope,mixedDelivery.id,'sender',15000);
@@ -455,6 +520,34 @@ test('reader-first migration over the actual checked-in lifecycle, Knowledge and
   assert.equal(await repo.consumeConfiguredDispatch(fresh.task.scope,mixedSend,fresh.task.id,envelopeDigest(mixed)),false);
   assert.equal(await repo.settleDelivery(fresh.task.scope,mixedSend,{kind:'API_ACCEPTED',providerMessageId:'mixed-fixture'}),true);
 
+  await t.test('concurrent configured finalizers commit one exact artifact and reconcile it',async()=>{
+    const fixture=await forAcceptance();
+    const result=mixedResult(fixture.task);
+    assert.ok(await repo.verified(fixture.task.scope,fixture.token,result));
+    const task=(await repo.get(fixture.task.scope,fixture.task.id))!;
+    const contenders=await Promise.all(['configured_final_a','configured_final_b'].map(async name=>
+      JSON.parse(await pg.sqlAsync(finalizeCommand(task,fixture.token,'finalize_outcome_v1'),name))));
+    assert.deepEqual(contenders.map(outcome=>outcome.kind).sort(),['ALREADY_COMMITTED','COMMITTED']);
+    const commit=contenders.find(outcome=>outcome.kind==='COMMITTED');
+    const persisted=JSON.parse(pg.sql(`SELECT jsonb_agg(jsonb_build_object('id',id,'artifact',artifact))
+      FROM odin_outbox WHERE knowledge_task_id=${literal(task.id)} AND knowledge_kind='final';`));
+    assert.deepEqual(persisted,[{id:commit.delivery.id,artifact:{text:result.text,requiresLiveAuthorization:true}}]);
+    assert.deepEqual(await repo.finalizeWithOutcome(task.scope,fixture.token),{kind:'ALREADY_COMMITTED'});
+    assert.deepEqual((await repo.get(task.scope,task.id))?.result,result);
+  });
+  const expiredGeneration=await forAcceptance();
+  assert.ok(await repo.verified(expiredGeneration.task.scope,expiredGeneration.token,mixedResult(expiredGeneration.task)));
+  const beforeWriter=(await repo.get(expiredGeneration.task.scope,expiredGeneration.task.id))!;
+  pg.sql(catalog(709,revisions(pg).catalog_generation));
+  const rejected=JSON.parse(pg.sql(command(beforeWriter,'finalize_outcome_v1',{
+    ...expiredGeneration.token,resultReaderVersion:1,authority:{...replyReceipt(beforeWriter,'finalize'),conversationKey:key(beforeWriter.scope)},
+  })));
+  assert.equal(rejected.reason,'CONFIGURED_AUTHORITY_MISMATCH');
+  assert.equal((await repo.get(beforeWriter.scope,beforeWriter.id))?.resultDigest,beforeWriter.resultDigest);
+  pg.sql(catalog(700,revisions(pg).catalog_generation));
+  pg.sql(file(finalizationPackage+'rollback.sql'));
+  assert.deepEqual(fingerprints(),baselineFunctions);
+  assert.equal((await repo.get(fresh.task.scope,fresh.task.id))?.resultDigest,envelopeDigest(mixed));
   const changed=await forAcceptance(), staleTyped=mixedResult(changed.task);
   const catalogWriter=await pg.holdTransaction(catalog(710,revisions(pg).catalog_generation),'COMMIT');
   const competingAccept=command(changed.task,'verified',{...changed.token,result:staleTyped,
@@ -467,4 +560,304 @@ test('reader-first migration over the actual checked-in lifecycle, Knowledge and
   assert.equal((await repo.get(changed.task.scope,changed.task.id))?.resultDigest,resultDigest(unavailable));
   assert.equal(pg.sql('SELECT md5(coalesce(string_agg(r::text,\'|\' ORDER BY r::text),\'\')) FROM ai_money.reservations r;'),priorMoney);
 
+});
+
+test('versioned finalization reliability on disposable PostgreSQL 17', async t=>{
+  const pg=setup();
+  t.after(()=>pg.close());
+  pg.sql(candidate);
+  pg.sql(file(migrations+'20261203090000_odin_mixed_reference_producer.sql'));
+  const rpcSignature='public.odin_transition_knowledge_v2(bigint,uuid,uuid,text,text,text,jsonb)';
+  const snapshotSideEffects=()=>pg.sql(`SELECT jsonb_build_array(
+    (SELECT count(*) FROM ai_money.reservations),(SELECT count(*) FROM appointments),
+    (SELECT count(*) FROM booking_slot_reservations),(SELECT count(*) FROM booking_result_outbox));`);
+  const sideEffects=snapshotSideEffects();
+  const key=(scope:KnowledgeScope)=>'finalization-fixture-'+scope.conversationId;
+  const complete=captureVerified({
+    protocol:'evidence-first-v2', independentlyVerified:true,completeRequiredFacts:true,
+    text:'Parking is in the courtyard. — موقف السيارات في الفناء.',sources:[{id:'offline-doc',revision:'r1'}],
+  });
+  const partial=captureVerified({
+    ...complete,protocol:'evidence-first-partial-v1',independentlyVerified:true,completeRequiredFacts:false,
+    text:'Parking is in the courtyard. I can’t verify whether it is free.',
+  });
+  const unavailable=safeUnavailableKnowledge('ar');
+  let scopeDelay=0, transitDelay=0, authorityFinished=false, sawFault=false;
+  let infrastructureFault:'commit'|'no-commit'|'rollback'|null=null;
+  let repositoryCallsAfterAuthority:string[]=[];
+  let applicationReceiptAge=0;
+  let afterReceipt: (()=>void) | undefined;
+  let inFlightRpc: Promise<unknown> | undefined;
+  let currentSourceRevision='r1';
+  const createRepo=(database=pg.db)=>new SupabaseOrderedKnowledgeRepository(database,async scope=>{
+    if (authorityFinished) {
+      repositoryCallsAfterAuthority.push('canonicalKey');
+      await pause(scopeDelay);
+    }
+    return key(scope);
+  },async task=>{
+    if (task.result?.sources.some(pin=>pin.revision!==currentSourceRevision)) return false;
+    authorityFinished=true;
+    return true;
+  },true);
+  const wrappedDb={
+    from:(table:string)=>{
+      if (authorityFinished) repositoryCallsAfterAuthority.push('from:'+table);
+      return pg.db.from(table);
+    },
+    rpc:(name:string,args:Record<string,unknown>)=>{
+      const operation=Promise.resolve().then(async()=>{
+        const payload=args.p_args as {authority?:{checkedAt:string}};
+        if (args.p_command!=='finalize_outcome_v1' && args.p_command!=='finalize') return pg.db.rpc(name,args);
+        repositoryCallsAfterAuthority.push('finalize dispatch');
+        applicationReceiptAge=Date.now()-Date.parse(payload.authority!.checkedAt);
+        authorityFinished=false;
+        afterReceipt?.();
+        if (transitDelay) await pause(transitDelay);
+        if (infrastructureFault==='no-commit') return {data:null,error:new Error('opaque connection failure')};
+        if (infrastructureFault==='rollback') return {data:null,error:{code:'55P03'}};
+        const response=await pg.db.rpc(name,args);
+        if (infrastructureFault==='commit' && args.p_command==='finalize_outcome_v1') {
+          assert.equal(response.data.kind,'COMMITTED');
+          sawFault=true;
+          return {data:null,error:new Error('opaque lost response')};
+        }
+        return response;
+      });
+      if (args.p_command==='finalize_outcome_v1') inFlightRpc=operation;
+      return operation;
+    },
+  };
+  const repo=createRepo(wrappedDb);
+  const ordinaryRepo=new SupabaseOrderedKnowledgeRepository(pg.db,async scope=>key(scope),async()=>true,true);
+  let serial=0;
+  async function running(channel:KnowledgeScope['channel']='telegram',result:ReturnType<typeof captureVerified>=complete,legacy=false,provided?:KnowledgeScope) {
+    authorityFinished=false;
+    const scope:KnowledgeScope=provided??{businessId:3,channel,conversationId:randomUUID(),providerAccount:'123456'};
+    if (!provided) pg.sql(`INSERT INTO public.odin_conversations(id,business_id,conversation_key)
+      VALUES(${literal(scope.conversationId)},3,${literal(key(scope))});`);
+    const order={atMs:Math.floor((Date.now()-3000)/1000)*1000,sequence:channel==='telegram'?++serial:null};
+    const owner=randomUUID(), event=randomUUID();
+    await ordinaryRepo.intake(scope,event,order,'begin',owner,'synthetic',undefined,75000,legacy?undefined:4);
+    await ordinaryRepo.intake(scope,event,order,'prepare',owner,'',{question:'Where is parking?',language:'ar',history:[]});
+    const accepted=await ordinaryRepo.intake(scope,event,order,'reconcile',owner);
+    const task=await ordinaryRepo.claim(scope,accepted.result.acceptance!.task!.id,'worker',15000);
+    assert.ok(task);
+    const token={taskId:task.id,owner:'worker',fence:task.fence};
+    assert.ok(await ordinaryRepo.verified(scope,token,result));
+    return { task:(await ordinaryRepo.get(scope,task.id))!, token, cap:task.finalizationOutcomeV1 };
+  }
+  const outboxCount=(task:KnowledgeTask)=>pg.sql(`SELECT count(*) FROM odin_outbox WHERE knowledge_task_id=${literal(task.id)} AND knowledge_kind='final';`);
+  const state=(task:KnowledgeTask)=>ordinaryRepo.get(task.scope,task.id);
+  const failIfExecuted=async()=>{assert.fail('Sealed fixture must never execute a model');};
+  const run=(task:KnowledgeTask)=>new KnowledgeRunner(repo,failIfExecuted,'worker').run(task.scope,task.id);
+  const release=(task:KnowledgeTask)=>pg.sql(`UPDATE public.odin_tasks SET knowledge_lease_until=clock_timestamp()-interval '1 second'
+    WHERE id=${literal(task.id)};`);
+  const receipt=(task:KnowledgeTask)=>({...replyReceipt(task,'finalize'),conversationKey:key(task.scope)});
+  type Fixture=Awaited<ReturnType<typeof running>>;
+  const reply=(f:Fixture,patch:Record<string,unknown>={},token:Record<string,unknown>={})=>
+    JSON.parse(pg.sql(command(f.task,'finalize_outcome_v1',{
+      ...f.token,...token,resultReaderVersion:1,authority:{...receipt(f.task),...patch},
+    })));
+  const refused=(reason:string)=>({finalizationOutcomeVersion:1,kind:'REFUSED',reason});
+
+  await t.test('legacy baseline delay reaches null, FAILED and no final outbox',async t=>{
+    const f=await running();
+    assert.equal(f.cap,undefined);
+    release(f.task);
+    scopeDelay=1400;
+    repositoryCallsAfterAuthority=[];
+    assert.equal(await run(f.task),null);
+    assert.equal((await state(f.task))?.state,'FAILED');
+    assert.equal((await state(f.task))?.resultDigest,f.task.resultDigest);
+    assert.equal(outboxCount(f.task),'0');
+    assert.deepEqual(repositoryCallsAfterAuthority,['from:odin_conversations','canonicalKey','finalize dispatch']);
+    assert.ok(applicationReceiptAge>=1400);
+    t.diagnostic('Baseline receipt age at RPC dispatch: '+applicationReceiptAge+' ms');
+  });
+  await t.test('migration pins definitions and service role ACL',()=>{
+    pg.sql('GRANT EXECUTE ON FUNCTION '+rpcSignature+' TO authenticated;');
+    assert.throws(()=>pg.sql(file(finalizationPackage+'forward.sql')),/odin_finalization_outcome_fingerprint/u);
+    pg.sql('REVOKE EXECUTE ON FUNCTION '+rpcSignature+' FROM authenticated;');
+    pg.sql(file(finalizationPackage+'forward.sql'));
+    assert.equal(pg.sql("SELECT has_function_privilege('anon',"+literal(rpcSignature)+",'EXECUTE'),has_function_privilege('authenticated',"+literal(rpcSignature)+",'EXECUTE'),has_function_privilege('service_role',"+literal(rpcSignature)+",'EXECUTE');"),'f|f|t');
+  });
+  await t.test('corrected path skips the expensive re-read before dispatch across four channels, partial and legacy',async t=>{
+    for (const [channel,result,legacy,wait] of [
+      ['telegram',complete,false,0],['whatsapp',partial,false,360],
+      ['instagram',unavailable,false,900],['messenger',complete,true,0],
+    ] as const) {
+      const fixture=await running(channel,result,legacy);
+      assert.equal(fixture.cap,true);
+      release(fixture.task);
+      scopeDelay=1400;
+      transitDelay=wait;
+      repositoryCallsAfterAuthority=[];
+      const final=await run(fixture.task);
+      assert.equal(final?.text,result.text);
+      assert.equal((await state(fixture.task))?.resultDigest,fixture.task.resultDigest);
+      assert.equal(outboxCount(fixture.task),'1');
+      assert.deepEqual(repositoryCallsAfterAuthority,['finalize dispatch']);
+      assert.ok(applicationReceiptAge<100);
+      t.diagnostic(channel+' receipt age at RPC dispatch: '+applicationReceiptAge+' ms; injected transit: '+wait+' ms');
+    }
+    transitDelay=0;
+  });
+  await t.test('real post-receipt delay refuses and persists exact verified result',async t=>{
+    for (const delay of [1000,1400,1550]) {
+      const f=await running();
+      transitDelay=delay;
+      const start=performance.now();
+      assert.deepEqual(await repo.finalizeWithOutcome(f.task.scope,f.token),
+        {kind:'REFUSED',reason:'AUTHORITY_RECEIPT_EXPIRED'});
+      t.diagnostic(delay+' ms injected, repository round trip '+Math.round(performance.now()-start)+' ms');
+      assert.equal(outboxCount(f.task),'0');
+      assert.deepEqual((await state(f.task))?.result,complete);
+    }
+    transitDelay=0;
+  });
+  await t.test('operation timeout remains ambiguous even if SQL refuses later',async t=>{
+    const f=await running();
+    transitDelay=3050;
+    const start=performance.now();
+    assert.deepEqual(await repo.finalizeWithOutcome(f.task.scope,f.token),{kind:'INFRASTRUCTURE_AMBIGUOUS'});
+    const response=await inFlightRpc as {data:{reason:string}};
+    assert.equal(response.data.reason,'AUTHORITY_RECEIPT_EXPIRED');
+    t.diagnostic('3050 ms injected transit, including offline reconciliation and late SQL refusal: '+Math.round(performance.now()-start)+' ms');
+    transitDelay=0;
+    assert.equal(outboxCount(f.task),'0');
+    assert.deepEqual((await state(f.task))?.result,complete);
+  });
+  await t.test('freshness classification on both sides of the database clock',async t=>{
+    for (const [offset,expected] of [[-1400,'AUTHORITY_RECEIPT_EXPIRED'],[500,'AUTHORITY_RECEIPT_FUTURE'],[-100,'COMMITTED'],[25,'COMMITTED']] as const) {
+      const f=await running();
+      // This SQL statement bounds the guard time using PostgreSQL's own clock.
+      // For the +25 ms case allow 30 ms of transit so the receipt is valid.
+      const args={...f.token,resultReaderVersion:1,authority:receipt(f.task)};
+      const call=command(f.task,'finalize_outcome_v1').split('SELECT ')[1].replace(/,'\{\}'::jsonb\);$/u,',payload.args)');
+      const measured=JSON.parse(pg.sql(asService+`WITH issued AS MATERIALIZED (SELECT clock_timestamp() AS n),
+        payload AS MATERIALIZED (SELECT n+interval '${offset} milliseconds' AS stamp,
+          jsonb_set(${json(args)},'{authority,checkedAt}',to_jsonb(n+interval '${offset} milliseconds')) AS args,
+          pg_sleep(${offset>0 && expected==='COMMITTED'?0.04:0}) FROM issued),
+        before_call AS MATERIALIZED (SELECT payload.*,clock_timestamp() AS before FROM payload),
+        result AS MATERIALIZED (SELECT payload.*, ${call} AS outcome FROM before_call payload)
+        SELECT jsonb_build_object('beforeMs',1000*extract(epoch from before-stamp),
+            'afterMs',1000*extract(epoch from clock_timestamp()-stamp),'result',outcome) FROM result;`));
+      assert.equal(measured.result.reason??measured.result.kind,expected);
+      t.diagnostic('Database clock bracket with '+offset+' ms offset: '+Number(measured.beforeMs).toFixed(3)+' to '+Number(measured.afterMs).toFixed(3)+' ms');
+    }
+  });
+  await t.test('commit-path expiry rolls back transactional writes',async t=>{
+    const f=await running();
+    pg.sql(`CREATE FUNCTION public.test_slow_final_insert() RETURNS trigger LANGUAGE plpgsql AS $func$
+      BEGIN IF NEW.knowledge_task_id=${literal(f.task.id)} THEN PERFORM pg_sleep(1.05); END IF; RETURN NEW; END $func$;
+      CREATE TRIGGER test_slow_final_insert BEFORE INSERT ON odin_outbox FOR EACH ROW EXECUTE FUNCTION public.test_slow_final_insert();`);
+    const start=performance.now();
+    assert.deepEqual(reply(f),refused('AUTHORITY_RECEIPT_EXPIRED'));
+    t.diagnostic('Guard passed before 1050 ms insert trigger; refusal after '+Math.round(performance.now()-start)+' ms');
+    assert.equal(outboxCount(f.task),'0');
+    assert.equal((await state(f.task))?.state,'VERIFIED');
+    assert.deepEqual((await state(f.task))?.result,complete);
+  });
+  await t.test('scope, recipient, digest, fencing, supersession, deadline and authority withdrawal fail closed',async()=>{
+    const f=await running();
+    for (const patch of [{businessId:88},{channel:'messenger'},{account:'elsewhere'},{conversationKey:'wrong-recipient'},
+      {phase:'send'},{checkedAt:'bad time'}]) {
+      assert.deepEqual(reply(f,patch),refused('SCOPE_OR_BINDING_REFUSED'));
+    }
+    for (const altered of [{businessId:88},{channel:'messenger' as const},{providerAccount:'elsewhere'}])
+      assert.deepEqual(reply({...f,task:{...f.task,scope:{...f.task.scope,...altered}}}),refused('SCOPE_OR_BINDING_REFUSED'));
+    const rebound=await running();
+    afterReceipt=()=>pg.sql(`UPDATE odin_conversations SET conversation_key='different-recipient-fixture'
+      WHERE id=${literal(rebound.task.scope.conversationId)};`);
+    assert.deepEqual(await repo.finalizeWithOutcome(rebound.task.scope,rebound.token),
+      {kind:'REFUSED',reason:'SCOPE_OR_BINDING_REFUSED'});
+    afterReceipt=undefined;
+    assert.equal(outboxCount(rebound.task),'0');
+    assert.deepEqual(reply(f,{resultDigest:'wrong'}),refused('RESULT_OR_DIGEST_MISMATCH'));
+    assert.deepEqual(reply(f,{}, {owner:'other'}),refused('INVALID_LEASE'));
+    assert.deepEqual(reply(f,{}, {fence:f.token.fence+1}),refused('STALE_FENCE'));
+    assert.equal(outboxCount(f.task),'0');
+    const due=await running();
+    pg.sql(`ALTER TABLE odin_tasks DISABLE TRIGGER USER;
+      UPDATE odin_tasks SET knowledge_accepted_at=clock_timestamp()-interval '2 seconds',
+      knowledge_expires_at=clock_timestamp()-interval '1 second' WHERE id=${literal(due.task.id)};
+      ALTER TABLE odin_tasks ENABLE TRIGGER USER;`);
+    assert.deepEqual(reply(due),refused('HARD_DEADLINE_EXPIRED'));
+    const expired=await running();
+    release(expired.task);
+    assert.deepEqual(reply(expired),refused('INVALID_LEASE'));
+    await running('telegram',complete,false,f.task.scope);
+    assert.deepEqual(reply(f),refused('CONVERSATION_SUPERSEDED'));
+    const changed=await running();
+    currentSourceRevision='r2';
+    scopeDelay=0;
+    const withdrawn=await repo.finalizeWithOutcome(changed.task.scope,changed.token);
+    assert.equal(withdrawn.kind,'COMMITTED');
+    if (withdrawn.kind==='COMMITTED') assert.equal(withdrawn.delivery.text,unavailable.text);
+    assert.equal(pg.sql(`SELECT knowledge_withdrawn_result->>'digest' FROM odin_tasks WHERE id=${literal(changed.task.id)}`),changed.task.resultDigest);
+    const denied=await running();
+    const nobody=new SupabaseOrderedKnowledgeRepository(pg.db,async scope=>key(scope),async()=>false,true);
+    assert.deepEqual(await nobody.finalizeWithOutcome(denied.task.scope,denied.token),{kind:'REFUSED',reason:'LIVE_AUTHORITY_UNAVAILABLE'});
+    assert.equal(outboxCount(denied.task),'0');
+    currentSourceRevision='r1';
+  });
+  await t.test('concurrent commit, already committed and response-loss reconciliation',async()=>{
+    const f=await running();
+    const sql=command(f.task,'finalize_outcome_v1',{...f.token,resultReaderVersion:1,authority:receipt(f.task)});
+    const concurrent=await Promise.all([pg.sqlAsync(sql,'finalize_a'),pg.sqlAsync(sql,'finalize_b')]);
+    assert.deepEqual(concurrent.map(row=>JSON.parse(row).kind).sort(),['ALREADY_COMMITTED','COMMITTED']);
+    assert.equal(outboxCount(f.task),'1');
+    assert.equal(reply(f).kind,'ALREADY_COMMITTED');
+    assert.equal(await ordinaryRepo.finalize(f.task.scope,f.token),null);
+    const anomalous=await running();
+    pg.sql(`INSERT INTO odin_outbox(business_id,conversation_id,schema_version,channel,recipient_key,delivery_key,artifact,status,attempt_count,
+      knowledge_task_id,knowledge_kind,knowledge_state)
+      VALUES(3,${literal(anomalous.task.scope.conversationId)},1,'telegram',${literal(key(anomalous.task.scope))},
+        ${literal('knowledge:v1:'+anomalous.task.turnId+':final')},${json({text:complete.text,requiresLiveAuthorization:true})},
+        'pending',0,${literal(anomalous.task.id)},'final','PENDING');`);
+    assert.deepEqual(reply(anomalous),refused('RESULT_OR_DIGEST_MISMATCH'));
+    assert.equal((await state(anomalous.task))?.state,'VERIFIED');
+    assert.equal(outboxCount(anomalous.task),'1');
+    const legacyWire=await running();
+    assert.equal((await ordinaryRepo.finalize(legacyWire.task.scope,legacyWire.token))?.text,complete.text);
+
+
+    const ackLost=await running();
+    release(ackLost.task);
+    infrastructureFault='commit';
+    assert.equal(await run(ackLost.task),null);
+    assert.ok(sawFault);
+    assert.equal(outboxCount(ackLost.task),'1');
+    assert.equal((await state(ackLost.task))?.state,'FINALIZED');
+    infrastructureFault='no-commit';
+    const missing=await running();
+    assert.deepEqual(await repo.finalizeWithOutcome(missing.task.scope,missing.token),{kind:'INFRASTRUCTURE_AMBIGUOUS'});
+    infrastructureFault='rollback';
+    assert.deepEqual(await repo.finalizeWithOutcome(missing.task.scope,missing.token),{kind:'INFRASTRUCTURE_ROLLED_BACK'});
+    infrastructureFault=null;
+    assert.equal(outboxCount(missing.task),'0');
+    assert.deepEqual((await state(missing.task))?.result,complete);
+    const workerUnknown=await running();
+    release(workerUnknown.task);
+    infrastructureFault='no-commit';
+    assert.equal(await run(workerUnknown.task),null);
+    infrastructureFault=null;
+    assert.equal(outboxCount(workerUnknown.task),'0');
+    assert.equal((await state(workerUnknown.task))?.state,'FAILED');
+    assert.deepEqual((await state(workerUnknown.task))?.result,complete);
+    // Existing controlled relinquishment remains available to the scheduler.
+    assert.equal(await ordinaryRepo.interrupt(missing.task.scope,missing.token),true);
+    assert.deepEqual((await state(missing.task))?.result,complete);
+  });
+  await t.test('rollback restores legacy wire behavior and preserves sealed data',async()=>{
+    const f=await running();
+    assert.equal(f.cap,true);
+    pg.sql(file(finalizationPackage+'rollback.sql'));
+    assert.equal((await state(f.task))?.resultDigest,f.task.resultDigest);
+    assert.equal((await ordinaryRepo.finalize(f.task.scope,f.token))?.text,complete.text);
+    assert.equal((await running()).cap,undefined);
+    assert.equal(snapshotSideEffects(),sideEffects);
+    assert.ok(pg.calls.every(name=>['odin_native_intake_v1','odin_native_intake_v2','odin_transition_knowledge_v2'].includes(name)));
+  });
 });
