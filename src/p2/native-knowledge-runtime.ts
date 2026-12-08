@@ -135,7 +135,7 @@ export class NativeKnowledgeRuntime {
       {businessId:target.businessId!,channel:target.channel,providerAccount:target.providerAccount,conversationId:target.conversationId}:null;
     const matches=(task:KnowledgeTask,target:TrustedDeliveryTarget)=>target.businessId===task.scope.businessId && target.conversationId===task.scope.conversationId &&
       target.taskId===task.id && target.channel===task.scope.channel && target.providerAccount===task.scope.providerAccount;
-    this.transport={authorize:authority,
+    this.transport={authorize:authority,authorizesDispatch:true,
       resolve:async task=>{const r=await this.bindings.resolve(task.scope);return r?{recipient:r.binding.recipient,channel:task.scope.channel,providerAccount:task.scope.providerAccount,
         businessId:task.scope.businessId,conversationId:task.scope.conversationId,taskId:task.id}:null;},
       eligible:async(task,target)=>matches(task,target) && (await this.bindings.resolve(task.scope))?.binding.recipient===target.recipient,
@@ -146,11 +146,12 @@ export class NativeKnowledgeRuntime {
         const before=await this.bindings.resolve(scope);
         if(!before || before.binding.recipient!==target.recipient)return noSend;
         const retryable = task.publicationV2 === true && !!task.result?.sources.length;
+        // Nothing has been dispatched yet: a denial or an authority exception is definitively unsent.
         try {
           if (!await authority(task,'send')) return {...noSend,retryable};
-        } catch (error) {
-          if (!retryable) throw error;
-          return {...noSend,retryable:true};
+        } catch {
+          this.event({stage:'native_authority_unavailable',turnId:task.turnId,channel:task.scope.channel});
+          return {...noSend,retryable};
         }
         // Meta customer-service window: the signed inbound event time, read once and re-applied at the final boundary below.
         const metaEventAt = scope.channel !== 'telegram' ? await this.bindings.eventTime(task) : null;

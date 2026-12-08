@@ -109,6 +109,10 @@ export interface KnowledgeLifecycleRepository {
   finalizeWithOutcome?(scope: KnowledgeScope, token: TaskToken): Promise<KnowledgeFinalizationOutcome>;
   enqueueProgress(scope: KnowledgeScope, taskId: string, text: string): Promise<KnowledgeDelivery | null>;
   claimDelivery(scope: KnowledgeScope, deliveryId: string, owner: string, leaseMs: number): Promise<KnowledgeDelivery | null>;
+  /** The exact live authority whose approval of the task for 'send' every
+   * claimDelivery lease requires. A runner may treat a granted claim as that
+   * authority's fresh approval only when it is the transport's own authority. */
+  readonly claimAuthority?: KnowledgeAuthority;
   settleDelivery(scope: KnowledgeScope, token: DeliveryToken, outcome: DeliveryOutcome): Promise<boolean>;
   recover(scope: KnowledgeScope): Promise<readonly KnowledgeTask[]>;
 }

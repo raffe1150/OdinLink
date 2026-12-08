@@ -28,6 +28,8 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
     protected readonly canonicalKey: (scope: KnowledgeScope) => Promise<string>,
     private readonly authority: KnowledgeAuthority,
     private readonly authorityReaders = false) {}
+  /** claimDelivery requires this authority's receipt before any lease. */
+  get claimAuthority(): KnowledgeAuthority { return this.authority; }
 
   protected async result(operation: PromiseLike<any>): Promise<any> {
     const { data, error } = await knowledgeDatabaseRead(operation);

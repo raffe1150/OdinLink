@@ -230,6 +230,13 @@ export interface GuardedKnowledgeTransport {
   resolve(task: KnowledgeTask): Promise<TrustedDeliveryTarget | null>;
   eligible(task: KnowledgeTask, target: TrustedDeliveryTarget): Promise<boolean>;
   send(target: TrustedDeliveryTarget, text: string, signal: AbortSignal, token?: DeliveryToken): Promise<DeliveryOutcome>;
+  /** Declares that send itself calls authorize(task, 'send') after re-reading
+   * its target and before any provider request, and that a denial or an
+   * authority exception returns DEFINITIVELY_UNSENT, retryable exactly when the
+   * result is a sourced publication-v2 result (one that may be withdrawn). A
+   * runner check just before send would repeat that full provider
+   * authorization with the same outcome. */
+  readonly authorizesDispatch?: true;
 }
 
 /** One bounded delivery attempt. Only definitively-unsent outcomes may retry;
@@ -267,15 +274,31 @@ export async function deliverKnowledge(repository: KnowledgeLifecycleRepository,
     ...(resolved.taskId?{taskId:resolved.taskId}:{})}):null;
     if(!target || typeof target.recipient!=='string' || !/^[^\u0000-\u0020\u007f]{1,256}$/u.test(target.recipient) || target.channel!==scope.channel || target.providerAccount!==scope.providerAccount ||
     !await step(()=>transport.eligible(task,target)))return reject();
-    if (!await authorized(task)) {
-      if (!canWithdraw()) return reject();
-      const safe = safeUnavailableKnowledge(task.input.language);
-      if (!await step(() => transport.authorize({ ...task!, result: safe, resultDigest: resultDigest(safe) }, 'send'))) return reject();
+    // A claim lease and a withdrawal each require this same authority's live
+    // approval (of the stored result, or of the safe result), so a granted
+    // claim or withdrawal is that check. Only a refusal pays for a separate
+    // evaluation, to tell stale facts or an unauthorizable safe result apart
+    // from a lost claim or transition.
+    const claimAuthorized = repository.claimAuthority !== undefined && repository.claimAuthority === transport.authorize;
+    const withdraw = async () => {
+      if (!canWithdraw()) { await reject(); return false; }
+      const safe = safeUnavailableKnowledge(task!.input.language);
+      const safeAuthorized = () => step(() => transport.authorize({ ...task!, result: safe, resultDigest: resultDigest(safe) }, 'send'));
+      if (!claimAuthorized && !await safeAuthorized()) { await reject(); return false; }
       const withdrawn = await step(() => repository.withdrawFinal!(scope, taskId, deliveryId));
-      if (!withdrawn) return null;
-      task = withdrawn;
+      if (!withdrawn) {
+        if (claimAuthorized && !await safeAuthorized()) await reject();
+        return false;
+      }
+      task = withdrawn; return true;
+    };
+    const claim = () => step(() => repository.claimDelivery(scope, deliveryId, owner, 15000));
+    if (!claimAuthorized && !await authorized(task) && !await withdraw()) return null;
+    delivery = await claim();
+    if (!delivery && claimAuthorized && !await authorized(task)) {
+      if (!await withdraw()) return null;
+      delivery = await claim();
     }
-    delivery=await step(()=>repository.claimDelivery(scope,deliveryId,owner,15000));
     if(!delivery || delivery.taskId!==taskId || !delivery.lease)return null;
     emitDurableTiming({ turnId: task.turnId, acceptedAt: task.acceptedAt, channel: scope.channel },
       'delivery_claimed', { durationMs: Date.now() - started, deliveryFence: delivery.fence, deliveryAttempt: delivery.attempts });
@@ -310,7 +333,10 @@ export async function deliverKnowledge(repository: KnowledgeLifecycleRepository,
   try {
     if(signal.aborted || Date.now()>=deadlineAt || !await step(()=>transport.eligible(task,target)))
       return settle({kind:'DEFINITIVELY_UNSENT',retryable:false});
-    if (!await authorized(task)) return settle({kind:'DEFINITIVELY_UNSENT',retryable:canWithdraw()});
+    // A dispatch-authorizing transport performs this exact check closer to the
+    // provider request, with the same DEFINITIVELY_UNSENT outcomes.
+    if (transport.authorizesDispatch !== true && !await authorized(task))
+      return settle({kind:'DEFINITIVELY_UNSENT',retryable:canWithdraw()});
     if (signal.aborted || Date.now()>=deadlineAt) return settle({kind:'DEFINITIVELY_UNSENT',retryable:false});
     event('send_claimed');entered=true;
     const outcome=await knowledgeOperation(sendSignal=>transport.send(target!,delivery!.text,sendSignal,token),{signal,deadlineAt,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.deliveryMs,factualResult:true});
