@@ -1,3 +1,4 @@
+import { messengerPageToken } from '../../tests/fixtures/messenger-page-token';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -860,4 +861,267 @@ test('versioned finalization reliability on disposable PostgreSQL 17', async t=>
     assert.equal(snapshotSideEffects(),sideEffects);
     assert.ok(pg.calls.every(name=>['odin_native_intake_v1','odin_native_intake_v2','odin_transition_knowledge_v2'].includes(name)));
   });
+});
+
+test('WhatsApp LIMITED durable replies use current publication and send authority', async t => {
+  const pg = setup();
+  t.after(() => pg.close());
+  pg.sql(candidate);
+  pg.sql(file(migrations + '20261203090000_odin_mixed_reference_producer.sql'));
+  pg.sql(file(finalizationPackage + 'forward.sql'));
+
+  const account = '10001', waba = '20001', business = '50001', app = '789';
+  const token = 'synthetic-whatsapp-token';
+  t.mock.method(console, 'info', () => {});
+  const oldApp = process.env.META_WHATSAPP_APP_ID;
+  process.env.META_WHATSAPP_APP_ID = app;
+  t.after(() => {
+    if (oldApp === undefined) delete process.env.META_WHATSAPP_APP_ID;
+    else process.env.META_WHATSAPP_APP_ID = oldApp;
+  });
+  const limited = {
+    can_send_message: 'LIMITED',
+    entities: [
+      { entity_type: 'PHONE_NUMBER', id: account, can_send_message: 'LIMITED', can_receive_call_sip: 'BLOCKED',
+        additional_info: ['Your display name has not been approved yet. Your message limit will increase after the display name is approved.'],
+        errors: [{ error_code: 138024 }] },
+      { entity_type: 'WABA', id: waba, can_send_message: 'AVAILABLE' },
+      { entity_type: 'BUSINESS', id: business, can_send_message: 'LIMITED', errors: [{ error_code: 141010 }] },
+      { entity_type: 'APP', id: app, can_send_message: 'AVAILABLE', can_receive_call_sip: 'BLOCKED', errors: [{ error_code: 138025 }] },
+    ],
+  };
+  const blocked = {
+    ...limited, can_send_message: 'BLOCKED',
+    entities: limited.entities.map(entity => entity.entity_type === 'WABA'
+      ? { ...entity, can_send_message: 'BLOCKED', errors: [{ error_code: 141006 }] } : entity),
+  };
+  const source: KnowledgeSource = {
+    id: 'offline-doc', businessId: 3, type: 'text', status: 'ready', title: 'Parking',
+    content: 'Parking is in the courtyard.', createdAt: 'synthetic', updatedAt: 'synthetic', metadata: {},
+  };
+  const answer = captureVerified({
+    protocol: 'evidence-first-v2', independentlyVerified: true, completeRequiredFacts: true,
+    text: source.content, sources: [{ id: source.id, revision: knowledgeSourceRevision(source) }],
+  });
+  let recipient = '';
+  let health = limited;
+  let executeCalls = 0;
+  let onExecute: (() => void) | undefined;
+  let onSendClaim: (() => void) | undefined;
+  const posts: unknown[] = [];
+  const runtime = new NativeKnowledgeRuntime({
+    db: pg.db, secret: 'offline-whatsapp-binding-secret-long-enough',
+    controls: () => ({ admission: true, processing: true, delivery: true, publicationV2: true, executionMs: 40000 }),
+    waiting: () => ({ enabled: false, delayMs: 5000 }),
+    connections: async (id, channel) => id === 3 && channel === 'whatsapp' ? {
+      id: 'synthetic-wa-connection', businessId: 3, provider: 'whatsapp', providerAccountId: account,
+      providerConnectionId: waba, tokenExpiresAt: null, grantedScopes: ['whatsapp_business_messaging'],
+      status: 'connected', connectedAt: null, lastVerifiedAt: null, reconnectRequired: false,
+      displayName: null, source: 'self_service', credential: { accessToken: token }, metadata: {},
+    } : null,
+    sources: { list: async id => id === 3 ? [source] : [] },
+    execute: async (_task, _context, current) => {
+      executeCalls++;
+      assert.equal(await current(), true);
+      onExecute?.();
+      return answer;
+    },
+    diagnostic: event => { if (event.stage === 'send_claimed') onSendClaim?.(); },
+    fetcher: async (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, 'https://graph.facebook.com');
+      assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer ' + token);
+      if (init?.method === 'POST') {
+        posts.push({ path: url.pathname, body: JSON.parse(String(init.body)) });
+        return Response.json({ contacts: [{ wa_id: recipient }], messages: [{ id: 'wamid.synthetic-reply' }] });
+      }
+      assert.equal(init?.method, 'GET');
+      switch (url.pathname) {
+        case '/v25.0/debug_token': return Response.json({
+          data: { app_id: app, user_id: '60001', is_valid: true, expires_at: 0, data_access_expires_at: 0,
+            scopes: ['whatsapp_business_messaging', 'whatsapp_business_management'] },
+        });
+        case '/v25.0/' + waba: return Response.json({ id: waba, owner_business_info: { id: business } });
+        case '/v25.0/' + waba + '/assigned_users': return Response.json({ data: [{ id: '60001', tasks: ['MANAGE'] }] });
+        case '/v25.0/' + waba + '/phone_numbers': return Response.json({ data: [{ id: account }] });
+        case '/v25.0/' + account: return Response.json({ id: account, health_status: health });
+        default: assert.fail('Unexpected provider GET ' + url.pathname);
+      }
+    },
+  });
+  t.after(() => runtime.stop());
+
+  let serial = 0;
+  for (const scenario of ['eligible', 'blocked at preflight', 'blocked at final send', 'window expires during execution'] as const) {
+    await t.test(scenario, async subtest => {
+      posts.length = executeCalls = 0;
+      health = scenario === 'blocked at preflight' ? blocked : limited;
+      const at = Math.floor((Date.now() - 86400000 + 10000) / 1000) * 1000;
+      onExecute = scenario === 'window expires during execution'
+        ? () => { subtest.mock.method(Date, 'now', () => at + 86400000 + 1); } : undefined;
+      let reachedSendClaim = false;
+      onSendClaim = () => {
+        reachedSendClaim = true;
+        if (scenario === 'blocked at final send') health = blocked;
+      };
+      recipient = String(46780000000 + ++serial);
+      const question = 'Where can I park?';
+      const started = await runtime.beginIntake({
+        businessId: 3, channel: 'whatsapp', account, recipient, eventId: 'offline-wa-' + serial,
+        order: { atMs: at, sequence: null },
+      }, question);
+      assert.ok(started?.run);
+      const attached = await runtime.attach(started.admission, { question, language: 'en', history: [] });
+      const task = attached?.acceptance?.task;
+      assert.ok(task?.publicationV2);
+      assert.equal(posts.length, 0, 'admission must not send');
+
+      const report = await runtime.tick();
+      assert.equal(executeCalls, scenario === 'blocked at preflight' ? 0 : 1);
+      assert.equal(reachedSendClaim, scenario === 'eligible' || scenario === 'blocked at final send');
+      if (scenario === 'eligible') {
+        assert.deepEqual(posts, [{ path: '/v25.0/' + account + '/messages', body: {
+          messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, type: 'text',
+          text: { preview_url: false, body: source.content },
+        } }]);
+        assert.equal(report.deliveries[0]?.result.outcome.kind, 'API_ACCEPTED');
+        assert.equal(report.deliveries[0]?.result.settled, true);
+        await runtime.tick();
+        assert.equal(posts.length, 1, 'accepted reply must not be sent again');
+      } else {
+        assert.deepEqual(posts, []);
+        if (scenario === 'blocked at final send') {
+          assert.equal(report.deliveries[0]?.result.outcome.kind, 'DEFINITIVELY_UNSENT');
+        }
+      }
+    });
+  }
+});
+
+test('Messenger introspection protects current durable reply authority through the final POST', async t => {
+  const pg = setup();
+  t.after(() => pg.close());
+  pg.sql(candidate);
+  pg.sql(file(migrations + '20261203090000_odin_mixed_reference_producer.sql'));
+  pg.sql(file(finalizationPackage + 'forward.sql'));
+  t.mock.method(console, 'info', () => {});
+  const app = '90001', secret = 'synthetic-messenger-app', account = '91001', token = 'synthetic-page-token';
+  for (const [key, value] of Object.entries({ META_APP_ID: app, META_APP_SECRET: secret })) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+  const source: KnowledgeSource = {
+    id: 'offline-doc', businessId: 3, type: 'text', status: 'ready', title: 'Parking',
+    content: 'Parking is in the courtyard.', createdAt: 'synthetic', updatedAt: 'synthetic', metadata: {},
+  };
+  const answer = captureVerified({
+    protocol: 'evidence-first-v2', independentlyVerified: true, completeRequiredFacts: true,
+    text: source.content, sources: [{ id: source.id, revision: knowledgeSourceRevision(source) }],
+  });
+  const posts: unknown[] = [];
+  let recipient = '', pageToken = token, tenant = 3;
+  let proof = messengerPageToken(account, app);
+  let onExecute: (() => void) | undefined, onSendClaim: (() => void) | undefined;
+  let onConversationRead: (() => void) | undefined;
+  let executeCalls = 0;
+  let sendClaimed = false;
+  const runtime = new NativeKnowledgeRuntime({
+    db: pg.db, secret: 'offline-messenger-binding-secret-long-enough',
+    controls: () => ({ admission: true, processing: true, delivery: true, publicationV2: true, executionMs: 40000 }),
+    waiting: () => ({ enabled: false, delayMs: 5000 }),
+    connections: async (id, channel) => id === 3 && channel === 'messenger' ? {
+      id: 'synthetic-page-connection', businessId: tenant, provider: 'messenger', providerAccountId: account,
+      providerConnectionId: null, tokenExpiresAt: null, grantedScopes: ['pages_messaging'],
+      status: 'connected', connectedAt: null, lastVerifiedAt: null, reconnectRequired: false,
+      displayName: null, source: 'self_service', credential: { accessToken: pageToken }, metadata: {},
+    } : null,
+    sources: { list: async id => id === 3 ? [source] : [] },
+    execute: async (_task, _context, current) => {
+      executeCalls++;
+      assert.equal(await current(), true);
+      onExecute?.();
+      return answer;
+    },
+    diagnostic: event => { if (event.stage === 'send_claimed') { sendClaimed = true; onSendClaim?.(); } },
+    fetcher: async (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, 'https://graph.facebook.com');
+      const auth = new Headers(init?.headers).get('authorization');
+      if (init?.method === 'POST') {
+        posts.push({ path: url.pathname, body: JSON.parse(String(init.body)) });
+        assert.equal(auth, 'Bearer ' + token);
+        return Response.json({ recipient_id: recipient, message_id: 'mid.synthetic-reply' });
+      }
+      assert.equal(init?.method, 'GET');
+      if (url.pathname === '/v25.0/me' || url.pathname === '/v25.0/' + account)
+        return Response.json({ error: { code: 100 } }, { status: 400 });
+      if (url.pathname === '/v25.0/debug_token') {
+        assert.equal(auth, `Bearer ${app}|${secret}`);
+        assert.equal(url.searchParams.get('input_token'), token);
+        return Response.json({ data: proof });
+      }
+      assert.equal(url.pathname, '/v25.0/' + account + '/conversations');
+      assert.equal(auth, 'Bearer ' + token);
+      assert.equal(url.searchParams.get('user_id'), recipient);
+      onConversationRead?.();
+      return Response.json({ data: [{ id: 'thread-synthetic', can_reply: true,
+        participants: { data: [{ id: account }, { id: recipient }] } }] });
+    },
+  });
+  t.after(() => runtime.stop());
+
+  let serial = 0;
+  for (const scenario of ['eligible', 'denied at preflight', 'denied at final send', 'tenant changes',
+    'credential changes during final send check', 'binding changes during final send check', 'window expires during execution'] as const) {
+    await t.test(scenario, async st => {
+      posts.length = executeCalls = 0;
+      pageToken = token;
+      tenant = 3;
+      proof = messengerPageToken(account, app);
+      sendClaimed = false;
+      onExecute = onSendClaim = onConversationRead = undefined;
+      const at = Date.now() - 86_390_000;
+      recipient = String(46790000000 + ++serial);
+      const question = 'Where can I park?';
+      const started = await runtime.beginIntake({ businessId: 3, channel: 'messenger', account, recipient,
+        eventId: 'offline-messenger-' + serial, order: { atMs: at, sequence: null } }, question);
+      assert.ok(started?.run);
+      const accepted = await runtime.attach(started.admission, { question, language: 'en', history: [] });
+      const task = accepted?.acceptance?.task;
+      assert.ok(task?.publicationV2);
+
+      if (scenario === 'denied at preflight') proof.profile_id = '99999';
+      if (scenario === 'tenant changes') tenant = 88;
+      if (scenario === 'window expires during execution') {
+        onExecute = () => { st.mock.method(Date, 'now', () => at + 86_400_001); };
+      }
+      onSendClaim = () => {
+        if (scenario === 'denied at final send') proof.is_valid = false;
+        if (scenario === 'credential changes during final send check') onConversationRead = () => { pageToken = 'synthetic-rotated-token'; };
+        if (scenario === 'binding changes during final send check') onConversationRead = () => {
+          pg.sql(`UPDATE public.odin_conversations SET aggregate_meta=jsonb_set(aggregate_meta,'{knowledge_native_recipient_v1,recipient}','"999"')
+            WHERE id=${literal(task.scope.conversationId)};`);
+        };
+      };
+
+      const report = await runtime.tick();
+      assert.equal(executeCalls, scenario === 'denied at preflight' || scenario === 'tenant changes' ? 0 : 1);
+      if (scenario === 'eligible') {
+        assert.deepEqual(posts, [{ path: '/v25.0/' + account + '/messages', body: {
+          recipient: { id: recipient }, messaging_type: 'RESPONSE', message: { text: source.content },
+        } }]);
+        assert.equal(report.deliveries[0]?.result.outcome.kind, 'API_ACCEPTED');
+        assert.equal(report.deliveries[0]?.result.settled, true);
+        await runtime.tick();
+        assert.equal(posts.length, 1, 'accepted reply must not be sent again');
+      } else {
+        assert.deepEqual(posts, []);
+        if (scenario === 'denied at final send' || scenario.includes('final send check')) {
+          assert.equal(sendClaimed, true);
+          assert.equal(report.deliveries[0]?.result.outcome.kind, 'DEFINITIVELY_UNSENT');
+        }
+      }
+    });
+  }
 });

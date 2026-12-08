@@ -4,7 +4,7 @@ import { createP2ConversationKey } from './conversation-key';
 import { snapshot, type KnowledgeScope, type KnowledgeTask } from './knowledge-lifecycle';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
 import type { ResolvedChannelConnection } from '../channels/connections/contracts';
-import { resolveConnectionForBusiness } from '../channels/connections/repository';
+import { resolveConnectionForBusiness, resolveStoredChannelConnection } from '../channels/connections/repository';
 
 export type NativeConnectionResolver = (businessId: number, channel: KnowledgeScope['channel']) => Promise<ResolvedChannelConnection | null>;
 type Binding = Readonly<{ version: 1; businessId: number; channel: KnowledgeScope['channel']; account: string;
@@ -25,16 +25,24 @@ export function databaseNativeConnections(db: KnowledgeDatabase): NativeConnecti
     if (c || channel !== 'telegram') return c;
     const { data, error } = await knowledgeDatabaseRead(db.from('businesses').select('id,telegram_bot_token').eq('id', businessId).maybeSingle());
     if (error) throw new Error('knowledge_connection_read_failed');
-    const token = data?.telegram_bot_token;
-    if (Number(data?.id) !== businessId || typeof token !== 'string' || !/^[1-9][0-9]*:[A-Za-z0-9_-]+$/u.test(token)) return null;
-    const botId = token.split(':')[0];
-    return { id: `telegram-business:${businessId}:${botId}`, businessId, provider: channel, providerAccountId: botId,
-      providerConnectionId: null, tokenExpiresAt: null, grantedScopes: [], status: 'connected', connectedAt: null,
-      lastVerifiedAt: null, reconnectRequired: false, displayName: null, source: 'legacy_manual', credential: { accessToken: token }, metadata: {} };
+    return legacyTelegramConnection(businessId, data);
   };
 }
+function legacyTelegramConnection(businessId: number, row: any): ResolvedChannelConnection | null {
+  const token = row?.telegram_bot_token;
+  if (Number(row?.id) !== businessId || typeof token !== 'string' || !/^[1-9][0-9]*:[A-Za-z0-9_-]+$/u.test(token)) return null;
+  const botId = token.split(':')[0];
+  return { id: `telegram-business:${businessId}:${botId}`, businessId, provider: 'telegram', providerAccountId: botId,
+    providerConnectionId: null, tokenExpiresAt: null, grantedScopes: [], status: 'connected', connectedAt: null,
+    lastVerifiedAt: null, reconnectRequired: false, displayName: null, source: 'legacy_manual', credential: { accessToken: token }, metadata: {} };
+}
+const DISPATCH_FIELDS = 'business_id,conversation_key,aggregate_meta,knowledge_sequence,knowledge_account,knowledge_channel';
+const CONNECTION_FIELDS = 'id,business_id,provider,provider_account_id,provider_connection_id,token_expires_at,granted_scopes,status,reconnect_required,credential_ciphertext';
+
 export class NativeKnowledgeBindings {
-  constructor(private readonly db: KnowledgeDatabase, private readonly secret: string, readonly connections: NativeConnectionResolver) {
+  readonly connections: NativeConnectionResolver;
+  constructor(private readonly db: KnowledgeDatabase, private readonly secret: string, private readonly injectedConnections?: NativeConnectionResolver) {
+    this.connections = injectedConnections ?? databaseNativeConnections(db);
     if (Buffer.byteLength(secret, 'utf8') < 32) throw new Error('knowledge_binding_secret_required');
   }
   private frame(b: Omit<Binding,'mac'>) { return JSON.stringify([b.version,b.businessId,b.channel,b.account,b.connectionId,b.recipient]); }
@@ -68,17 +76,52 @@ export class NativeKnowledgeBindings {
   private async stored(scope:KnowledgeScope):Promise<Readonly<{binding:Binding;key:string}>|null> {
     const row=await this.result(this.db.from('odin_conversations').select('business_id,conversation_key,aggregate_meta')
       .eq('business_id',scope.businessId).eq('id',scope.conversationId).maybeSingle());
+    return this.boundRow(scope, row);
+  }
+  private boundRow(scope: KnowledgeScope, row: any) {
     const b=row?.aggregate_meta?.[NS];
     if(!this.valid(b) || b.businessId!==scope.businessId || b.channel!==scope.channel || b.account!==scope.providerAccount || row.conversation_key!==this.key(b))return null;
     return {binding:snapshot(b),key:this.key(b)};
   }
   async resolve(scope:KnowledgeScope):Promise<Readonly<{binding:Binding;connection:ResolvedChannelConnection;key:string}>|null> {
-    const stored=await this.stored(scope);if(!stored)return null;const b=stored.binding;
+    const stored=await this.stored(scope);if(!stored)return null;
     const c=await knowledgeOperation(()=>this.connections(scope.businessId,scope.channel));
+    return this.currentConnection(stored.binding, c);
+  }
+  private currentConnection(b: Binding, c: ResolvedChannelConnection | null) {
     if(!c || c.businessId!==b.businessId || c.provider!==b.channel || c.id!==b.connectionId || c.providerAccountId!==b.account ||
       c.status!=='connected' || c.reconnectRequired || !c.credential?.accessToken ||
       c.tokenExpiresAt!==null && (!Number.isFinite(Date.parse(c.tokenExpiresAt)) || Date.parse(c.tokenExpiresAt)<=Date.now()))return null;
     return {binding:snapshot(b),connection:snapshot(c),key:this.key(b)};
+  }
+  /** One production SQL statement observes the watermark, signed binding, and
+   * credential together. A credential lookup completed earlier cannot certify
+   * a turn that was superseded while awaiting that lookup. */
+  async resolveDispatch(task: KnowledgeTask) {
+    const s = task.scope;
+    const read = this.db.from('odin_conversations');
+    let row: any;
+    let c: ResolvedChannelConnection | null;
+    if (this.injectedConnections) {
+      // The offline resolver is outside the database. Read its credential
+      // before the final conversation witness so test-time I/O cannot hide a new turn.
+      c = await knowledgeOperation(() => this.connections(s.businessId, s.channel));
+      row = await this.result(read.select(DISPATCH_FIELDS).eq('business_id',s.businessId).eq('id',s.conversationId).maybeSingle());
+    } else {
+      const legacyField = s.channel === 'telegram' ? ',telegram_bot_token' : '';
+      row = await this.result(read.select(`${DISPATCH_FIELDS},tenant:businesses!odin_conversations_business_id_fkey(id${legacyField},connections:channel_connections!channel_connections_business_id_fkey(${CONNECTION_FIELDS}))`)
+        .eq('business_id',s.businessId).eq('id',s.conversationId)
+        .eq('tenant.connections.provider',s.channel).eq('tenant.connections.status','connected')
+        .eq('tenant.connections.reconnect_required',false).maybeSingle());
+      const tenant = row?.tenant;
+      if (Number(tenant?.id) !== s.businessId || !Array.isArray(tenant?.connections) || tenant.connections.length > 1) return null;
+      c = tenant.connections.length === 1 ? resolveStoredChannelConnection(tenant.connections[0])
+        : s.channel === 'telegram' ? legacyTelegramConnection(s.businessId, tenant) : null;
+    }
+    const stored = this.boundRow(s, row);
+    if (!stored || Number(row.knowledge_sequence) !== task.sequence || row.knowledge_account !== s.providerAccount ||
+      row.knowledge_channel !== s.channel) return null;
+    return this.currentConnection(stored.binding, c);
   }
   async canonicalKey(scope:KnowledgeScope):Promise<string> { return (await this.stored(scope))?.key || ''; }
   async eventTime(task:KnowledgeTask):Promise<number|null> {

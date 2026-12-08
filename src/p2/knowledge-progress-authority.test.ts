@@ -1,3 +1,4 @@
+import { messengerPageToken } from '../../tests/fixtures/messenger-page-token';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -29,21 +30,26 @@ test('trusted progress authority: real signed bindings, new PostgreSQL claim RPC
   const resolver=async(business:number,channel:keyof typeof accounts)=>business===77?connections.get(channel)||null:null;
   const fetcher:typeof fetch=async(input,options)=>{
     assert.notEqual(options?.method,'POST','Authority must never send a customer message');posts+=Number(options?.method==='POST');
-    const u=new URL(String(input));const channel=u.hostname==='api.telegram.org'?'telegram':u.hostname==='graph.instagram.com'?'instagram':u.pathname.includes('10001')||u.pathname.includes('20001')||u.pathname.endsWith('debug_token')?'whatsapp':'messenger';
+    const u=new URL(String(input));const channel=u.hostname==='api.telegram.org'?'telegram':u.hostname==='graph.instagram.com'?'instagram':u.pathname.includes('10001')||u.pathname.includes('20001')||u.pathname.endsWith('debug_token') && new Headers(options?.headers).get('authorization') !== 'Bearer 789|synthetic-messenger-app'?'whatsapp':'messenger';
     const response=(v:any,status=200)=>new Response(JSON.stringify(v),{status});
     if(revoked)return response({error:{code:190}},403);
     if(u.pathname.endsWith('getMe'))return response({ok:true,result:{id:123456,is_bot:true}});
     if(u.pathname.endsWith('getChat'))return response({ok:true,result:{id:Number(u.searchParams.get('chat_id')),type:'private'}});
     if(u.pathname.endsWith('getChatMember'))return response({ok:true,result:{user:{id:123456},status:'member'}});
+    if(channel==='messenger' && u.pathname.endsWith('/debug_token'))
+      return response({data:messengerPageToken(accounts.messenger,'789')});
     if(u.pathname.endsWith('debug_token'))return response({data:{app_id:'789',is_valid:true,user_id:'60001',scopes:['whatsapp_business_messaging','whatsapp_business_management'],granular_scopes:[{scope:'whatsapp_business_messaging'},{scope:'whatsapp_business_management'}],expires_at:0,data_access_expires_at:0}});
     if(u.pathname==='/v25.0/20001')return response({id:'20001',owner_business_info:{id:'50001'}});
     if(u.pathname.endsWith('/assigned_users'))return response({data:[{id:'60001',tasks:['MANAGE']}]});
     if(u.pathname.endsWith('phone_numbers'))return response({data:[{id:'10001'}]});
     if(channel==='whatsapp')return response({id:'10001',health_status:{can_send_message:'AVAILABLE'}});
-    if(u.pathname.endsWith('/me'))return response(channel==='instagram'?{user_id:accounts.instagram}:{id:accounts.messenger});
-    return response({data:[{participants:{data:[{id:accounts[channel]},{id:u.searchParams.get('user_id')}]},can_reply:true}]});
+    if(u.pathname.endsWith('/me'))return response(channel==='instagram'?{user_id:accounts.instagram}:{error:{code:100}}, channel==='instagram'?200:400);
+    return response({data:[{id:'thread-synthetic',participants:{data:[{id:accounts[channel]},{id:u.searchParams.get('user_id')}]},can_reply:true}]});
   };
-  const oldApp=process.env.META_WHATSAPP_APP_ID;process.env.META_WHATSAPP_APP_ID='789';t.after(()=>{if(oldApp===undefined)delete process.env.META_WHATSAPP_APP_ID;else process.env.META_WHATSAPP_APP_ID=oldApp;});
+  for (const [key, value] of Object.entries({META_WHATSAPP_APP_ID:'789', META_APP_ID:'789', META_APP_SECRET:'synthetic-messenger-app'})) {
+    const old = process.env[key]; process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
   const bindings=new NativeKnowledgeBindings(db,secret,resolver);
   // Synthetic final authority only for this SQL fixture; production final
   // source/evidence authority is unchanged and tested in its own regressions.

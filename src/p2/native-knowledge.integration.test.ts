@@ -1,3 +1,4 @@
+import { messengerPageToken } from '../../tests/fixtures/messenger-page-token';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CURRENT_BOOKING_STATE_VERSION } from '../ai/booking-operation-state';
@@ -21,9 +22,9 @@ const config={id:77,businessId:77,businessName:'Synthetic studio',language:'en',
 const secret='synthetic-p2-native-secret-at-least-32-bytes';
 
 test('real four native entries → ordered PostgreSQL admission → real Knowledge executor → guarded fake provider',async t=>{
-  const pg=new DisposableNativeKnowledgeDatabase();t.after(()=>pg.close());const oldFetch=globalThis.fetch;const oldFlags=[process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE,process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES,process.env.META_APP_ID,process.env.META_WHATSAPP_APP_ID];
-  t.after(()=>{globalThis.fetch=oldFetch;['ODINLINK_EVIDENCE_FIRST_KNOWLEDGE','ODINLINK_GROUNDED_NATURAL_RESPONSES','META_APP_ID','META_WHATSAPP_APP_ID'].forEach((k,i)=>{if(oldFlags[i]===undefined)delete process.env[k];else process.env[k]=oldFlags[i];});b.reset();});
-  process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE='true';process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES='false';process.env.META_APP_ID='789';process.env.META_WHATSAPP_APP_ID='789';
+  const pg=new DisposableNativeKnowledgeDatabase();t.after(()=>pg.close());const oldFetch=globalThis.fetch;const oldFlags=[process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE,process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES,process.env.META_APP_ID,process.env.META_WHATSAPP_APP_ID,process.env.META_APP_SECRET];
+  t.after(()=>{globalThis.fetch=oldFetch;['ODINLINK_EVIDENCE_FIRST_KNOWLEDGE','ODINLINK_GROUNDED_NATURAL_RESPONSES','META_APP_ID','META_WHATSAPP_APP_ID','META_APP_SECRET'].forEach((k,i)=>{if(oldFlags[i]===undefined)delete process.env[k];else process.env[k]=oldFlags[i];});b.reset();});
+  process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE='true';process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES='false';process.env.META_APP_ID='789';process.env.META_APP_SECRET='synthetic-messenger-app';process.env.META_WHATSAPP_APP_ID='789';
   for(const level of ['log','warn','error','info'] as const)t.mock.method(console,level,()=>{});
   let language='en',fact='Parking is nearby.',serial=10000;let controls:NativeAsyncControls={admission:true,processing:true,delivery:true,executionMs:40000};
   let modelGenerate:(p:any)=>Promise<any>;let sdkRequests:any[]=[];
@@ -53,10 +54,14 @@ test('real four native entries → ordered PostgreSQL admission → real Knowled
       return new Response(JSON.stringify({id:'resp_synthetic',object:'response',status:'completed',output:[{type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:generated.text,annotations:[]}]}],usage:{input_tokens:10,output_tokens:10}}),{headers:{'content-type':'application/json'}});
     }
     assert.ok(['graph.facebook.com','graph.instagram.com','api.telegram.org'].includes(url.hostname));
-    const channel:Channel=url.hostname==='api.telegram.org'?'telegram':url.hostname==='graph.instagram.com'?'instagram':url.pathname.includes('/10001')||url.pathname.includes('/20001')||url.pathname.endsWith('/debug_token')?'whatsapp':'messenger';
+    const channel:Channel=url.hostname==='api.telegram.org'?'telegram':url.hostname==='graph.instagram.com'?'instagram':url.pathname.includes('/10001')||url.pathname.includes('/20001')||url.pathname.endsWith('/debug_token') && new Headers(options?.headers).get('authorization') !== 'Bearer 789|synthetic-messenger-app'?'whatsapp':'messenger';
     const response=(body:any,status=200)=>new Response(JSON.stringify(body),{status});
     if(options?.method==='POST'){
       const body=JSON.parse(String(options.body));const recipient=String(body.chat_id||body.to||body.recipient?.id);const text=body.text?.body||body.message?.text||body.text;
+      if(channel==='messenger') {
+        assert.equal(url.pathname,`/v25.0/${accounts.messenger}/messages`);
+        assert.deepEqual(body,{recipient:{id:recipient},messaging_type:'RESPONSE',message:{text}});
+      }
       posts.push({channel,recipient,text});if(ambiguous)throw new Error('synthetic connection reset after POST');
       return response(channel==='telegram'?{ok:true,result:{message_id:serial,chat:{id:Number(recipient)}}}:channel==='whatsapp'?{contacts:[{wa_id:recipient}],messages:[{id:`wamid.synthetic-${serial}`}]}:{message_id:`mid-${serial}`,recipient_id:recipient});
     }
@@ -64,13 +69,15 @@ test('real four native entries → ordered PostgreSQL admission → real Knowled
     if(url.pathname.endsWith('/getMe'))return response({ok:true,result:{id:123456,is_bot:true}});
     if(url.pathname.endsWith('/getChat'))return response({ok:true,result:{id:Number(url.searchParams.get('chat_id')),type:'private'}});
     if(url.pathname.endsWith('/getChatMember'))return response({ok:true,result:{user:{id:123456},status:'member'}});
+    if(channel==='messenger' && url.pathname.endsWith('/debug_token'))
+      return response({data:messengerPageToken(accounts.messenger,'789')});
     if(url.pathname.endsWith('/debug_token'))return response({data:{is_valid:true,app_id:'789',user_id:'60001',scopes:['whatsapp_business_messaging','whatsapp_business_management'],granular_scopes:[{scope:'whatsapp_business_messaging'},{scope:'whatsapp_business_management'}],expires_at:0,data_access_expires_at:0}});
     if(url.pathname==='/v25.0/20001')return response({id:'20001',owner_business_info:{id:'50001'}});
     if(url.pathname.endsWith('/assigned_users'))return response({data:[{id:'60001',tasks:['MANAGE']}]});
     if(url.pathname.endsWith('/phone_numbers'))return response({data:[{id:accounts.whatsapp}]});
     if(channel==='whatsapp')return response({id:accounts.whatsapp,health_status:{can_send_message:'AVAILABLE'}});
-    if(url.pathname.endsWith('/me'))return response(channel==='instagram'?{user_id:accounts.instagram}:{id:accounts.messenger});
-    if(url.pathname.endsWith('/conversations'))return response({data:[{participants:{data:[{id:accounts[channel]},{id:url.searchParams.get('user_id')}]},can_reply:true}]});
+    if(url.pathname.endsWith('/me'))return response(channel==='instagram'?{user_id:accounts.instagram}:{error:{code:100}}, channel==='instagram'?200:400);
+    if(url.pathname.endsWith('/conversations'))return response({data:[{id:'thread-synthetic',participants:{data:[{id:accounts[channel]},{id:url.searchParams.get('user_id')}]},can_reply:true}]});
     assert.fail('Unrecognized synthetic provider GET '+url.pathname);
   };
   const fetcher:typeof fetch=async(input,options)=>{

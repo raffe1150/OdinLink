@@ -1,3 +1,4 @@
+import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, failMetaCanaryPaidStage, metaOwnerCanarySpendActive } from './owner-canary-spend';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { knowledgeSchemaOptionsFromWire, knowledgeStructuredOutput } from './knowledge-answer-protocol';
@@ -439,6 +440,7 @@ export async function executeKnowledgeGeneration<T>(request: UnifiedAiGeneration
   let quote: KnowledgeCostQuote | undefined, reservationId: string | null = null, settled = false, denied = false;
   try {
     validRequest(request, state);
+    assertMetaCanarySpendKey(state.selection.binding.businessId, state.selection.binding.requestKey, owner.providerProjectId);
     check(!owner.providerProjectId || !process.env.OPENAI_PROJECT_ID || process.env.OPENAI_PROJECT_ID === owner.providerProjectId, 'provider_project_mismatch');
     check(request.signal && !request.signal.aborted, 'cancellation');
     // Extended durable stages share the host deadline. Reservation and freshness
@@ -486,6 +488,7 @@ export async function executeKnowledgeGeneration<T>(request: UnifiedAiGeneration
     const current = state.selection.current;
     check(current && await timeDurableWork('before_dispatch_authority',
       () => withinSignal(current(sent), signal), timing), 'source_or_turn_changed');
+    if (metaOwnerCanarySpendActive()) await withinSignal(assertMetaCanaryDispatchCurrent(), signal);
     signal.throwIfAborted();
     check(deadlineAt - Date.now() >= dispatchFloorMs, 'dispatch_allowance');
     check(sha256Wire(wire) === requestSha256, 'wire_mutated');
@@ -533,6 +536,7 @@ export async function executeKnowledgeGeneration<T>(request: UnifiedAiGeneration
     return { response, usage };
   } catch (error) {
     state.selection.failed = true;
+    failMetaCanaryPaidStage();
     if (quote && !settled && !denied) {
       const admittedQuote = quote;
       await timeDurableWork('retain_financial_hold', () => owner.retainUnknown(admittedQuote, reservationId), timing);

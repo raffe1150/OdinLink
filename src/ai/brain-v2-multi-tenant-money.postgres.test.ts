@@ -10,7 +10,10 @@ import { DisposableSourceIndexDatabase, indexSqlLiteral as literal } from '../..
 import { configureCanonicalMessageSpend, configureRoutingTurnAllowance, inboundMessageSpendKey, installedKnowledgeBudgetOwner,
   knowledgeMessageRequestKey, knowledgeReferenceMoneyAuthority, knowledgeRoutingMoneyAuthority, KNOWLEDGE_SOL_RATES } from './knowledge-model-policy';
 import { installConfiguredKnowledgeBudgetOwner, refreshConfiguredKnowledgeBudgetOwner, type AiMoneyDatabase } from './durable-knowledge-budget-owner';
-import { referenceMoneyKeys } from '../p2/reference-knowledge-executor';
+import type { KnowledgeTask } from '../p2/knowledge-lifecycle';
+import { withMetaOwnerCanarySpend } from './owner-canary-spend';
+import { generateWithOpenAi } from './providers/openai';
+import { moneyBoundProvider, referenceMoneyKeys } from '../p2/reference-knowledge-executor';
 import { createAccountedRoutingClassifier, ROUTING_MONEY, routingReservationKey } from './understanding/routing/money';
 
 const ACCOUNT = 'SHARED_OWNED_TEST_ACCOUNT', APPROVAL = 'SYNTHETIC_NOT_PRODUCTION_APPROVAL', PROJECT = 'proj_owned_test';
@@ -181,3 +184,101 @@ test('global deactivation mid-flight + restart + recovery on the legacy engine: 
   assert.equal(await rpc('reserve', { quote: solQuote(202, legacyKey, 'extraction') }), null, 'stage uniqueness: no second extraction for the message');
   assert.equal(rows(202), 1);
 });
+
+for (const channel of ['whatsapp', 'instagram', 'messenger'] as const) {
+  test(`Meta canary ${channel}: real durable money permits, shared key, refusal and unknown retention`, async () => {
+    const account = '10001';
+    const acceptedAt = Date.now() - 1000;
+    const businessId = 101;
+    const eventKey = (eventId: string, owner = businessId, providerAccount = account) =>
+      inboundMessageSpendKey({ businessId: owner, channel, account: providerAccount, eventId });
+    const run = <T>(requestKey: string, work: () => Promise<T>, current = async () => true) =>
+      withMetaOwnerCanarySpend({ businessId, requestKey, current }, work);
+    let sends = 0;
+    let fault: 'timeout' | 'settlement' | undefined;
+    let active = true;
+    const authority = knowledgeRoutingMoneyAuthority(businessId)!;
+    const classifier = createAccountedRoutingClassifier({
+      authority: () => active ? {
+        ...authority,
+        transition: (command, payload, signal) => command === 'settle' && fault === 'settlement'
+          ? Promise.reject(new Error('offline_settlement_failed')) : authority.transition(command, payload, signal),
+      } : undefined,
+      transport: async (_body, _signal, project) => {
+        assert.equal(project, PROJECT);
+        const row = db.sql("select count(*) from ai_money.reservations where state='held' and stage='routing'");
+        assert.equal(row, '1', 'the real committed hold precedes dispatch');
+        sends++;
+        if (fault === 'timeout') throw new DOMException('offline provider timeout', 'TimeoutError');
+        return { status: 200, json: { id: 'resp_route_' + sends, status: 'completed',
+          usage: {input_tokens: 10, output_tokens: 10}, output: [{content:[{type:'output_text',text:'{}'}]}] } };
+      },
+    });
+    const signal = new AbortController().signal;
+    const route = (requestKey: string, ownerBusiness = businessId) => classifier.classify(
+      { message: 'Hello' } as any, { businessId: ownerBusiness, requestKey, turnId: 'routing:offline' }, signal,
+    );
+    const ok = eventKey('ok');
+    await run(ok, () => route(ok));
+    assert.equal(sends, 1);
+    await assert.rejects(run(ok, () => route(ok)), /routing_money_denied/);
+    assert.equal(sends, 1, 'settled stage cannot dispatch twice');
+
+    active = false;
+    await assert.rejects(run(eventKey('no-owner'), () => route(eventKey('no-owner'))), /routing_money_owner_missing/);
+    active = true;
+    await assert.rejects(run(eventKey('scope'), () => route(eventKey('scope', 202), 202)), /meta_canary_spend_authority/);
+    await assert.rejects(run(eventKey('scope'), () => route(eventKey('scope', 101, '44444'))), /meta_canary_spend_authority/);
+    await assert.rejects(run(eventKey('scope'), () => route(sha('syntactically valid but unrelated'))), /meta_canary_spend_authority/);
+    assert.equal(sends, 1);
+    assert.equal(rows(businessId), 1);
+
+    for (const bad of ['timeout', 'settlement'] as const) {
+      fault = bad;
+      const key = eventKey(bad);
+      await run(key, async () => {
+        await assert.rejects(route(key));
+        await assert.rejects(route(key), /meta_canary_spend_authority/, 'no retry or second stage within the failed scope');
+        await assert.rejects(generateWithOpenAi({ messages: [{ role: 'user', content: 'hello' }] }), /owner_canary_unmanaged_ai/);
+      });
+      assert.equal(db.sql(`select state from ai_money.reservations where request_key='${key}'`), 'unknown');
+      await assert.rejects(run(key, () => route(key)), /routing_money_denied/, 'unknown keeps its durable stage key');
+    }
+    fault = undefined;
+    const revoked = eventKey('changed-after-hold');
+    await assert.rejects(run(revoked, () => route(revoked), async () => false), /meta_canary_binding_changed/);
+    assert.equal(sends, 3);
+    assert.equal(db.sql(`select state from ai_money.reservations where request_key='${revoked}'`), 'unknown');
+
+    // Durable Reference uses the same canonical bucket as routing and the same
+    // real reservation/settlement RPC. Neither retry nor a second engine can
+    // reuse the extraction stage once it has been dispatched.
+    const task = { id: 'offline-task', turnId: 'offline-turn', eventId: 'ok', acceptedAt,
+      scope: { businessId, channel, providerAccount: account, conversationId: 'offline-conversation' } } as KnowledgeTask;
+    const provider = moneyBoundProvider({
+      task, owner: knowledgeReferenceMoneyAuthority(businessId)!, reserveModelAttempt: async () => {},
+      transport: async (_body, _signal, project) => {
+        assert.equal(project, PROJECT);
+        assert.equal(db.sql(`select count(*) from ai_money.reservations where request_key='${ok}' and state='held'`), '1');
+        sends++;
+        return { status: 200, json: { id: 'resp_durable_' + sends, status: 'completed',
+          usage: {input_tokens: 10, output_tokens: 10}, output: [{content:[{type:'output_text',text:'{}'}]}] } };
+      },
+    });
+    const phase = async (role: 'answer' | 'verifier') => provider({
+      role, instructions: 'Offline', input: '{}', schemaName: 'offline', schema: {type:'object'},
+      maxOutputTokens: 10, signal, deadlineAt: Date.now() + 10000,
+    });
+    await run(ok, async () => { await phase('answer'); await phase('verifier'); });
+    assert.equal(db.sql(`select string_agg(stage, ',' order by stage) from ai_money.reservations where request_key='${ok}' and state='settled'`),
+      'extraction,routing,verification');
+    await assert.rejects(run(ok, () => phase('answer')), /reference_money_denied/);
+    assert.equal(sends, 5);
+
+    db.sql("update ai_money.entitlements set tenant_nano_usd=1 where business_id=101");
+    const denied = eventKey('budget');
+    await assert.rejects(run(denied, () => route(denied)), /routing_money_denied/);
+    assert.equal(sends, 5);
+    assert.equal(db.sql(`select count(*) from ai_money.reservations where request_key='${denied}'`), '0');
+  });
+}

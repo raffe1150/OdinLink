@@ -1,4 +1,5 @@
-import { ownerCanarySpendActive, requireManagedOwnerCanarySpend, withOwnerCanarySpend } from './src/ai/owner-canary-spend';
+import { metaOwnerCanaryPaidStageFailed, metaOwnerCanarySpendActive, ownerCanarySpendActive, requireManagedOwnerCanarySpend, withMetaOwnerCanarySpend, withOwnerCanarySpend } from './src/ai/owner-canary-spend';
+import { authorizeMetaOwner, metaOwnerBindingMatches, metaOwnerSpendEvidence, metaRolloutConfiguration, runMetaOwnerDurable } from './src/ai/meta-owner-canary';
 import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
 import { evidenceIntegrityEnabled, isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
@@ -1162,7 +1163,7 @@ async function generateContentWithFallback(ai: GoogleGenAI | null, options: {
     },
     beforeRetry: () => {
       // Evidence-first turns spend their allowance on distinct stages, never nested retries.
-      if (trialEnforced() || informationBudget || scopedTiming) throw new Error("information_retry_not_permitted");
+      if (trialEnforced() || metaOwnerCanarySpendActive() || informationBudget || scopedTiming) throw new Error("information_retry_not_permitted");
       if (provider === "gemini" && allKeys.length > 1) {
         rotateKey(allKeys);
         activeAi = new GoogleGenAI({ apiKey: allKeys[currentKeyIndex] });
@@ -5637,9 +5638,28 @@ function runUnifiedConversationRequest<T>(work: () => Promise<T>, nativeChannel:
         }, event => runOptionalDiagnostic(() => console.info('[KnowledgeTimingPolicy]', event)), Number(timingBusinessId)) : work())), nativeChannel);
   };
   const routeAndStart = () => {
+    // Request-level financial scope, independent of how intake ran or how the routing runtime was configured: a Meta owner (or
+    // invalidly declared) identity never reaches owner routing or legacy generation without its managed-only scope.
+    if (nativeChannel && nativeChannel !== 'telegram' && nativeEvent) {
+      const tenant = Number(timingBusinessId);
+      const decision = authorizeMetaOwner(metaRolloutConfiguration(), { channel: nativeChannel, account: String(nativeEvent.account || ''),
+        recipient: String(nativeEvent.recipient || ''), ...(Number.isSafeInteger(tenant) && tenant > 0 ? { businessId: tenant } : {}) });
+      const admission = nativeIntakeScope.getStore()?.admission;
+      const managed = decision.kind === 'owner' && metaOwnerCanarySpendActive() && admission &&
+        admission.eventId === nativeEvent.eventId && metaOwnerBindingMatches(decision.target, admission.scope, nativeEvent.recipient);
+      if (decision.kind === 'deny' || decision.kind === 'owner' && !managed) {
+        runOptionalDiagnostic(() => console.warn('[MetaRolloutConfiguration]', JSON.stringify({ stage: 'request_refused', channel: nativeChannel,
+          reason: decision.kind === 'deny' ? decision.reason : 'managed_scope_missing' })));
+        return undefined;
+      }
+    }
+    if (metaOwnerCanarySpendActive() && (semanticRoutingRuntime().mode !== 'owner' || routingContractVersion() !== 'routing-v4')) return start();
     if (semanticRoutingRuntime().mode === 'off' || !written?.text || !nativeEvent || !nativeChannel || !Number.isSafeInteger(Number(timingBusinessId))) return start();
     return nativeSemanticRoute(nativeChannel, nativeEvent, written.text, timingConfig, Number(timingBusinessId))
-      .then(route => route ? semanticRouteScope.run({ ...route, native: true }, start) : start(), () => start());
+      .then(route => {
+        if (metaOwnerCanarySpendActive() && (route?.routingUnavailable || metaOwnerCanaryPaidStageFailed())) return undefined;
+        return route ? semanticRouteScope.run({ ...route, native: true }, start) : start();
+      }, () => metaOwnerCanarySpendActive() ? undefined : start());
   };
   if (nativeChannel === 'telegram' && nativeEvent && ownerTelegramCanaryEnabled() &&
     semanticRoutingRuntime().eligible({ businessId: Number(timingBusinessId), channel: nativeChannel, conversationId: nativeEvent.recipient }))
@@ -5693,7 +5713,7 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
   if (!controls.admission && !controls.processing && !controls.delivery) return null;
   if (!supabase) throw new Error('knowledge_database_required');
   if (!hostedNativeKnowledge) hostedNativeKnowledge=new NativeKnowledgeRuntime({db:supabase,secret:process.env.P2_CONVERSATION_KEY_SECRET||'',controls:nativeAsyncControls,
-    brainV2Tenant:brainV2DynamicTenant,
+    brainV2Tenant:brainV2DynamicTenant,metaOwnerRollout:metaRolloutConfiguration,
     diagnostic:event=>console.log('[AsyncKnowledge]',event),
     execute:async(task,context,current)=>{
       const execute = async () => {
@@ -5701,7 +5721,9 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
       if(error || !data || Number(data.id)!==task.scope.businessId) throw new Error('knowledge_business_scope_unavailable');
       // Reference Knowledge Engine: default OFF (src/p2/reference-knowledge-executor.ts). Inert until a money owner accessor and a
       // provider transport are separately approved and installed; any pre-execution refusal keeps the existing engine.
-      const referenceSelected=!!referenceKnowledgeBinding && referenceEngineSelected(task,referenceEngineConfig(),businessId=>!!referenceKnowledgeBinding!.owner(businessId));
+      const referenceConfig = referenceEngineConfig();
+      const referenceSelected=!!referenceKnowledgeBinding && (!metaOwnerCanarySpendActive() || referenceConfig.mode === 'owner') &&
+        referenceEngineSelected(task,referenceConfig,businessId=>!!referenceKnowledgeBinding!.owner(businessId));
       const engineSelected=(admitted?:boolean,refusal?:string)=>runOptionalDiagnostic(()=>durableTiming('engine_selected',knowledgeEngineSelection({
         referenceBound:!!referenceKnowledgeBinding,referenceSelected,admitted,refusal,semanticCarried:task.input.semantic!==undefined})));
       if(referenceKnowledgeBinding && referenceSelected){
@@ -5736,10 +5758,12 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           diagnostic:event=>runOptionalDiagnostic(()=>console.info('[ReferenceKnowledge]',JSON.stringify(event)))});
         engineSelected(reference.admitted,'refusal' in reference?reference.refusal:undefined);
         if(reference.admitted) return reference.result;
+        if (metaOwnerCanarySpendActive()) return null;
       } else engineSelected();
       return executeDurableKnowledgeTask(task,context,normalizeBusinessConfig(data),current);
       };
-      if (task.scope.channel !== 'telegram' || !ownerTelegramCanaryEnabled()) return execute();
+      if (task.scope.channel !== 'telegram') return runMetaOwnerDurable(task, hostedNativeKnowledge!.bindings, execute, metaRolloutConfiguration(), true);
+      if (!ownerTelegramCanaryEnabled()) return execute();
       const resolved = await hostedNativeKnowledge!.bindings.resolve(task.scope);
       if (!resolved) return null;
       if (!semanticRoutingRuntime().eligible({ businessId: task.scope.businessId, channel: task.scope.channel, conversationId: resolved.binding.recipient }))
@@ -5755,6 +5779,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
 async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instagram', event:any, config:any,
   account:string, recipient:string, eventId:string, text:string,
   handler:(checkNativeInbox?:()=>Promise<boolean>)=>Promise<boolean>):Promise<boolean> {
+  const metaRollout = channel === 'telegram' ? undefined : metaRolloutConfiguration();
+  const identity = { channel, account, recipient };
   if(trialModeOn()) {
     if(isExplicitBusinessActionRequest(text))return true;
     const connection=async()=>{
@@ -5767,7 +5793,10 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
           {businessId:Number(getBusinessIdFromConfig(fresh)),tokenSha:trialSha(token)}:null;
       }
       const found=await findBusinessByChannelConnection(channel,account);
-      return found?{businessId:Number(found.business.id),tokenSha:trialSha(found.connection.credential.accessToken)}:null;
+      if (!found) return null;
+      const businessId = Number(found.business.id);
+      if (metaRollout && authorizeMetaOwner(metaRollout, {...identity,businessId}).kind !== 'unrelated') return null;
+      return {businessId,tokenSha:trialSha(found.connection.credential.accessToken)};
     };
     await runControlledTrialInbound({channel,account,recipient,eventId,text,event},connection,handler);
     return true; // Denied traffic is acknowledged without any legacy handler/action/send.
@@ -5775,21 +5804,24 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
   const runtime=getNativeKnowledgeRuntime();
   const db=supabase;
   let businessId=Number(getBusinessIdFromConfig(config));
-  if(db && channel!=='telegram') {
-    if(runtime?.admissionEnabled) {
-      const connected=await findBusinessByChannelConnection(channel,account);
-      if(!connected)throw new Error('knowledge_intake_connection_unavailable');
-      businessId=Number(connected.business.id);
-    } else {
-      // Meta webhook config can be a global default. Resolve ownership only for the replay check.
-      const {data,error}=await knowledgeDatabaseRead(db.from('channel_connections').select('business_id')
-        .eq('provider',channel).eq('provider_account_id',account).maybeSingle());
-      if(error)throw new Error('knowledge_replay_scope_unavailable');
-      if(!data)return handler();
-      businessId=Number(data.business_id);
-    }
+  if(db && metaRollout) {
+    // Resolve the account's tenant before denying a reused sender. A missing
+    // normalized row leaves tenant resolution to the verified legacy adapter.
+    const {data,error}=await knowledgeDatabaseRead(db.from('channel_connections').select('business_id')
+      .eq('provider',channel).eq('provider_account_id',account).maybeSingle());
+    if(error)throw new Error('knowledge_replay_scope_unavailable');
+    if(!data)return handler();
+    businessId=Number(data.business_id);
   }
-  if (!runtime?.admissionEnabled || !runtime.admissionEnabledFor(businessId)) {
+  const decision = metaRollout && authorizeMetaOwner(metaRollout, {
+    ...identity, ...(Number.isSafeInteger(businessId) && businessId>0 ? { businessId } : {}),
+  });
+  if (decision?.kind === 'deny') return true;
+  const metaTarget = decision?.kind === 'owner' ? decision.target : undefined;
+  if (metaTarget && (metaTarget.businessId !== businessId || channel === 'instagram' || !text.trim() ||
+      (channel === 'whatsapp' ? event?.type !== 'text' : !!event?.postback || !!event?.message?.attachments?.length) ||
+      !canonicalMessageSpendPossible(businessId) || !runtime?.admissionEnabledFor(businessId, channel))) return true;
+  if (!runtime?.admissionEnabledFor(businessId, channel) || metaRollout && !metaTarget) {
     if(!Number.isSafeInteger(businessId) || businessId<=0 ||
       (channel==='telegram' && (!config?.telegramBusinessResolved ||
         normalizeTelegramBotToken(config.telegramToken).split(':')[0]!==account)))return handler();
@@ -5803,11 +5835,28 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
     if(await checkNativeInbox?.() || await inboundClaimExists(nativeInboundClaimScope(businessId,channel,account),channel,eventId))return true;
     return handler(checkNativeInbox);
   }
-  const intake=await runtime.beginIntake({businessId,channel,account,recipient,eventId,order:nativeKnowledgeOrder(channel,event)},text);
+  const order = nativeKnowledgeOrder(channel, event);
+  if (metaTarget && !order) return true;
+  const intake=await runtime.beginIntake({businessId,channel,account,recipient,eventId,order},text,metaTarget?.conversationId);
+  if (!intake && metaTarget) return true;
   if(!intake)throw new Error('knowledge_intake_unavailable');
   if(!intake.run)return true;
   return nativeIntakeScope.run({runtime,admission:intake.admission},async()=>{
-    if(!await handler())throw new Error('knowledge_intake_foreground_claim_unavailable');
+    if (metaTarget) {
+      const admission = intake.admission;
+      const identity = admission.result.acceptance?.identity;
+      const bound = await runtime.bindings.resolve(admission.scope);
+      const proof = bound && identity && admission.order && admission.result.disposition === 'ACCEPTED' &&
+        admission.eventId === eventId && identity.eventId === eventId && metaOwnerSpendEvidence({
+          target: metaTarget, scope: admission.scope, bound, eventId, eventAt: admission.order.atMs,
+          acceptedAt: identity.acceptedAt, expiresAt: identity.expiresAt, resolve: scope => runtime.bindings.resolve(scope),
+        });
+      if (!proof || !await proof.current()) {
+        await runtime.finishIntake(admission, 'finish');
+        return true;
+      }
+      if (!await withMetaOwnerCanarySpend(proof, handler)) throw new Error('knowledge_intake_foreground_claim_unavailable');
+    } else if(!await handler())throw new Error('knowledge_intake_foreground_claim_unavailable');
     await runtime.finishIntake(intake.admission,nativeIntakeScope.getStore()?.handoffAttempted?'reconcile':'finish');
     return true;
   });
@@ -5820,6 +5869,8 @@ async function prepareNativeKnowledgeIngress(businessConfig:any):Promise<boolean
     runtime=getNativeKnowledgeRuntime();if(!runtime)return false;
     const event=state.nativeEvent;
     const admitted=nativeIntakeScope.getStore()?.admission;
+    // Meta can enter durable execution only through the exact owner admission above.
+    if (state.nativeChannel !== 'telegram' && !admitted) return false;
     if(admitted && (admitted.scope.businessId!==Number(getBusinessIdFromConfig(businessConfig)) ||
       admitted.scope.channel!==state.nativeChannel || admitted.scope.providerAccount!==event.account || admitted.eventId!==event.eventId)) {
       throw new Error('knowledge_intake_route_scope_changed');
@@ -6373,7 +6424,7 @@ async function generateSecureConversationContent(sessionId: string, options: any
 function scheduleSolExtractionShadow(state: KnowledgeTurnState, question: string, language: string,
   binding: Readonly<{ businessId: number; turnId: string; requestKey: string }>, businessTone: unknown, history: unknown) {
   const snapshot = state.snapshot!;
-  if (snapshot.businessId !== state.businessId || process.env.NODE_ENV === 'test' && !priority1hTestDependencies?.solShadowGenerate) return;
+  if (metaOwnerCanarySpendActive() || snapshot.businessId !== state.businessId || process.env.NODE_ENV === 'test' && !priority1hTestDependencies?.solShadowGenerate) return;
   const evidence = structuredClone([...snapshot.evidence]), facets = structuredClone([...(state.facets || [])]);
   const matches = answerEvidenceBindings(snapshot.businessId, snapshot.matches).flatMap(b =>
     evidence.some(e => e.id === b.evidence.id && JSON.stringify(e) === JSON.stringify(b.evidence)) ? b.matches : []);
@@ -6819,7 +6870,7 @@ function knowledgePresentationText(state: KnowledgeTurnState, canonical: string)
  * turn after the publication decision; returns synchronously. The customer
  * text is computed before this call and is never read back. */
 function scheduleNaturalComposerShadow(state: KnowledgeTurnState) {
-  if (state.naturalComposerScheduled) return;
+  if (metaOwnerCanarySpendActive() || state.naturalComposerScheduled) return;
   state.naturalComposerScheduled = true;
   runOptionalDiagnostic(() => {
     const config = naturalComposerConfig();
@@ -30841,6 +30892,7 @@ function getPublicBaseUrl() {
 }
 
 async function createInstagramVoiceReplyFile(text: string) {
+  if (metaOwnerCanarySpendActive()) requireManagedOwnerCanarySpend();
   denyTrialAction();
   const EdgeTTS = (await import('node-edge-tts')).EdgeTTS;
   const voiceCode = detectTtsVoiceCode(text);
@@ -32114,6 +32166,7 @@ async function debugPublicAudioUrl(audioUrl: string) {
 }
 
 async function createMessengerVoiceReplyFile(text: string) {
+  if (metaOwnerCanarySpendActive()) requireManagedOwnerCanarySpend();
   denyTrialAction();
   if (process.env.NODE_ENV === 'test' && priority1hTestDependencies?.messengerVoiceReply) return priority1hTestDependencies.messengerVoiceReply(text);
   const EdgeTTS = (await import("node-edge-tts")).EdgeTTS;
@@ -32828,7 +32881,7 @@ async function processMessengerUpdateClaimed(
     order: nativeKnowledgeOrder('messenger', webhookEvent),
   };
 
-  if (!account || !recipient || !text) {
+  if (!account || !recipient) {
     return runUnifiedConversationRequest(
       () => processMessengerUpdateClaimedInternal(webhookEvent, config, platform),
       'messenger',
@@ -32852,7 +32905,7 @@ async function processMessengerUpdateClaimed(
     ),
     'messenger',
     event,
-    { text, config: verified ? resolved.businessConfig : config },
+    text ? { text, config: verified ? resolved.businessConfig : config } : undefined,
   );
 
   if (!verified) return execute();
@@ -33584,7 +33637,7 @@ async function processInstagramUpdateClaimed(
     order: nativeKnowledgeOrder('instagram', webhook_event),
   };
 
-  if (!account || !recipient || !text) {
+  if (!account || !recipient) {
     return runUnifiedConversationRequest(
       () => processInstagramUpdateClaimedInternal(webhook_event, config, platform),
       'instagram',
@@ -33611,7 +33664,7 @@ async function processInstagramUpdateClaimed(
     ),
     'instagram',
     event,
-    {text, config: verified ? resolved.businessConfig : config},
+    text ? {text, config: verified ? resolved.businessConfig : config} : undefined,
   );
 
   if (!verified) return execute();
@@ -37839,6 +37892,7 @@ Generate the final production-ready system prompt now.
   }
   const nativeHttpServer=app.listen(PORT, () => {
     console.log(`Server running smoothly on port ${PORT}`);
+    try { metaRolloutConfiguration(); } catch { /* diagnostic only */ }
 
     if (odinLinkStartupPolicy.backgroundJobsEnabled) {
       // Auto-start polling for all business bot tokens saved in Supabase.
@@ -38900,6 +38954,12 @@ export const priority1hUnifiedEngineTestBoundary = {
   async instagramInbound(event: any, config: any) {
     if (process.env.NODE_ENV !== "test") throw new Error("Test-only");
     return processInstagramUpdate(event, config);
+  },
+  /** Test-only: the unified request entry WITHOUT native intake, to prove the request-level financial scope on its own. */
+  async metaUnifiedRequestWithoutIntake(channel: 'whatsapp' | 'messenger' | 'instagram', event: NativeKnowledgeEvent, text: string, config: any,
+    work: () => Promise<unknown>) {
+    if (process.env.NODE_ENV !== "test") throw new Error("Test-only");
+    return runUnifiedConversationRequest(work, channel, event, { text, config });
   },
   async whatsappInbound(message: any, metadata: any, config: any) {
     if (process.env.NODE_ENV !== "test") throw new Error("Test-only");

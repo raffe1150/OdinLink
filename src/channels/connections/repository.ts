@@ -20,6 +20,10 @@ function toConnection(row: any): ChannelConnection {
   };
 }
 
+export function resolveStoredChannelConnection(row: any): ResolvedChannelConnection {
+  return { ...toConnection(row), credential: decryptCredential(row.credential_ciphertext), metadata: row.metadata || {} };
+}
+
 export async function listConnections(client: SupabaseClient, businessId: number): Promise<ChannelConnection[]> {
   const { data, error } = await client
     .from('channel_connections')
@@ -79,7 +83,7 @@ export async function resolveConnectionByIdentity(
   }
   if (result.error) throw result.error;
   if (!result.data) return null;
-  return { ...toConnection(result.data), credential: decryptCredential(result.data.credential_ciphertext), metadata: result.data.metadata || {} };
+  return resolveStoredChannelConnection(result.data);
 }
 
 export async function resolveConnectionForBusiness(
@@ -92,7 +96,7 @@ export async function resolveConnectionForBusiness(
     .eq('status', 'connected').eq('reconnect_required', false).maybeSingle();
   if (error) throw error;
   if (!data) return null;
-  return { ...toConnection(data), credential: decryptCredential(data.credential_ciphertext), metadata: data.metadata || {} };
+  return resolveStoredChannelConnection(data);
 }
 
 export async function disconnectConnection(

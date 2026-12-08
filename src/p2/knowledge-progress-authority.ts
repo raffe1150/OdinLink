@@ -1,6 +1,6 @@
 import { boundedInteger, requireId, snapshot, type DeliveryOutcome, type KnowledgeScope, type TaskToken } from './knowledge-lifecycle';
 import { NativeKnowledgeBindings, databaseNativeConnections, type NativeConnectionResolver } from './native-knowledge-binding';
-import { nativeProviderEligible } from './native-knowledge-transport';
+import { messengerReplyWindowOpen, nativeProviderEligible } from './native-knowledge-transport';
 import { knowledgeTurnCurrent } from './knowledge-authority';
 import { SupabaseOrderedKnowledgeRepository } from './supabase-ordered-knowledge-repository';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
@@ -82,6 +82,7 @@ export class NativeKnowledgeProgressAuthority {
       Date.parse(data.knowledge_lease_until)<=Date.now()||data.artifact?.text!==claim.text||signal.aborted||!this.enabled())return null;
     const binding=await this.bindings.resolve(scope);
     const task=await this.repository.get(scope,claim.taskId);
+    if (scope.channel === 'messenger' && (!task || !messengerReplyWindowOpen(await this.bindings.eventTime(task)))) return null;
     return binding&&binding.binding.mac===receipt.bindingMac && binding.connection.id===before.connection.id &&
       binding.connection.credential.accessToken===before.connection.credential.accessToken && task?.state==='RUNNING' && !task.result &&
       task.fence===claim.taskFence && task.lease?.owner===claim.owner && task.lease.until>Date.now() && task.expiresAt>Date.now() &&

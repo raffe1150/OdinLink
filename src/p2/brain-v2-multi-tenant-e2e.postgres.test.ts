@@ -1,3 +1,4 @@
+import { messengerPageToken } from '../../tests/fixtures/messenger-page-token';
 // AI Brain V2 multi-tenant END-TO-END on a LOCAL DISPOSABLE PostgreSQL (helper-owned cluster, no URL/credential) with MOCKED providers.
 // MOCKED-INTEGRATION EVIDENCE, NOT production validation: scripted Sol outputs, scripted provider receipts, a fetch mock for the four
 // channel APIs. Everything else is real: the knowledge schema + durable-publication-v2 + publication-v2-tenant-general-v1, the ai_money
@@ -31,7 +32,10 @@ const BRAIN = { OPENAI_API_KEY: 'synthetic-offline', ODINLINK_SEMANTIC_ROUTING_M
   ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'active', ODINLINK_BRAIN_V2_TENANT_AUTHORITY: 'ai-money-entitlements', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '3',
   ODINLINK_CANONICAL_SPEND_ALL_TENANTS_FROM: '2026-11-01T00:00:00Z', ODINLINK_SEMANTIC_ROUTING_TIMEOUT_MS: '8000' };
 const ASYNC = { ODINLINK_ASYNC_KNOWLEDGE_ADMISSION: 'true', ODINLINK_ASYNC_KNOWLEDGE_PROCESSING: 'true', ODINLINK_ASYNC_KNOWLEDGE_DELIVERY: 'true',
-  ODINLINK_ASYNC_KNOWLEDGE_EXECUTION_MS: '40000', ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS: '75000', ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true' };
+  ODINLINK_ASYNC_KNOWLEDGE_EXECUTION_MS: '40000', ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS: '75000', ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true',
+  // This end-to-end proof covers every channel's durable path, so Instagram durable admission is opted in explicitly (the
+  // environment default excludes it while its production eligibility is unresolved).
+  ODINLINK_ASYNC_KNOWLEDGE_ADMISSION_CHANNELS: 'telegram,whatsapp,instagram,messenger' };
 const CHANNELS = ['telegram', 'whatsapp', 'instagram', 'messenger'] as const;
 type Channel = typeof CHANNELS[number];
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -61,7 +65,7 @@ const tokenOwner = (token: string) => { const m = /^tok-(\d+)-(\w+)$/u.exec(toke
 const fetchMock = (async (input: any, init: any) => {
   const url = new URL(String(input)), token = String(init?.headers?.Authorization ?? '').replace('Bearer ', '') ||
     (/\/bot(tok-[^/]+)\//u.exec(url.pathname)?.[1] ?? '');
-  const who = tokenOwner(token); const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+  const who = tokenOwner(token === `${WA_APP}|synthetic-messenger-app` ? url.searchParams.get('input_token') || '' : token); const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
   if (!who) return json({ error: { code: 190 } }, 401);
   const { b, c } = who, path = url.pathname;
   if (url.host === 'api.telegram.org') {
@@ -76,15 +80,16 @@ const fetchMock = (async (input: any, init: any) => {
     if (c === 'whatsapp') { sent.push({ b, channel: c, to: body.to, text: body.text.body }); return json({ messages: [{ id: `wamid.${sent.length}` }], contacts: [{ wa_id: body.to }] }); }
     sent.push({ b, channel: c, to: body.recipient.id, text: body.message.text }); return json({ message_id: `mid.${sent.length}`, recipient_id: body.recipient.id });
   }
+  if (c === 'messenger' && path.endsWith('/debug_token')) return json({ data: messengerPageToken(account(b, c), WA_APP) });
   if (path.endsWith('/debug_token')) return json({ data: { app_id: WA_APP, is_valid: true, scopes: ['whatsapp_business_messaging', 'whatsapp_business_management'],
     expires_at: 0, data_access_expires_at: 0, user_id: waUser(b) } });
   if (path.endsWith(`/${waba(b)}/assigned_users`)) return json({ data: [{ id: waUser(b), tasks: ['MANAGE'] }] });
   if (path.endsWith(`/${waba(b)}/phone_numbers`)) return json({ data: [{ id: account(b, 'whatsapp') }] });
   if (path.endsWith(`/${waba(b)}`)) return json({ id: waba(b), owner_business_info: { id: '777000' } });
   if (path.endsWith(`/${account(b, 'whatsapp')}`)) return json({ id: account(b, 'whatsapp'), health_status: { can_send_message: 'AVAILABLE' } });
-  if (path.endsWith('/me')) return json(c === 'instagram' ? { user_id: account(b, c) } : { id: account(b, c) });
+  if (path.endsWith('/me')) return json(c === 'instagram' ? { user_id: account(b, c) } : { error: { code: 100 } }, c === 'instagram' ? 200 : 400);
   if (path.endsWith(`/${account(b, c)}/conversations`)) { const r = url.searchParams.get('user_id');
-    return json({ data: [{ can_reply: true, participants: { data: [{ id: r }, { id: account(b, c) }] } }] }); }
+    return json({ data: [{ id: 'thread-synthetic', can_reply: true, participants: { data: [{ id: r }, { id: account(b, c) }] } }] }); }
   return json({ error: { code: 100 } }, 400);
 }) as typeof fetch;
 
@@ -143,7 +148,7 @@ const entitle = (b: number, status = 'active') => pg.sql(`insert into ai_money.e
   on conflict (account_id,business_id,period_id) do update set status=excluded.status;`);
 
 before(async () => {
-  Object.assign(process.env, { META_WHATSAPP_APP_ID: WA_APP });
+  Object.assign(process.env, { META_WHATSAPP_APP_ID: WA_APP, META_APP_ID: WA_APP, META_APP_SECRET: 'synthetic-messenger-app' });
   pg = new DisposableNativeKnowledgeDatabase();
   pg.sql('insert into public.businesses values (3),(101),(202),(303) on conflict do nothing;');
   pg.sql(readFileSync('docs/designs/durable-knowledge-publication-migration-package/durable-publication-v2.sql', 'utf8'));

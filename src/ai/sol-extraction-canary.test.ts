@@ -2,6 +2,8 @@
  * the real-DB invariants are in re-extraction-stage-migration.test.ts). */
 import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { GoogleEmbeddingProvider } from './embeddings';
+import { withMetaOwnerCanarySpend } from './owner-canary-spend';
 import { generateWithOpenAi } from './providers/openai';
 import { knowledgeStructuredOutput } from './knowledge-answer-protocol';
 import { captureKnowledgeModelProfile, captureSolExtractionShadow, configureKnowledgeBudgetOwner, knowledgeReExtractionAvailable,
@@ -228,4 +230,51 @@ test('shadow: a stale source after reservation sends nothing and keeps the hold'
   assert.ok(owner.events.includes('retainUnknown'));
   assert.equal(calls, 0);
   assert.equal(s.telemetry?.publication, 'never_published');
+});
+
+test('Meta managed Knowledge gates the actual SDK dispatch by permit, request key and project receipt', async t => {
+  const account = 'proj_meta_canary';
+  Object.defineProperty(owner, 'providerProjectId', { value: account });
+  configureKnowledgeBudgetOwner(owner);
+  let dispatches = 0;
+  let echo = account;
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    dispatches++;
+    assert.equal(new Headers(init?.headers).get('openai-project'), account);
+    assert.ok([...owner.reservations.values()].some(reservation => reservation.cost === undefined && !reservation.unknown));
+    return new Response(JSON.stringify(raw('resp_meta_' + dispatches)), {
+      headers: { 'Content-Type': 'application/json', 'OpenAI-Project': echo },
+    });
+  });
+  const manage = <T>(key: string, run: () => Promise<T>) =>
+    withMetaOwnerCanarySpend({ businessId: 77, requestKey: key, current: async () => true }, run);
+  const proof = () => captureKnowledgeModelProfile(context, ACTIVE);
+  await assert.rejects(manage('c'.repeat(64), () => generateWithOpenAi(request(proof(), 'extraction'))), /meta_canary_spend_authority/);
+  assert.deepEqual(owner.events, []);
+  assert.equal(dispatches, 0);
+
+  const profile = proof();
+  const extraction = request(profile, 'extraction');
+  await manage(binding.requestKey, () => generateWithOpenAi(extraction));
+  assert.deepEqual(owner.events, ['reserve', 'settle']);
+  await assert.rejects(manage(binding.requestKey, () => generateWithOpenAi(extraction)), /unowned_or_consumed_permit/);
+  assert.equal(dispatches, 1);
+
+  echo = 'proj_other';
+  await manage(binding.requestKey, async () => {
+    await assert.rejects(generateWithOpenAi(request(profile, 're_extraction')), /meta_canary_project_mismatch/);
+    await assert.rejects(generateWithOpenAi({messages:[{role:'user',content:'repair without a permit'}]}), /owner_canary_unmanaged_ai/);
+  });
+  assert.equal(dispatches, 2);
+  assert.deepEqual(owner.events, ['reserve', 'settle', 'reserve', 'retainUnknown']);
+});
+
+test('Meta owner scope also denies direct Gemini query and document embedding', async () => {
+  const embedding = new GoogleEmbeddingProvider({
+    apiKeyProvider: () => 'synthetic-only', clientFactory: () => assert.fail('No embedding client'),
+  });
+  await withMetaOwnerCanarySpend({ businessId: 77, requestKey: binding.requestKey, current: async () => true }, async () => {
+    await assert.rejects(embedding.embedQuery('question'), /owner_canary_unmanaged_ai/);
+    await assert.rejects(embedding.embedDocuments(['document']), /owner_canary_unmanaged_ai/);
+  });
 });

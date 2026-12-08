@@ -1,4 +1,4 @@
-import { requireManagedOwnerCanarySpend } from '../owner-canary-spend';
+import { metaOwnerCanarySpendActive, requireManagedOwnerCanarySpend, runMetaCanaryPaidStage } from '../owner-canary-spend';
 import {trialEnforced,assertTrialProvider,denyTrialAction,controlledTrialSource,controlledTrialSignal} from '../../runtime/controlled-knowledge-trial';
 import {executeTrialRequest} from '../controlled-trial-admission';
 import OpenAI, { toFile } from "openai";
@@ -236,10 +236,16 @@ export async function generateWithOpenAi(
         throw new Error('knowledge_sol_endpoint_mismatch');
       const clientRequestId = request.diagnosticContext?.correlationId;
       const correlate = hasDurableTrace() && clientRequestId && /^[a-f0-9-]{36}$/u.test(clientRequestId);
-      const result = await trackDurableProviderWork(executeKnowledgeGeneration(request, params, (wire, signal, timeout, projectId) =>
-        client.responses.create(wire as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming, { signal, timeout, maxRetries: 0,
+      const execute = () => executeKnowledgeGeneration(request, params, async (wire, signal, timeout, projectId) => {
+        const pending = client.responses.create(wire as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming, { signal, timeout, maxRetries: 0,
           ...(projectId || correlate ? { headers: { ...(projectId ? { 'OpenAI-Project': projectId } : {}),
-            ...(correlate ? { 'X-Client-Request-Id': clientRequestId } : {}) } } : {}) })));
+            ...(correlate ? { 'X-Client-Request-Id': clientRequestId } : {}) } } : {}) });
+        if (!metaOwnerCanarySpendActive()) return pending;
+        const { data, response } = await pending.withResponse();
+        if (!projectId || response.headers.get('openai-project') !== projectId) throw new Error('meta_canary_project_mismatch');
+        return data;
+      });
+      const result = await trackDurableProviderWork(metaOwnerCanarySpendActive() ? runMetaCanaryPaidStage(execute) : execute());
       response = result.response; knowledgeUsage = result.usage;
     } else if(trialEnforced()) response=await executeTrialRequest('language',params,{signal:request.signal,timeoutMs:20000},
       (wire,signal,timeout,project)=>client.responses.create(wire as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming,{signal,timeout,maxRetries:0,headers:{'OpenAI-Project':project}}));

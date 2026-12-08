@@ -3,6 +3,7 @@
  * docs/designs/sol-understanding-ai-money-migration-package, NOT applied; the earlier Luna package is superseded). Reserve the conservative maximum before dispatch; one dispatch,
  * no retries; verify the provider project; settle the exact receipt; retain unknown exposure after any uncertain outcome.
  */
+import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, metaOwnerCanarySpendActive, runMetaCanaryPaidStage } from '../../owner-canary-spend';
 import { createHash } from 'node:crypto';
 import { abortKnowledgeWork } from '../../knowledge-timing-policy';
 import { ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
@@ -55,7 +56,7 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
   /** Request body builder (default: the Sol understanding body). The money stage must match the body's model exactly. */
   body?: (input: RoutingClassifierInput) => Record<string, unknown> }>):
   AccountedRoutingClassifier {
-  return {
+  const classifier: AccountedRoutingClassifier = {
     async classify(input, identity: RoutingDispatchIdentity, signal, completion) {
       const body = (deps.body ?? routingRequestBody)(input);
       // The prepared money stage prices ROUTING_MONEY.model only. A body for any other model (today: Sol) is refused before any hold.
@@ -65,6 +66,7 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
       // The provider project is bound to the reserving authority; without one nothing is reserved or dispatched.
       if (!owner.providerProjectId || !/^proj_[A-Za-z0-9_-]+$/u.test(owner.providerProjectId)) throw new RoutingBudgetRefused('routing_provider_project_missing');
       if (!/^[a-f0-9]{64}$/.test(identity.requestKey)) throw new RoutingBudgetRefused('routing_request_key_invalid');
+      assertMetaCanarySpendKey(identity.businessId, identity.requestKey, owner.providerProjectId);
       const text = JSON.stringify(body), requestSha256 = sha(text);
       const quote = { ownerId: owner.id, approvalReference: owner.approvalReference, ratesVersion: ROUTING_MONEY.ratesVersion, model: ROUTING_MONEY.model,
         stage: ROUTING_MONEY.stage, businessId: identity.businessId, requestKey: identity.requestKey, requestSha256,
@@ -83,6 +85,7 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
       const id = String(hold.id);
       let response: Readonly<{ status: number; json: any }>;
       try {
+        if (metaOwnerCanarySpendActive()) await abortKnowledgeWork(assertMetaCanaryDispatchCurrent(), signal);
         signal.throwIfAborted();
         if (completion && Date.now() >= completion.transportDeadlineAt) throw new Error('routing_transport_deadline');
         response = await abortKnowledgeWork(deps.transport(body, signal, owner.providerProjectId, completion?.transportDeadlineAt), signal);
@@ -110,6 +113,11 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
       if (typeof out !== 'string') throw new Error('routing_output_missing');
       return { output: JSON.parse(out) };
     },
+  };
+  return {
+    classify: (input, identity, signal, completion) => metaOwnerCanarySpendActive()
+      ? runMetaCanaryPaidStage(() => classifier.classify(input, identity, signal, completion))
+      : classifier.classify(input, identity, signal, completion),
   };
 }
 

@@ -24,13 +24,63 @@ async function jsonRead(fetcher:typeof fetch,url:URL,token:string,signal:AbortSi
   if (read && (data?.error || data?.ok === false)) read.failure = 'provider_rejection';
   return data?.error ? null : data;
 }
+const pendingWhatsAppDisplayName =
+  'Your display name has not been approved yet. Your message limit will increase after the display name is approved.';
+const healthObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const noHealthReasons = (value: unknown) => value === undefined || Array.isArray(value) && value.length === 0;
+const onlyHealthError = (value: unknown, code: number) =>
+  Array.isArray(value) && value.length === 1 && healthObject(value[0]) && value[0].error_code === code &&
+  ['error_description', 'possible_solution'].every(field => value[0][field] === undefined || typeof value[0][field] === 'string');
+
+function limitedWhatsAppTextReplyAllowed(health: unknown, ids: {
+  PHONE_NUMBER: string; WABA: string; BUSINESS: string; APP: string;
+}): boolean {
+  if (!healthObject(health) || health.can_send_message !== 'LIMITED' ||
+      !noHealthReasons(health.errors) || !noHealthReasons(health.additional_info) ||
+      !Array.isArray(health.entities) || health.entities.length !== 4 || !health.entities.every(healthObject)) return false;
+
+  const entities: Record<string, unknown>[] = health.entities;
+  const phone = entities.find(entity => entity.entity_type === 'PHONE_NUMBER' && entity.id === ids.PHONE_NUMBER);
+  const waba = entities.find(entity => entity.entity_type === 'WABA' && entity.id === ids.WABA);
+  const business = entities.find(entity => entity.entity_type === 'BUSINESS' && entity.id === ids.BUSINESS);
+  const app = entities.find(entity => entity.entity_type === 'APP' && entity.id === ids.APP);
+  if (!phone || !waba || !business || !app || waba.can_send_message !== 'AVAILABLE' ||
+      app.can_send_message !== 'AVAILABLE' || waba.can_receive_call_sip !== undefined ||
+      business.can_receive_call_sip !== undefined || !noHealthReasons(waba.errors) ||
+      ![waba, business, app].every(entity => noHealthReasons(entity.additional_info))) return false;
+
+  // Meta reports SIP failures in the same entity error list as messaging failures.
+  // Match each code to its entity and explicit SIP capability.
+  const knownSipHealth = (entity: Record<string, unknown>, code: number) =>
+    entity.can_receive_call_sip === 'AVAILABLE' && noHealthReasons(entity.errors) ||
+    entity.can_receive_call_sip === 'BLOCKED' && onlyHealthError(entity.errors, code);
+  if (!knownSipHealth(phone, 138024) || !knownSipHealth(app, 138025)) return false;
+
+  const phoneLimited = phone.can_send_message === 'LIMITED';
+  const businessLimited = business.can_send_message === 'LIMITED';
+  const phoneAllowed = phoneLimited
+    ? Array.isArray(phone.additional_info) && phone.additional_info.length === 1 &&
+      phone.additional_info[0] === pendingWhatsAppDisplayName
+    : phone.can_send_message === 'AVAILABLE' && noHealthReasons(phone.additional_info);
+  const businessAllowed = businessLimited
+    ? onlyHealthError(business.errors, 141010)
+    : business.can_send_message === 'AVAILABLE' && noHealthReasons(business.errors);
+  return (phoneLimited || businessLimited) && phoneAllowed && businessAllowed;
+}
+
+export function messengerReplyWindowOpen(eventAt: number | null): boolean {
+  const now = Date.now();
+  return eventAt !== null && eventAt <= now && now - eventAt < 86_400_000;
+}
+
 const telegramId = (id: unknown) => typeof id === 'string' || typeof id === 'number';
 /** Fresh, read-only provider capability checks. No AI call or send. Unknown
  * response shapes/unsupported account products fail closed. No permission cache.
  */
 export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,task:KnowledgeTask,fetcher:typeof fetch=fetch,
   signal:AbortSignal=AbortSignal.timeout(5000), expected?:ResolvedChannelConnection, rejected?:(reason:ProviderRejection)=>unknown,
-  diagnoseTelegram = false):Promise<boolean>{
+  options: { diagnoseTelegram?: boolean; allowLimitedWhatsAppReply?: boolean } = {}):Promise<boolean>{
   const callerSignal=signal;
   const startedAt = Date.now();
   let deadlineAt = startedAt + KNOWLEDGE_OPERATION_LIMITS.eligibilityMs;
@@ -51,7 +101,7 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
     const api=(method:string,params:Record<string,string>={})=>{const u=new URL(`https://api.telegram.org/bot${token}/${method}`);for(const[k,v]of Object.entries(params))u.searchParams.set(k,v);return u;};
     const check = async (method: TelegramPreflightMethod, reason: ProviderRejection, params: Record<string, string>,
       eligible: (data: any) => boolean, wellFormed: (result: any) => boolean) => {
-      const read: TelegramPreflightRead | undefined = diagnoseTelegram ? { method } : undefined;
+      const read: TelegramPreflightRead | undefined = options.diagnoseTelegram ? { method } : undefined;
       telegramRead = read;
       const data = await jsonRead(fetcher, api(method, params), token, signal, read);
       const allowed = eligible(data);
@@ -114,24 +164,75 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
     const phones=await jsonRead(fetcher,url(`${encodeURIComponent(c.providerConnectionId)}/phone_numbers`,{fields:'id',limit:'100'}),token,signal);
     if(!Array.isArray(phones?.data) || phones.paging?.next || phones.data.some((p:any)=>!id(p?.id)) || phones.data.filter((p:any)=>p.id===b.account).length!==1)return reject('WHATSAPP_PHONE_MEMBERSHIP');
     const phone=await jsonRead(fetcher,url(b.account,{fields:'id,health_status'}),token,signal);
-    if(phone?.id!==b.account || phone.health_status?.can_send_message!=='AVAILABLE' || Date.now()-eventAt>=86400000)return reject('WHATSAPP_PHONE_HEALTH_OR_WINDOW');
+    if (phone?.id !== b.account || Date.now() - eventAt >= 86400000) return reject('WHATSAPP_PHONE_HEALTH_OR_WINDOW');
+    const health = phone.health_status;
+    if (health?.can_send_message !== 'AVAILABLE' &&
+        !(options.allowLimitedWhatsAppReply && limitedWhatsAppTextReplyAllowed(health, {
+          PHONE_NUMBER: b.account, WABA: c.providerConnectionId, BUSINESS: waba.owner_business_info.id, APP: expectedApp,
+        }))) return reject('WHATSAPP_PHONE_HEALTH_OR_WINDOW');
     const current=await bindings.resolve(task.scope);
     if(!current || !sameConnection(current.connection) || current.binding.recipient!==b.recipient)return reject('CONNECTION_CHANGED');
     if(!unexpired())return reject('WHATSAPP_TOKEN_EXPIRY');
     return !signal.aborted && Date.now()-eventAt<86400000 || reject('WHATSAPP_PHONE_HEALTH_OR_WINDOW');
   }
-  const required=b.channel==='instagram'?'instagram_business_manage_messages':'pages_messaging';
-  if(!c.grantedScopes.includes(required))return reject('META_SAVED_SCOPE');
-  const rawIdentity=await jsonRead(fetcher,url('me',{fields:b.channel==='instagram'?'user_id':'id'}),token,signal);
+  if (b.channel === 'messenger') {
+    const permission = 'pages_messaging';
+    if (!c.grantedScopes.includes(permission)) return reject('META_SAVED_SCOPE');
+    const appId = (process.env.META_APP_ID || '').trim();
+    const appSecret = (process.env.META_APP_SECRET || '').trim();
+    if (!validNativeRecipient('messenger', appId) || !appSecret) return reject('META_IDENTITY');
+
+    // Inspect the Page token with the issuing app's credentials. Never report
+    // fetch errors here, since they can include the token-bearing request URL.
+    const debug = await jsonRead(fetcher, url('debug_token', { input_token: token }), `${appId}|${appSecret}`, signal).catch(() => null);
+    const page = debug?.data;
+    const unexpired = () => [page?.expires_at, page?.data_access_expires_at].every(
+      expiry => Number.isSafeInteger(expiry) && expiry >= 0 && (expiry === 0 || expiry > Date.now() / 1000));
+    if (page?.is_valid !== true || Object.hasOwn(page, 'error') || page.type !== 'PAGE' ||
+        page.app_id !== appId || page.profile_id !== b.account || !unexpired() ||
+        !Array.isArray(page.scopes) || page.scopes.some((scope: unknown) => typeof scope !== 'string') ||
+        !page.scopes.includes(permission)) return reject('META_IDENTITY');
+
+    // An omitted target list supplies no asset evidence. The verified Page
+    // profile and live Page-scoped conversation must independently bind it.
+    if (page.granular_scopes !== undefined &&
+        (!Array.isArray(page.granular_scopes) || page.granular_scopes.some((grant: any) =>
+          !grant || typeof grant.scope !== 'string' || Object.hasOwn(grant, 'target_ids') &&
+          (!Array.isArray(grant.target_ids) ||
+            grant.target_ids.some((id: unknown) => !validNativeRecipient('messenger', id)) ||
+            grant.scope === permission && !grant.target_ids.includes(b.account))))) return reject('META_IDENTITY');
+
+    const conversations = await jsonRead(fetcher, url(`${b.account}/conversations`, {
+      platform: 'messenger', user_id: b.recipient, fields: 'id,participants,can_reply', limit: '20',
+    }), token, signal).catch(() => null);
+    if (!Array.isArray(conversations?.data) || conversations.paging?.next || b.account === b.recipient ||
+        conversations.data.length !== 1) return reject('META_CONVERSATION_OR_WINDOW');
+    const thread = conversations.data[0];
+    const participants = thread?.participants?.data;
+    if (!messageId(thread?.id) || thread.can_reply !== true || thread.participants?.paging?.next ||
+        !Array.isArray(participants) || participants.length !== 2 ||
+        !participants.some(p => p?.id === b.account) || !participants.some(p => p?.id === b.recipient))
+      return reject('META_CONVERSATION_OR_WINDOW');
+
+    const current = await bindings.resolve(task.scope);
+    if (!current || current.binding.mac !== b.mac || current.connection.id !== c.id ||
+        current.connection.credential.accessToken !== token || current.connection.tokenExpiresAt !== c.tokenExpiresAt ||
+        current.connection.providerConnectionId !== c.providerConnectionId ||
+        JSON.stringify(current.connection.grantedScopes) !== JSON.stringify(c.grantedScopes)) return reject('CONNECTION_CHANGED');
+    if (!unexpired()) return reject('META_IDENTITY');
+    return !signal.aborted && messengerReplyWindowOpen(eventAt) || reject('META_CONVERSATION_OR_WINDOW');
+  }
+  if(!c.grantedScopes.includes('instagram_business_manage_messages'))return reject('META_SAVED_SCOPE');
+  const rawIdentity=await jsonRead(fetcher,url('me',{fields:'user_id'}),token,signal);
   const identity=Array.isArray(rawIdentity?.data)?rawIdentity.data[0]:rawIdentity;
-  if((b.channel==='instagram'?(identity?.user_id||identity?.id):identity?.id)!==b.account)return reject('META_IDENTITY');
+  if((identity?.user_id||identity?.id)!==b.account)return reject('META_IDENTITY');
   // Reading conversations requires current messaging access, rather than only
   // trusting the scopes saved during onboarding. Read participant IDs only.
-  const conversations=await jsonRead(fetcher,url(`${b.account}/conversations`,{platform:b.channel==='instagram'?'instagram':'messenger',
-    user_id:b.recipient,fields:b.channel==='messenger'?'participants,can_reply':'participants',limit:'20'}),token,signal);
+  const conversations=await jsonRead(fetcher,url(`${b.account}/conversations`,{platform:'instagram',
+    user_id:b.recipient,fields:'participants',limit:'20'}),token,signal);
   return Array.isArray(conversations?.data) && conversations.data.some((c:any)=>{
     const ids=c.participants?.data?.map((p:any)=>p.id);
-    return Array.isArray(ids) && ids.includes(b.recipient) && ids.includes(b.account) && (b.channel!=='messenger' || c.can_reply===true);
+    return Array.isArray(ids) && ids.includes(b.recipient) && ids.includes(b.account);
   }) && Date.now()-eventAt<86400000 || reject('META_CONVERSATION_OR_WINDOW');
   },{signal,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.eligibilityMs});
   } catch(error) {
@@ -147,7 +248,7 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
  * logging of URLs/tokens/recipients/body/errors. Network/parse/5xx ambiguity is
  * quarantined by the lifecycle; an HTTP 200 alone does not establish acceptance.
  */
-export async function sendNativeKnowledge(c:ResolvedChannelConnection,recipient:string,text:string,signal:AbortSignal,fetcher:typeof fetch=fetch):Promise<DeliveryOutcome>{
+export async function sendNativeKnowledge(c:ResolvedChannelConnection,recipient:string,text:string,signal:AbortSignal,fetcher:typeof fetch=fetch,canDispatch:()=>boolean=()=>true):Promise<DeliveryOutcome>{
   if(signal.aborted || !validNativeRecipient(c.provider,recipient) || !text.trim() || text.length>6000 || !c.credential.accessToken)return unsent();
   const token=c.credential.accessToken;let url:string;let body:any;
   if(c.provider==='telegram'){url=`https://api.telegram.org/bot${token}/sendMessage`;body={chat_id:recipient,text};}
@@ -157,6 +258,7 @@ export async function sendNativeKnowledge(c:ResolvedChannelConnection,recipient:
     body={recipient:{id:recipient},...(c.provider==='messenger'?{messaging_type:'RESPONSE'}:{}),message:{text}};}
   try{
     return await knowledgeOperation(async boundedSignal=>{
+    if (boundedSignal.aborted || !canDispatch()) return unsent();
     const response=await fetcher(url,{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(body),signal:boundedSignal});
     const data:any=await response.json().catch(()=>null);
     if(response.ok && !data?.error){

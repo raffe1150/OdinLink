@@ -15,6 +15,7 @@
  * money owner (`KnowledgeBudgetOwner`, odin_ai_money_v1); usage is settled from the provider receipt and an unknown outcome is
  * retained, never released. The provider transport is injected; none is installed by this file.
  */
+import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, metaOwnerCanarySpendActive, runMetaCanaryPaidStage } from '../ai/owner-canary-spend';
 import { createHash } from 'node:crypto';
 import { MIXED_REFERENCE_INSTRUCTIONS, mixedReferenceResult, prepareMixedAuthority, type MixedAuthorityReader } from './mixed-reference-authority';
 import type { ConfiguredResult } from './configured-result-envelope';
@@ -257,6 +258,7 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     // The provider project is bound to the reserving authority; without one nothing is attempted, reserved or dispatched.
     const projectId = owner.providerProjectId;
     if (!projectId || !/^proj_[A-Za-z0-9_-]+$/u.test(projectId)) throw new Error('reference_provider_project_missing');
+    assertMetaCanarySpendKey(quote.businessId, quote.requestKey, projectId);
     // Same pre-checks as production quotes (knowledge-model-policy.ts): long-context bound and owner request limit, before any hold.
     if (quote.inputTokenProxy > 272_000 || quote.maximumNanoUsd > owner.maximumRequestNanoUsd || quote.maximumNanoUsd > owner.maximumTurnNanoUsd)
       throw new Error('reference_request_budget');
@@ -290,6 +292,7 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     try {
       checkDeadline();
       if (input.current) await checkOwnership('before_dispatch');
+      if (metaOwnerCanarySpendActive()) await assertMetaCanaryDispatchCurrent();
       checkDeadline();
     } catch (error) {
       await retain(hold.id);
@@ -337,7 +340,8 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
       usage: { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedTokens, cacheWriteTokens: usage.cacheWriteTokens,
         outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens }, requestSha256 };
   };
-  return request => trackDurableProviderWork(run(request));
+  return request => trackDurableProviderWork(metaOwnerCanarySpendActive()
+    ? runMetaCanaryPaidStage(() => run(request)) : run(request));
 }
 
 // ---------------------------------------------------------------- publication mapping (Blocker C)

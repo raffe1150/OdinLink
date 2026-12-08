@@ -118,3 +118,20 @@ The implementation reuses onboarding's read client and asset/assignment contract
 Omitted granular targets are not interpreted as unrestricted access. The mode collects independent evidence; explicit exclusions and malformed targets still fail. A future narrowly scoped correction to the product's missing-target case requires a successful live evidence result and a separately reviewed server-side check of current assignment/task and phone membership, alongside existing app/token/scope/expiry, tenant, phone/WABA and delivery checks. A diagnostic snapshot must never become a cached grant or bypass. If these reads cannot establish the principal's applicable authorization, stop and resolve that evidence gap rather than weakening the gate. No claim is made that a missing target list alone proves either denial or permission.
 
 Existing infrastructure limitations still apply: the clean process avoids OdinLink request instrumentation, but cannot rule out host/root interception or Meta's own URL logging. Do not run on a host with unredacted credential-query logging. No provider request has been made during implementation or tests; execution remains a separate operator action. No environment changes, feature activation, migrations or credential changes are required by this mode.
+
+## Meta owner canary configuration
+
+Before replacing a running revision, validate the exact proposed configuration
+as a JSON object of environment-variable strings using
+`node --import tsx scripts/diagnostics/validate-meta-canary-config.ts < proposed-config.json`.
+Use a protected input file or pipe. The validator uses only that input, performs
+no network calls, and reports error codes only. An exit code other than zero
+blocks promotion. This checks configuration consistency. Verify live ledger
+entitlement, project binding, installed migrations and the signed owner tuple
+separately before activation.
+
+The default durable admission channel is Telegram. For the initial Meta rollout,
+explicitly allow only the approved WhatsApp and/or Messenger owner channels and
+leave Instagram excluded. An opaque nonempty canary declaration, including a
+delimiter-only value, refuses all Meta traffic because no narrower identity can
+be established. Leave the last valid revision in service if validation fails.

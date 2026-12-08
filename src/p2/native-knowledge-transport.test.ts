@@ -33,7 +33,7 @@ for(const channel of channels){
   });
 }
 test('all host controls default off independently; disabled construction/start/admission/tick perform no work',async()=>{
-  assert.deepEqual(nativeAsyncControls({}),{admission:false,processing:false,delivery:false,executionMs:20000});
+  assert.deepEqual(nativeAsyncControls({}),{admission:false,processing:false,delivery:false,executionMs:20000,admissionChannels:new Set(['telegram'])});
   for(const name of ['ADMISSION','PROCESSING','DELIVERY']){
     const c=nativeAsyncControls({['ODINLINK_ASYNC_KNOWLEDGE_'+name]:'true'});assert.equal(Number(c.admission)+Number(c.processing)+Number(c.delivery),1);
   }

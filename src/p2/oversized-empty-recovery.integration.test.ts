@@ -1,3 +1,4 @@
+import { messengerPageToken } from '../../tests/fixtures/messenger-page-token';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -26,7 +27,7 @@ Object.assign(process.env, {
   ODINLINK_ASYNC_KNOWLEDGE_PROCESSING: 'true', ODINLINK_ASYNC_KNOWLEDGE_DELIVERY: 'true',
   ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true', ODINLINK_ASYNC_KNOWLEDGE_FIVE_ATTEMPTS: 'false',
   ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS: '75000', ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_TENANTS: '3',
-  ODINLINK_SMART_WAITING: 'false', META_APP_ID: '789', META_WHATSAPP_APP_ID: '789',
+  ODINLINK_SMART_WAITING: 'false', META_APP_ID: '789', META_APP_SECRET: 'synthetic-messenger-app', META_WHATSAPP_APP_ID: '789',
 });
 const { executeDurableKnowledgeTask, priority1hUnifiedEngineTestBoundary: b } = await import('../../server');
 const accounts = { telegram: '123456', whatsapp: '10001', instagram: '30001', messenger: '40001' };
@@ -278,7 +279,7 @@ test('managed durable oversized-empty recovery through native intake and Postgre
     const summaries: any[] = [], decisions: any[] = [];
     const wires: any[] = [];
     let original: { content: string; schema: unknown } | undefined;
-    const response = (body: unknown) => Response.json(body);
+    const response = (body: unknown, status = 200) => Response.json(body, { status });
     const fetcher: typeof fetch = async (input, options) => {
       const url = new URL(String(input));
       if (url.origin === 'https://api.openai.com') {
@@ -394,6 +395,8 @@ test('managed durable oversized-empty recovery through native intake and Postgre
       if (url.pathname.endsWith('/getMe')) return response({ ok: true, result: { id: 123456, is_bot: true } });
       if (url.pathname.endsWith('/getChat')) return response({ ok: true, result: { id: Number(recipient), type: 'private' } });
       if (url.pathname.endsWith('/getChatMember')) return response({ ok: true, result: { user: { id: 123456 }, status: 'member' } });
+      if (channel === 'messenger' && url.pathname.endsWith('/debug_token'))
+        return response({ data: messengerPageToken(providerAccount, '789') });
       if (url.pathname.endsWith('/debug_token')) return response({ data: { is_valid: true, app_id: '789', user_id: '60001',
         scopes: ['whatsapp_business_messaging', 'whatsapp_business_management'], granular_scopes: [
           { scope: 'whatsapp_business_messaging' }, { scope: 'whatsapp_business_management' }], expires_at: 0, data_access_expires_at: 0 } });
@@ -401,8 +404,8 @@ test('managed durable oversized-empty recovery through native intake and Postgre
       if (url.pathname.endsWith('/assigned_users')) return response({ data: [{ id: '60001', tasks: ['MANAGE'] }] });
       if (url.pathname.endsWith('/phone_numbers')) return response({ data: [{ id: providerAccount }] });
       if (channel === 'whatsapp') return response({ id: providerAccount, health_status: { can_send_message: 'AVAILABLE' } });
-      if (url.pathname.endsWith('/me')) return response(channel === 'instagram' ? { user_id: providerAccount } : { id: providerAccount });
-      if (url.pathname.endsWith('/conversations')) return response({ data: [{ participants: { data: [{ id: providerAccount }, { id: recipient }] }, can_reply: true }] });
+      if (url.pathname.endsWith('/me')) return response(channel === 'instagram' ? { user_id: providerAccount } : { error: { code: 100 } }, channel === 'instagram' ? 200 : 400);
+      if (url.pathname.endsWith('/conversations')) return response({ data: [{ id: 'thread-synthetic', participants: { data: [{ id: providerAccount }, { id: recipient }] }, can_reply: true }] });
       assert.fail('unexpected offline provider request');
     };
     st.mock.method(globalThis, 'fetch', fetcher);

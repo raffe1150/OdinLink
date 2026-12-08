@@ -7,18 +7,23 @@ import { NativeKnowledgeProgressAuthority } from './knowledge-progress-authority
 import { randomUUID } from 'node:crypto';
 import { snapshot, type KnowledgeInput, type KnowledgeScope, type KnowledgeTask } from './knowledge-lifecycle';
 import { type NativeKnowledgeOrder, type OrderedAdmission } from './native-knowledge-order';
-import { NativeKnowledgeBindings, databaseNativeConnections, type NativeConnectionResolver } from './native-knowledge-binding';
-import { nativeProviderEligible, sendNativeKnowledge } from './native-knowledge-transport';
+import { NativeKnowledgeBindings, type NativeConnectionResolver } from './native-knowledge-binding';
+import { messengerReplyWindowOpen, nativeProviderEligible, sendNativeKnowledge } from './native-knowledge-transport';
 import { SupabaseOrderedKnowledgeRepository } from './supabase-ordered-knowledge-repository';
 import { createDatabaseKnowledgeAuthority, createKnowledgeAuthority, knowledgeTurnCurrent } from './knowledge-authority';
 import { KnowledgeRunner, type KnowledgeExecutor, type GuardedKnowledgeTransport, type TrustedDeliveryTarget } from './knowledge-runner';
 import { KnowledgeWorkerCycle, type KnowledgeCycleReport } from './knowledge-worker-cycle';
 import { durablePublicationAdmissible } from './durable-publication-scope';
+import { authorizeMetaOwner, type MetaRolloutConfiguration } from '../ai/meta-owner-canary';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
 import type { KnowledgeService } from '../../knowledge';
 
 export type NativeAsyncControls = Readonly<{admission:boolean;processing:boolean;delivery:boolean;executionMs:number;publicationV2?:boolean;fiveAttempts?:boolean;admissionTenants?:ReadonlySet<number>;
+  /** Channels durable admission may capture. The environment default excludes Instagram, whose durable eligibility is unresolved, so
+   * tenant-wide enablement never hands unprotected Instagram traffic away from its foreground path. Absent in a hand-built controls
+   * object = every channel (explicit harness configuration). */
+  admissionChannels?:ReadonlySet<KnowledgeScope['channel']>;
   /** Tenant-scoped extended window (default absent). Only the listed businesses are admitted with it. */
   extended?:Readonly<{executionMs:number;tenants:ReadonlySet<number>}>;
   /** The configured extended window value itself (ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS), independent of the tenant list, so a
@@ -31,10 +36,14 @@ export function nativeAsyncControls(env:NodeJS.ProcessEnv=process.env):NativeAsy
   if(extendedMs!==undefined && extendedMs!=='75000')throw new Error('knowledge_invalid_execution_limit');
   const admissionTenants = env.ODINLINK_ASYNC_KNOWLEDGE_ADMISSION_TENANTS?.split(',').map(value => value.trim());
   if (admissionTenants?.some(value => !/^[1-9]\d{0,9}$/u.test(value))) throw new Error('knowledge_invalid_admission_tenants');
+  const channelText = env.ODINLINK_ASYNC_KNOWLEDGE_ADMISSION_CHANNELS?.trim();
+  const admissionChannels = channelText ? channelText.split(',').map(value => value.trim()) : ['telegram'];
+  if (admissionChannels.some(value => !['telegram', 'whatsapp', 'messenger', 'instagram'].includes(value))) throw new Error('knowledge_invalid_admission_channels');
   const tenants=new Set((env.ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_TENANTS||'').split(',').map(s=>s.trim()).filter(s=>/^[1-9]\d{0,9}$/u.test(s)).map(Number));
   return Object.freeze({admission:env.ODINLINK_ASYNC_KNOWLEDGE_ADMISSION==='true',processing:env.ODINLINK_ASYNC_KNOWLEDGE_PROCESSING==='true',
     delivery:env.ODINLINK_ASYNC_KNOWLEDGE_DELIVERY==='true',executionMs:ms?Number(ms):20000,
     ...(admissionTenants ? {admissionTenants:new Set(admissionTenants.map(Number))} : {}),
+    admissionChannels:Object.freeze(new Set(admissionChannels as KnowledgeScope['channel'][])),
     ...(env.ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2==='true' ? {publicationV2:true,
       fiveAttempts:env.ODINLINK_ASYNC_KNOWLEDGE_FIVE_ATTEMPTS==='true'} : {}),
     ...(extendedMs&&tenants.size?{extended:Object.freeze({executionMs:Number(extendedMs),tenants:Object.freeze(tenants)})}:{}),
@@ -52,6 +61,16 @@ function intakeExecutionMs(controls:NativeAsyncControls,businessId:number,brainV
 /** Longest window any task of this host can carry (bounds the host tick). */
 export function nativeMaxExecutionMs(controls:NativeAsyncControls):number {
   return Math.max(controls.executionMs,controls.extended?.executionMs??0,controls.extendedExecutionMs??0);
+}
+type BoundDispatch = NonNullable<Awaited<ReturnType<NativeKnowledgeBindings['resolve']>>>;
+/** The exact credential, connection and signed recipient binding a send was authorized under. */
+function sameDispatchAuthority(a:BoundDispatch,b:BoundDispatch):boolean {
+  return a.binding.mac===b.binding.mac && a.binding.recipient===b.binding.recipient && a.binding.connectionId===b.binding.connectionId &&
+    a.connection.id===b.connection.id && a.connection.businessId===b.connection.businessId && a.connection.provider===b.connection.provider &&
+    a.connection.providerAccountId===b.connection.providerAccountId && a.connection.providerConnectionId===b.connection.providerConnectionId &&
+    a.connection.credential.accessToken===b.connection.credential.accessToken && a.connection.tokenExpiresAt===b.connection.tokenExpiresAt &&
+    a.connection.status===b.connection.status && a.connection.reconnectRequired===b.connection.reconnectRequired &&
+    JSON.stringify(a.connection.grantedScopes)===JSON.stringify(b.connection.grantedScopes);
 }
 export type NativeKnowledgeIngress = Readonly<{businessId:number;channel:KnowledgeScope['channel'];account:string;recipient:string;eventId:string;order:NativeKnowledgeOrder|null}>;
 export type NativeKnowledgeAdmission = Readonly<{scope:KnowledgeScope;eventId:string;order:NativeKnowledgeOrder|null;result:OrderedAdmission;intakeOwner?:string}>;
@@ -71,12 +90,26 @@ export class NativeKnowledgeRuntime {
      * admission (no restart). Lets an authorized tenant past ODINLINK_ASYNC_KNOWLEDGE_ADMISSION_TENANTS and, for a durable
      * publication-v2 intake, into the configured extended window. Missing, throwing or non-true → the env lists alone decide. */
     brainV2Tenant?:(businessId:number)=>boolean;
+    metaOwnerRollout?:()=>MetaRolloutConfiguration;
     waiting?:()=>WaitingControls;waitingSchedule?:WaitingSchedule;
     diagnostic?:(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>)=>unknown}) {
     const db=options.db;const fetcher=options.fetcher||fetch;
-    this.bindings=new NativeKnowledgeBindings(db,options.secret,options.connections||databaseNativeConnections(db));
+    this.bindings=new NativeKnowledgeBindings(db,options.secret,options.connections);
+    const metaOwnerAllowed = (s: KnowledgeScope, recipient: string) =>
+      !options.metaOwnerRollout || s.channel === 'telegram' ||
+      (s.channel === 'whatsapp' || s.channel === 'messenger') &&
+      authorizeMetaOwner(options.metaOwnerRollout(), {businessId:s.businessId,channel:s.channel,account:s.providerAccount,
+        conversationId:s.conversationId,recipient}).kind === 'owner';
+    const ownerCurrent = async (task: KnowledgeTask) => {
+      const s = task.scope;
+      if (!options.metaOwnerRollout || s.channel === 'telegram') return true;
+      if (s.channel === 'instagram' || !task.publicationV2) return false;
+      const bound = await this.bindings.resolve(s);
+      return !!bound && metaOwnerAllowed(s,bound.binding.recipient);
+    };
     const provider={canonicalConversationKey:async(task:KnowledgeTask)=>this.bindings.canonicalKey(task.scope),
-      eligible:async(task:KnowledgeTask)=>nativeProviderEligible(this.bindings,task,fetcher,knowledgeOperationSignal())};
+      eligible:async(task:KnowledgeTask)=>await ownerCurrent(task) && nativeProviderEligible(this.bindings,task,fetcher,knowledgeOperationSignal(),
+        undefined,undefined,{allowLimitedWhatsAppReply:true})};
     const authority=options.sources?createKnowledgeAuthority(db,options.sources,provider):createDatabaseKnowledgeAuthority(db,provider);
     this.repository=new SupabaseOrderedKnowledgeRepository(db,s=>this.bindings.canonicalKey(s),authority,true);
     const waitingControls=()=>{const c=(options.waiting||smartWaitingControls)();return {...c,enabled:c.enabled&&options.controls().processing&&options.controls().delivery&&!this.stopped};};
@@ -85,8 +118,10 @@ export class NativeKnowledgeRuntime {
     this.waiting=new SmartWaitingCoordinator({controls:waitingControls,authority:progress,schedule:options.waitingSchedule,
       send:(target,text,signal)=>sendNativeKnowledge(target.connection,target.recipient,text,signal,fetcher),diagnostic:event=>this.event(event)});
     this.runner=new KnowledgeRunner(this.repository,async(task,context)=>{
+      if (!await ownerCurrent(task)) return null;
       const eligible = await timeDurableWork('execution_preflight', () => nativeProviderEligible(this.bindings, task, fetcher, context.signal, undefined,
-        reason => preflightRejected(task.turnId, task.scope.channel, 'provider', reason), true));
+        reason => preflightRejected(task.turnId, task.scope.channel, 'provider', reason),
+        {diagnoseTelegram:true,allowLimitedWhatsAppReply:true}));
       durableTiming('execution_preflight_result', { eligible });
       if (!eligible) return null;
       let waiting:WaitingHandle={progress:()=>{},stop:()=>{}};
@@ -117,20 +152,29 @@ export class NativeKnowledgeRuntime {
           if (!retryable) throw error;
           return {...noSend,retryable:true};
         }
+        // Meta customer-service window: the signed inbound event time, read once and re-applied at the final boundary below.
+        const metaEventAt = scope.channel !== 'telegram' ? await this.bindings.eventTime(task) : null;
         const after=await this.bindings.resolve(scope);
-        if(!after || after.connection.id!==before.connection.id || after.connection.credential.accessToken!==before.connection.credential.accessToken ||
-          JSON.stringify(after.connection.grantedScopes)!==JSON.stringify(before.connection.grantedScopes) || after.connection.providerConnectionId!==before.connection.providerConnectionId ||
-          after.binding.recipient!==target.recipient || !await knowledgeTurnCurrent(db,task,provider) || signal.aborted ||
+        if(!after || !sameDispatchAuthority(before,after) || after.binding.recipient!==target.recipient ||
+          !await knowledgeTurnCurrent(db,task,provider) || signal.aborted ||
           Date.now()>=task.expiresAt || !options.controls().delivery || this.stopped)return noSend;
         if(task.result.protocol===configuredResultProtocol) {
           if(!token || !task.resultDigest || !await this.repository.consumeConfiguredDispatch(scope,token,task.id,task.resultDigest)
             || signal.aborted || this.stopped || !options.controls().delivery)return noSend;
         }
-        this.event({stage:'native_send_attempt',turnId:task.turnId,channel:task.scope.channel});
+        const latest=await this.bindings.resolveDispatch(task);
+        if(!latest || !sameDispatchAuthority(before,latest) || latest.binding.recipient!==target.recipient)return noSend;
+        const canDispatch = () => !signal.aborted && !this.stopped && options.controls().delivery && Date.now()<task.expiresAt &&
+          (latest.connection.tokenExpiresAt === null || Date.parse(latest.connection.tokenExpiresAt)>Date.now()) &&
+          (scope.channel === 'telegram' || messengerReplyWindowOpen(metaEventAt)) && metaOwnerAllowed(scope,target.recipient);
         const timing = { turnId: task.turnId, acceptedAt: task.acceptedAt, channel: task.scope.channel };
         const started = Date.now();
-        emitDurableTiming(timing, 'channel_dispatch');
-        const outcome=await sendNativeKnowledge(before.connection,target.recipient,text,signal,fetcher);
+        const outcome=await sendNativeKnowledge(latest.connection,target.recipient,text,signal,fetcher,()=>{
+          if (!canDispatch()) return false;
+          this.event({stage:'native_send_attempt',turnId:task.turnId,channel:task.scope.channel});
+          emitDurableTiming(timing, 'channel_dispatch');
+          return canDispatch();
+        });
         emitDurableTiming(timing, 'channel_return', { outcome: outcome.kind, durationMs: Date.now() - started });
         this.event({stage:`native_${outcome.kind.toLowerCase()}`,turnId:task.turnId,channel:task.scope.channel});
         return outcome;
@@ -141,7 +185,7 @@ export class NativeKnowledgeRuntime {
   }
   private event(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>){runOptionalDiagnostic(()=>this.options.diagnostic?.(Object.freeze(event)));}
   async accept(ingress:NativeKnowledgeIngress):Promise<NativeKnowledgeAdmission|null>{
-    if(!this.admissionEnabledFor(ingress.businessId))return null;
+    if(!this.admissionEnabledFor(ingress.businessId,ingress.channel))return null;
     ingress=snapshot(ingress);
     const scope=await this.bindings.ensure(ingress.businessId,ingress.channel,ingress.account,ingress.recipient);
     if (this.stopped) return null;
@@ -149,25 +193,27 @@ export class NativeKnowledgeRuntime {
     this.event({stage:`native_${result.disposition.toLowerCase()}`,turnId:result.acceptance?.identity.turnId,channel:ingress.channel});
     return snapshot({scope,eventId:ingress.eventId,order:ingress.order,result});
   }
-  admissionEnabledFor(businessId: number): boolean {
+  admissionEnabledFor(businessId: number, channel?: KnowledgeScope['channel']): boolean {
     const controls = this.options.controls();
+    if (channel !== undefined && controls.admissionChannels && !controls.admissionChannels.has(channel)) return false;
     return !this.stopped && controls.admission && (!controls.admissionTenants || controls.admissionTenants.has(businessId) || this.brainV2Tenant(businessId));
   }
   get admissionEnabled():boolean { return !this.stopped && this.options.controls().admission; }
   private brainV2Tenant(businessId:number):boolean {
     try { return Number.isSafeInteger(businessId) && businessId>0 && this.options.brainV2Tenant?.(businessId)===true; } catch { return false; }
   }
-  async beginIntake(ingress:NativeKnowledgeIngress, context:string) {
-    if(!this.admissionEnabledFor(ingress.businessId))return null;
+  async beginIntake(ingress:NativeKnowledgeIngress, context:string, expectedConversationId?:string) {
+    if(!this.admissionEnabledFor(ingress.businessId,ingress.channel))return null;
     const started = Date.now();
     const scope=await this.bindings.ensure(ingress.businessId,ingress.channel,ingress.account,ingress.recipient);
-    if (this.stopped) return null;
+    if (this.stopped || expectedConversationId !== undefined && scope.conversationId !== expectedConversationId) return null;
     const owner=randomUUID();
     const controls=this.options.controls();
     // Publication-v2 admission: the global switch plus the shared scope decision (durable-publication-scope.ts: the pre-migration database
     // rule, or — once publication-v2-tenant-general-v1 is attested — the live durable money authority). The extended window for a
     // dynamically authorized Brain V2 tenant is tied to the same publication-v2 intake (the audited Reference deadline contract).
     const maxModels=controls.publicationV2 && durablePublicationAdmissible(scope.businessId) ? controls.fiveAttempts ? 5 : 4 : undefined;
+    if (expectedConversationId !== undefined && maxModels === undefined) return null;
     const accepted=await this.repository.intake(scope,ingress.eventId,ingress.order,'begin',owner,context.slice(0,4000),undefined,
       intakeExecutionMs(controls,scope.businessId,maxModels!==undefined&&this.brainV2Tenant(scope.businessId)),maxModels);
     const admission:NativeKnowledgeAdmission=snapshot({scope,eventId:ingress.eventId,order:ingress.order,result:accepted.result,intakeOwner:accepted.owner});

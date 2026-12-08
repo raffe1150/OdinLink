@@ -1,3 +1,4 @@
+import { metaOwnerCanarySpendActive, requireManagedOwnerCanarySpend } from '../../owner-canary-spend';
 import { GoogleGenAI } from '@google/genai';
 import type {
   UnderstandingProvider,
@@ -45,6 +46,7 @@ class GoogleGenAiUnderstandingTransport implements GeminiUnderstandingTransport 
   }
 
   async generate(request: GeminiUnderstandingTransportRequest, signal: AbortSignal): Promise<unknown> {
+    if (metaOwnerCanarySpendActive()) requireManagedOwnerCanarySpend();
     const response = await this.client.models.generateContent({
       model: request.model,
       contents: request.contents,

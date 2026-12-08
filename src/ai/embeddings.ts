@@ -1,3 +1,4 @@
+import { metaOwnerCanarySpendActive, requireManagedOwnerCanarySpend } from './owner-canary-spend';
 import { GoogleGenAI } from "@google/genai";
 
 type EmbedContentRequest = Parameters<
@@ -66,6 +67,7 @@ export class GoogleEmbeddingProvider implements EmbeddingProvider {
   }
 
   async embedDocuments(texts: string[], options?: EmbeddingRequestOptions): Promise<EmbeddingVector[]> {
+    if (metaOwnerCanarySpendActive()) requireManagedOwnerCanarySpend();
     options?.signal?.throwIfAborted();
     const normalized = texts.map((value) => String(value || "").trim());
 
@@ -112,6 +114,7 @@ export class GoogleEmbeddingProvider implements EmbeddingProvider {
   }
 
   async embedQuery(text: string): Promise<EmbeddingVector> {
+    if (metaOwnerCanarySpendActive()) requireManagedOwnerCanarySpend();
     const normalized = String(text || "").trim();
     if (!normalized) {
       throw new Error("Embedding query must contain non-empty text.");
