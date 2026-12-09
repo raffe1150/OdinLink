@@ -1,4 +1,4 @@
-import { metaOwnerCanaryPaidStageFailed, metaOwnerCanarySpendActive, ownerCanarySpendActive, requireManagedOwnerCanarySpend, withMetaOwnerCanarySpend, withOwnerCanarySpend } from './src/ai/owner-canary-spend';
+import { metaCanaryDeliveryCurrent, metaOwnerCanaryPaidStageFailed, metaOwnerCanarySpendActive, ownerCanarySpendActive, requireManagedOwnerCanarySpend, withMetaOwnerCanarySpend, withOwnerCanarySpend } from './src/ai/owner-canary-spend';
 import { authorizeMetaOwner, metaOwnerBindingMatches, metaOwnerSpendEvidence, metaRolloutConfiguration, runMetaOwnerDurable } from './src/ai/meta-owner-canary';
 import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
@@ -1681,6 +1681,8 @@ type Priority1hTestDependencies = {
   naturalComposerBudget?: NaturalComposerBudget;
   knowledgeNaturalCompatibility?: (record: Record<string, unknown>) => void;
   evidenceFirstPublicationDiagnostic?: (event: Record<string, unknown>) => void;
+  /** Test-only fault seam: runs as the routing recovery's final dispatch authority starts, before its reads. */
+  routingRecoveryBeforeFinalAuthority?: () => Promise<void> | void;
   bookingPresentationGenerate?: (request: UnifiedAiGenerationRequest) => Promise<UnifiedAiGenerationResponse>;
   bookingPresentationDiagnostic?: (event: { kind: string; source: string; repeated: boolean; fallbackReason?: string; validationReason?: BookingValidationReason }) => void;
   geminiGenerate?: (params: any) => Promise<any>;
@@ -5672,11 +5674,19 @@ function runUnifiedConversationRequest<T>(work: () => Promise<T>, nativeChannel:
     }
     if (metaOwnerCanarySpendActive() && (semanticRoutingRuntime().mode !== 'owner' || routingContractVersion() !== 'routing-v4')) return start();
     if (semanticRoutingRuntime().mode === 'off' || !written?.text || !nativeEvent || !nativeChannel || !Number.isSafeInteger(Number(timingBusinessId))) return start();
-    return nativeSemanticRoute(nativeChannel, nativeEvent, written.text, timingConfig, Number(timingBusinessId))
+    const routedText = written.text;
+    // A Meta owner-canary turn never runs unmanaged legacy generation after a failed routing stage. It receives one unpaid,
+    // fact-free recovery reply through the authorized delivery boundary instead of silence.
+    const recover = async (failure: string): Promise<undefined> => {
+      if (nativeChannel !== 'telegram') await deliverMetaRoutingRecovery(nativeChannel, nativeEvent, routedText, timingConfig, failure);
+      return undefined;
+    };
+    return nativeSemanticRoute(nativeChannel, nativeEvent, routedText, timingConfig, Number(timingBusinessId))
       .then(route => {
-        if (metaOwnerCanarySpendActive() && (route?.routingUnavailable || metaOwnerCanaryPaidStageFailed())) return undefined;
+        if (metaOwnerCanarySpendActive() && (route?.routingUnavailable || metaOwnerCanaryPaidStageFailed()))
+          return recover(route?.routingUnavailable ? route.routingFailure || 'unavailable' : 'paid_stage_failed');
         return route ? semanticRouteScope.run({ ...route, native: true }, start) : start();
-      }, () => metaOwnerCanarySpendActive() ? undefined : start());
+      }, () => metaOwnerCanarySpendActive() ? recover('routing_error') : start());
   };
   if (nativeChannel === 'telegram' && nativeEvent && ownerTelegramCanaryEnabled() &&
     semanticRoutingRuntime().eligible({ businessId: Number(timingBusinessId), channel: nativeChannel, conversationId: nativeEvent.recipient }))
@@ -5695,6 +5705,133 @@ function semanticRoutingConversation(sessionId: string, pending: any, history: u
     booking: phase && !['idle', 'completed'].includes(phase) ? { phase, operation: pending?.operation ? String(pending.operation) : null, knownFields: known,
       awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null,
     conversationLanguage: getStoredFlowLanguage(sessionId), pendingClarification: clarification ? String(clarification).slice(0, 600) : null };
+}
+/** Scoped to one routing recovery send only: the final dispatch authority, whether the provider POST was dispatched, and its status. */
+type ProviderDispatchObservation = { posted: boolean; status?: number; refused?: string;
+  authorize: (input: string, init: RequestInit) => Promise<string | null> };
+const providerDispatchObservation = new AsyncLocalStorage<ProviderDispatchObservation>();
+/** The last step before every adapter POST. Inside a routing recovery send the recovery's final authority runs here, after every
+ * adapter transformation and immediately before `fetch`; a refusal throws before any request leaves the process. */
+async function observeProviderDispatch(input: string, init: RequestInit, dispatch: () => Promise<Response>): Promise<Response> {
+  const observed = providerDispatchObservation.getStore();
+  if (observed) {
+    if (observed.posted || observed.refused) { observed.refused ||= 'second_dispatch'; throw new Error('routing_recovery_dispatch_refused'); }
+    let refusal: string | null;
+    try { refusal = await observed.authorize(input, init); } catch { refusal = 'final_authority_unavailable'; }
+    if (refusal) { observed.refused = refusal; throw new Error('routing_recovery_dispatch_refused'); }
+    observed.posted = true;
+  }
+  const response = await dispatch();
+  if (observed) observed.status = response.status;
+  return response;
+}
+/** The exact provider target of a Meta conversation POST: account (WhatsApp path), recipient and credential. */
+function metaDispatchTarget(channel: 'whatsapp' | 'messenger' | 'instagram', input: string, init: RequestInit) {
+  try {
+    const url = new URL(input), body = JSON.parse(String(init.body ?? ''));
+    const bearer = new Headers(init.headers).get('authorization')?.replace(/^Bearer /u, '') ?? '';
+    if (url.protocol !== 'https:' || init.method !== 'POST') return null;
+    if (channel === 'whatsapp') {
+      const account = /^\/v[0-9.]+\/([^/]+)\/messages$/u.exec(url.pathname)?.[1];
+      return url.hostname === 'graph.facebook.com' && account ? { account, recipient: String(body?.to ?? ''), token: bearer } : null;
+    }
+    if (channel === 'messenger') return url.hostname === 'graph.facebook.com' && /^\/v[0-9.]+\/me\/messages$/u.test(url.pathname)
+      ? { account: null, recipient: String(body?.recipient?.id ?? ''), token: url.searchParams.get('access_token') || bearer } : null;
+    return null; // Instagram owner-canary recovery is not activated.
+  } catch { return null; }
+}
+/** The shared deterministic conversation-language resolver (explicit switch, established flow language, meaningful strong
+ * switch, then detection and business language), exactly as a normal turn applies it. The adapter's language guard reads the same
+ * session language, so the recovery text is never rewritten into another language. Unpaid. It updates only the session language
+ * state a normal turn updates; booking state is untouched (an already expired pending booking is cleared exactly as routing's read does). */
+function routingRecoveryLanguage(sessionId: string, text: string, config: any): string {
+  getConversationLanguage(sessionId, text, config);
+  return getStoredFlowLanguage(sessionId) || chatLanguages[sessionId] || 'en';
+}
+/**
+ * The Meta owner-canary response to a failed routing stage (timeout, invalid output, provider failure, budget refusal or a failed
+ * paid-stage authority). No model call, no retry, no business facts and no booking read or mutation: the existing localized
+ * technical-failure text, sent at most once through the channel adapter, with the bound connection's own credential and account.
+ * The same authority is checked twice: before the adapter is entered and again at the final dispatch boundary
+ * (`observeProviderDispatch`), after every adapter transformation and immediately before the provider POST:
+ *  - the exact intake owned by this request is still ROUTING (owner reconcile: superseded / expired become TERMINAL in SQL);
+ *  - the exact Meta binding MAC, connection, 24-hour event window and intake deadline proof (`metaCanaryDeliveryCurrent`);
+ *  - the live bound connection is connected, its credential is the one being sent, and the POST targets exactly its account
+ *    and the bound recipient; the intake deadline is rechecked synchronously as the last step.
+ * Duplicates (including replay after a restart) are excluded by the persisted intake: only the request that inserted and owns
+ * the ROUTING intake ever reaches this function. Only a provider-acknowledged reply lets the caller finish the intake, and its
+ * persisted terminal state is reported only after the database confirmed it.
+ */
+async function deliverMetaRoutingRecovery(channel: 'whatsapp' | 'messenger' | 'instagram', event: NativeKnowledgeEvent, text: string,
+  config: any, routingFailure: string): Promise<void> {
+  const intake = nativeIntakeScope.getStore();
+  const record = (fields: Record<string, unknown>) => runOptionalDiagnostic(() => console.warn('[RoutingRecovery]', JSON.stringify({
+    schema: 'routing-recovery-v1', channel, businessId: intake?.admission.scope.businessId ?? null,
+    turnId: intake?.admission.result.acceptance?.identity.turnId ?? null, routingFailure, ...fields })));
+  const unresolved = (stage: 'authorization' | 'dispatch', authorization: string, delivery: 'not_sent' | 'provider_rejected' | 'ambiguous',
+    language?: string) => {
+    if (intake) intake.foregroundUnresolved = delivery;
+    record({ stage, decision: stage === 'dispatch' && authorization === 'authorized' ? 'recovery_reply' : 'refused',
+      ...(language ? { language } : {}), authorization, delivery, intake: intake ? 'ROUTING_UNTIL_DEADLINE' : 'unchanged' });
+  };
+  if (!intake || intake.admission.eventId !== event.eventId || !intake.admission.intakeOwner)
+    return unresolved('authorization', 'intake_missing', 'not_sent');
+  const { admission, runtime } = intake;
+  const expiresAt = admission.result.acceptance?.identity.expiresAt;
+  /** Every authority except the provider target; null when all hold. A superseded or expired intake is terminalized by SQL. */
+  const authority = async (): Promise<{ refusal: string } | { live: NonNullable<Awaited<ReturnType<typeof runtime.bindings.resolve>>> }> => {
+    // The three authoritative reads run concurrently, so every one of them is at most one database round-trip from the POST.
+    // The intake reconcile also terminalizes a superseded or expired intake with its SQL reason.
+    const [status, current, live] = await Promise.all([runtime.intakeStatus(admission), metaCanaryDeliveryCurrent(),
+      runtime.bindings.resolve(admission.scope)]);
+    if (status.state !== 'ROUTING') return { refusal: status.reason || status.state };
+    if (status.owner !== admission.intakeOwner) return { refusal: 'intake_owner_changed' };
+    if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt!) return { refusal: 'intake_deadline' };
+    if (!current) return { refusal: 'binding_or_window_refused' };
+    if (!live || live.binding.recipient !== event.recipient || live.connection.providerAccountId !== admission.scope.providerAccount ||
+        live.connection.provider !== channel || !live.connection.credential?.accessToken) return { refusal: 'binding_or_credential_refused' };
+    return { live };
+  };
+  let initial: Awaited<ReturnType<typeof authority>>;
+  try { initial = await authority(); } catch { return unresolved('authorization', 'authority_unavailable', 'not_sent'); }
+  if ('refusal' in initial) {
+    // A terminal intake (superseded / expired) already carries its truthful SQL reason; anything else waits for the deadline.
+    const terminal = ['SUPERSEDED', 'ROUTING_INTERRUPTED', 'EXPIRED'].includes(initial.refusal);
+    if (terminal) return record({ stage: 'authorization', decision: 'refused', authorization: initial.refusal, delivery: 'not_sent',
+      intake: `TERMINAL/${initial.refusal}` });
+    return unresolved('authorization', initial.refusal, 'not_sent');
+  }
+  const bound = initial.live;
+  // The bound connection's credential and account are the only ones this reply may use.
+  const sendConfig = applyChannelConnectionToConfig(config, bound.connection);
+  const language = routingRecoveryLanguage(getScopedChannelSessionId(channel, event.recipient, sendConfig, event.account), text, sendConfig);
+  const observed: ProviderDispatchObservation = { posted: false, authorize: async (input, init) => {
+    const target = metaDispatchTarget(channel, input, init);
+    if (!target) return 'dispatch_target_invalid';
+    await priority1hTestDependencies?.routingRecoveryBeforeFinalAuthority?.();
+    const final = await authority();
+    if ('refusal' in final) return final.refusal;
+    if (target.recipient !== final.live.binding.recipient || target.token !== final.live.connection.credential.accessToken ||
+        final.live.binding.mac !== bound.binding.mac || final.live.connection.id !== bound.connection.id ||
+        target.account !== null && target.account !== admission.scope.providerAccount) return 'dispatch_target_mismatch';
+    // Last synchronous check; nothing awaits between here and the POST.
+    return Date.now() < expiresAt! ? null : 'intake_deadline';
+  } };
+  let accepted = false;
+  try {
+    accepted = await providerDispatchObservation.run(observed, () =>
+      sendCustomerMessage(channel, event.recipient, getErrorMessageByLanguage(language), sendConfig, 'conversation'));
+  } catch { accepted = false; }
+  if (accepted === true && observed.posted) {
+    // Provider acceptance only. The persisted terminal state is reported by finishNativeForeground once the database confirms it.
+    intake.recoveryAccepted = fields => record({ decision: 'recovery_reply', language, delivery: 'provider_accepted', ...fields });
+    return record({ stage: 'dispatch', decision: 'recovery_reply', language, authorization: 'authorized', delivery: 'provider_accepted',
+      intake: 'finalization_pending' });
+  }
+  if (observed.refused) return unresolved('dispatch', observed.refused, 'not_sent', language);
+  // Never retried: a POST that may have reached the provider is ambiguous; only a 4xx is a definitive provider refusal.
+  unresolved('dispatch', 'authorized', !observed.posted ? 'not_sent'
+    : observed.status !== undefined && observed.status >= 400 && observed.status < 500 ? 'provider_rejected' : 'ambiguous', language);
 }
 /** One classification per native turn, before accuracy-first timing; the executor reuses it. Booking state is read with the
  * same owner checks the handler uses; if it cannot be read the turn keeps legacy routing (no classification). */
@@ -5719,10 +5856,30 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
   if (routed?.outcome === 'skipped') return null;
   return { text: routedText, decision: routed?.applied ?? null, currentLanguage: routed?.currentLanguage,
     routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
+    ...(routing.mode !== 'shadow' && routed?.outcome === 'unavailable' && routed.failure ? { routingFailure: routed.failure } : {}),
     legacyBookingFallback: routing.mode !== 'shadow' && (!routed || routed.decision?.lane === 'legacy') };
 }
 
-const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean}>();
+const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean;
+  /** Set when the foreground ended without a provider-acknowledged reply. The intake is then not finished as FOREGROUND_HANDLED:
+   * it stays ROUTING and the existing recovery scan terminalizes it at its deadline (SUPERSEDED / ROUTING_INTERRUPTED). */
+  foregroundUnresolved?:'not_sent'|'provider_rejected'|'ambiguous';
+  /** Set once a recovery reply was provider-accepted: its intake finalization is reported separately, only once verified. */
+  recoveryAccepted?:(fields:Record<string,unknown>)=>void}>();
+/** Finish a native foreground intake. A provider-accepted recovery reply reports the persisted terminal state only after the
+ * database confirmed it, or the finalization failure; it never claims persisted success in advance. */
+async function finishNativeForeground(intake:{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean;
+  foregroundUnresolved?:string;recoveryAccepted?:(fields:Record<string,unknown>)=>void}):Promise<void> {
+  if (intake.foregroundUnresolved) return;
+  const report = intake.recoveryAccepted;
+  try {
+    const result = await intake.runtime.finishIntake(intake.admission, intake.handoffAttempted ? 'reconcile' : 'finish');
+    if (report) { intake.recoveryAccepted = undefined; report({ stage: 'intake_finalized', intake: `${result.state}/${result.reason || 'none'}` }); }
+  } catch (error) {
+    if (report) { intake.recoveryAccepted = undefined; report({ stage: 'intake_finalization_failed', intake: 'ROUTING_UNTIL_DEADLINE' }); }
+    throw error;
+  }
+}
 let hostedNativeKnowledge:NativeKnowledgeRuntime|null=null;
 function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
   if (priority1hTestDependencies?.nativeKnowledgeRuntime) return priority1hTestDependencies.nativeKnowledgeRuntime;
@@ -5874,7 +6031,7 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
       }
       if (!await withMetaOwnerCanarySpend(proof, handler)) throw new Error('knowledge_intake_foreground_claim_unavailable');
     } else if(!await handler())throw new Error('knowledge_intake_foreground_claim_unavailable');
-    await runtime.finishIntake(intake.admission,nativeIntakeScope.getStore()?.handoffAttempted?'reconcile':'finish');
+    await finishNativeForeground(nativeIntakeScope.getStore()!);
     return true;
   });
 }
@@ -5951,6 +6108,8 @@ function directConfiguredMixedPlan(question:string,businessConfig:any,referenceR
 type SemanticRouteState = { text: string; decision: RouteDecision | null; native?: boolean;
   currentLanguage?: string;
   routingUnavailable?: boolean;
+  /** The classifier's failure category when routingUnavailable (content-free; diagnostics and recovery only). */
+  routingFailure?: string;
   legacyBookingFallback?: boolean;
   /** Clause-level semantic overrides for a semantically split mixed turn (information span -> admit; booking span -> deny). */
   clauses?: Map<string, 'admit' | 'deny'>;
@@ -14640,7 +14799,10 @@ type MessengerReminderAuthorization = {
 async function fetchNativeKnowledgeText(input: string, init: RequestInit): Promise<Response> {
   if(trialEnforced())init={...init,redirect:'error'};
   const timing=nativeKnowledgeTiming();
-  if (!timing) {if(!await trialSendAllowed(input,init))throw Error('controlled_trial_delivery_denied');return fetch(input,init);}
+  if (!timing) {
+    if(!await trialSendAllowed(input,init))throw Error('controlled_trial_delivery_denied');
+    return observeProviderDispatch(input, init, () => fetch(input,init));
+  }
   const state=knowledgeTurnScope.getStore();
   let authorizationDeadlineAt=Infinity;
   if(state?.nativeChannel && state.nativeChannel!=='telegram') {
@@ -14675,7 +14837,7 @@ async function fetchNativeKnowledgeText(input: string, init: RequestInit): Promi
       }
     }
     signal.throwIfAborted();
-    const response=await fetch(input,{...init,signal});
+    const response=await observeProviderDispatch(input, init, () => fetch(input,{...init,signal}));
     const body=await response.arrayBuffer();
     signal.throwIfAborted();
     return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
@@ -17609,7 +17771,7 @@ async function runWithInboundMessageClaim(params: {
     // Channel error handlers may catch an attachment error. Such a return is
     // never completion authority: an attempted handoff must reconcile from
     // persisted prepared input, or leave this inbound claim retryable.
-    if(intake)await intake.runtime.finishIntake(intake.admission,intake.handoffAttempted?'reconcile':'finish');
+    if(intake)await finishNativeForeground(intake);
     return await settleAtomicOperation(claim, "completed");
   } catch (error) {
     await settleAtomicOperation(claim, "failed");
@@ -19742,6 +19904,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           if(nativeIntakeScope.getStore())throw new Error('knowledge_intake_attachment_uncertain');
         }
       }
+      if (nativeAsync.failed || !nativeAsync.admission?.result.mayAttach || !nativeAsync.runtime)
+        runOptionalDiagnostic(() => console.warn('[NativeIntakeOutcome]', JSON.stringify({ schema: 'native-intake-outcome-v1',
+          stage: 'durable_reply_not_owned', channel: knowledgeState?.nativeChannel || 'internal',
+          turnId: nativeAsync.admission?.result.acceptance?.identity.turnId ?? null,
+          reason: nativeAsync.failed ? 'admission_failed' : !nativeAsync.runtime ? 'runtime_missing' : 'attachment_not_permitted', reply: 'none' })));
       // Durable admission owns the reply. An ambiguous or rejected attachment cannot authorize a direct send.
       // Never run foreground planning after an admission/attachment attempt,
       // including an ambiguous database result that may already have committed.

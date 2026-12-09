@@ -88,7 +88,9 @@ export type RoutingTurn = Readonly<{
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
   legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number }>;
-export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string }>;
+export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string;
+  /** The classifier's own reason when outcome is 'unavailable' (timeout, invalid, provider_error, budget_refused, not_accounted). */
+  failure?: string }>;
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
 const SKIP: RoutingResult = Object.freeze({ applied: null, decision: null, outcome: 'skipped' });
@@ -143,7 +145,8 @@ export class SemanticRoutingRuntime {
     const currentLanguage = this.mode === 'owner' && applied && outcome.kind === 'ok' &&
       outcome.value.version === ROUTING_UNDERSTANDING_VERSION_V4 && outcome.value.confidence >= 0.85
       ? outcome.value.language : undefined;
-    return Object.freeze({ applied, decision, outcome: outcome.kind, ...(currentLanguage ? { currentLanguage } : {}) });
+    return Object.freeze({ applied, decision, outcome: outcome.kind, ...(currentLanguage ? { currentLanguage } : {}),
+      ...(outcome.kind === 'unavailable' ? { failure: outcome.reason } : {}) });
   }
 
   private async classify(turn: RoutingTurn, transportDeadlineAt: number, completionDeadlineAt: number): Promise<ClassifierOutcome> {

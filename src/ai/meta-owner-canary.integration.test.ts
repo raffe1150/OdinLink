@@ -171,7 +171,10 @@ test('real Meta foreground entries and persisted durable bindings share the mana
       await ingress(channel, next());
       configureCanonicalMessageSpend(3);
       await ingress(channel, next(), sender, business, accounts[channel], NaN);
-      assert.equal(outgoing.length, sendsBeforeRefusal);
+      // A financial refusal of the routing stage is a routing failure: one unpaid, fact-free recovery reply each (never silence),
+      // still no paid dispatch. Intake refusals before routing (no canonical spend, no provider order) still send nothing.
+      const recovery = 'Ursäkta, jag stötte på ett tekniskt problem. Försök gärna igen om några minuter.';
+      assert.deepEqual(outgoing.slice(sendsBeforeRefusal), [recovery, recovery]);
       assert.deepEqual(paid, ['routing']);
       assert.equal(unmanaged, 0);
 

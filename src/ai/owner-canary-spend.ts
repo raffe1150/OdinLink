@@ -49,6 +49,13 @@ export async function assertMetaCanaryDispatchCurrent(): Promise<void> {
   }
 }
 
+/** Delivery authority for an unpaid reply under the Meta owner scope: the same exact binding, 24-hour event window and intake
+ * deadline proof as dispatch. Independent of `failed`, which only refuses further paid stages; false outside a Meta scope. */
+export async function metaCanaryDeliveryCurrent(): Promise<boolean> {
+  const scope = metaSpend();
+  return scope ? await scope.current() : false;
+}
+
 export function metaOwnerCanaryPaidStageFailed(): boolean {
   return metaSpend()?.failed === true;
 }

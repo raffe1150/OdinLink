@@ -228,10 +228,18 @@ export class NativeKnowledgeRuntime {
     }
     return {admission,run};
   }
-  async finishIntake(admission:NativeKnowledgeAdmission, command:'finish'|'legacy'|'reconcile'='finish'):Promise<void> {
+  async finishIntake(admission:NativeKnowledgeAdmission, command:'finish'|'legacy'|'reconcile'='finish'):Promise<Readonly<{state:string;reason:string|null}>> {
     if(!admission.intakeOwner)throw new Error('knowledge_intake_owner_missing');
     const result=await this.repository.intake(admission.scope,admission.eventId,admission.order,command,admission.intakeOwner);
     if(!['ATTACHED','TERMINAL'].includes(result.state))throw new Error('knowledge_intake_unfinished');
+    return snapshot({state:result.state,reason:result.reason??null});
+  }
+  /** The existing owner reconcile: a superseded or expired ROUTING intake becomes TERMINAL with its SQL reason (SUPERSEDED,
+   * ROUTING_INTERRUPTED); a current ROUTING intake is left unchanged. Never finishes, prepares or attaches. */
+  async intakeStatus(admission:NativeKnowledgeAdmission):Promise<Readonly<{state:'ROUTING'|'PREPARED'|'ATTACHED'|'TERMINAL';reason:string|null;owner:string|null}>>{
+    if(!admission.intakeOwner)throw new Error('knowledge_intake_owner_missing');
+    const result=await this.repository.intake(admission.scope,admission.eventId,admission.order,'reconcile',admission.intakeOwner);
+    return snapshot({state:result.state,reason:result.reason??null,owner:result.owner??null});
   }
   async attach(admission:NativeKnowledgeAdmission,input:KnowledgeInput):Promise<OrderedAdmission|null>{
     if(this.stopped || !this.options.controls().admission || !admission.result.mayAttach)return null;
