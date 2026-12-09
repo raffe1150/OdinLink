@@ -1451,9 +1451,26 @@ async function isFirstAssistantReplyInConversationWindow(
       return false;
     }
 
-    return isConversationIntroWindowOpen(data?.[0]?.created_at);
+    if (!isConversationIntroWindowOpen(data?.[0]?.created_at)) return false;
   } catch (error) {
     console.error("[ConversationIntro] history lookup failed:", error);
+    return false;
+  }
+  return durableConversationIntroWindowOpen(businessId, canonicalPlatform);
+}
+
+/** Durable Knowledge replies are recorded in the durable outbox, not in chat_history. When this turn has a durable admission, a
+ * provider-acknowledged (SENT) reply in exactly that admitted scope also closes the introduction window. No admission: the legacy
+ * decision stands unchanged. Scope mismatch or storage failure: fail closed (no repeated introduction), as the legacy lookup does. */
+async function durableConversationIntroWindowOpen(businessId: string, canonicalPlatform: string, nowMs = Date.now()): Promise<boolean> {
+  const native = knowledgeTurnScope.getStore()?.nativeAsync;
+  const admission = native?.admission;
+  if (!admission || !native?.runtime) return true;
+  if (admission.scope.businessId !== Number(businessId) || admission.scope.channel !== canonicalPlatform) return false;
+  try {
+    return isConversationIntroWindowOpen(await native.runtime.latestAcknowledgedReplyAt(admission), nowMs);
+  } catch {
+    console.error("[ConversationIntro] durable history lookup failed");
     return false;
   }
 }
@@ -7216,8 +7233,52 @@ function hasAppointmentConversationState(sessionId: string): boolean {
   );
 }
 
-function isDeterministicActiveNewBookingContinuation(chatId: string, text: string): boolean {
-  const pending = pendingBookings[chatId];
+/** True only when an authorized, applied owner decision classified exactly this whole turn as general conversation AND the turn
+ * carries no deterministic booking-family signal: no explicit action/operation wording, no active appointment operation, and no
+ * deterministic answer to a pending new booking's expected input (configured service, owned offered slot, confirmation, contact).
+ * Never grants authority; it only withholds lexical booking initiation. OFF, shadow, legacy and unrouted turns are unaffected. */
+function semanticGeneralConversationHolds(sessionId: string, text: string, pending: any, businessConfig: any, now: Date): boolean {
+  const route = semanticRouteScope.getStore();
+  if (route?.decision?.lane !== 'general' || route.fragmentClause || !semanticDecisionApplies(text)) return false;
+  if (isExplicitBusinessActionRequest(text) || isNewBookingOperationChoice(text) || isExistingAppointmentLookupIntent(text) ||
+    isRescheduleIntent(text) || isCancellationIntent(text) || (pending && isBookingResumeRequest(text))) return false;
+  if (hasAppointmentConversationState(sessionId)) return false;
+  if (pending && pending.operation !== "new_booking") return false;
+  return !(pending && (isDeterministicActiveNewBookingContinuation(sessionId, text, pending) ||
+    answersPendingBookingExpectedInput(text, pending, businessConfig, now)));
+}
+
+/** State-aware answers to the pending new booking's expected input beyond isDeterministicActiveNewBookingContinuation, judged only by the
+ * Booking Engine's existing validators: a date/time-only refinement (never a date or clock embedded in unrelated prose), a date-conflict
+ * choice, a name or phone while contact is being collected, and an explicit retry or contact correction of a recoverable failure. Withholding only:
+ * a true result lets the Booking Engine apply its own ownership, slot, confirmation and mutation checks unchanged. */
+function answersPendingBookingExpectedInput(text: string, pending: any, businessConfig: any, now: Date): boolean {
+  const status = String(pending?.status || ""), expected = String(pending?.expectedInput || "");
+  const request = () => understandBookingTurn({
+    businessId: getBusinessIdFromConfig(businessConfig) || "unscoped", channel: String(pending?.platform || "unscoped"),
+    conversationKey: "general-continuation-check", inputMode: "text", text, activeLanguage: pending?.language,
+    timezone: String(businessConfig?.timezone || "Europe/Stockholm"), now,
+  });
+  if (isDateConflictClarificationState(pending?.dateConflictClarification)) {
+    const normalized = request();
+    const resolution = resolveDateConflictClarification({ state: pending.dateConflictClarification, input: text, normalizedRequest: normalized });
+    return Boolean(resolution && (resolution.source !== "unambiguous_date" || hasAuthoritativeSelectedSlotSchedulingIntent(text, normalized)));
+  }
+  if (status === "awaiting_date_or_time" || expected === "date_or_constraint") {
+    return hasAuthoritativeSelectedSlotSchedulingIntent(text, request());
+  }
+  if (status === "awaiting_contact") {
+    return Boolean(extractPendingBookingCustomerName(text, pending) || extractPhoneOnly(text));
+  }
+  if (status === "failed_recoverable") {
+    // A retry re-attempts the calendar mutation. Against an applied general decision only an explicit retry command or a contact
+    // correction continues; a bare affirmation ("yes") is not treated as confirmation here and the state is kept for the next turn.
+    return isGenericBookingRetry(text) || Boolean(extractNameAndPhone(text, true)?.phone || extractPhoneOnly(text));
+  }
+  return false;
+}
+
+function isDeterministicActiveNewBookingContinuation(chatId: string, text: string, pending: any = pendingBookings[chatId]): boolean {
   if (pending?.operation !== "new_booking") return false;
   if (
     isExistingAppointmentLookupIntent(text) ||
@@ -7241,7 +7302,7 @@ function isDeterministicActiveNewBookingContinuation(chatId: string, text: strin
     if (isPendingSlotConfirmation(text, pending)) return true;
     if (pending.status === "awaiting_contact") {
       const contact = extractNameAndPhone(text, true);
-      return Boolean(contact.name && contact.phone);
+      return Boolean(contact?.name && contact?.phone);
     }
   }
   return false;
@@ -19410,6 +19471,15 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     await clearPendingBooking(sessionId);
     delete availabilitySearchContexts[sessionId];
     pending = null;
+  }
+  if (semanticGeneralConversationHolds(sessionId, text, pending, businessConfig, appointmentTurnNow)) {
+    // An applied general-conversation decision is a negative booking signal for this exact turn: lexical date/daypart words or
+    // pending state alone must not open, re-search or advance a booking. Pending state is preserved untouched; the shared
+    // conversational path replies. Deterministic answers to the pending booking's expected input still continue below.
+    nonMutatingSupportTurns[sessionId] = Date.now();
+    console.info("[BookingIntentAuthority]", { event: "general_conversation_preserved_booking_state", channel: platformName,
+      pendingStatus: pending?.status || null });
+    return false;
   }
   let completedBookingAtEntry = Boolean(!pending && recentCompletedBookingAtEntry?.bookingOperation?.ok);
   let catalogOfferContextInvalidated = false;
@@ -38084,6 +38154,12 @@ export const priority1hUnifiedEngineTestBoundary = {
   conversationIntroWindow(latestCreatedAt?: string | null, nowMs?: number) {
     if (process.env.NODE_ENV !== "test") throw new Error("Test-only");
     return isConversationIntroWindowOpen(latestCreatedAt, nowMs);
+  },
+
+  durableConversationIntroWindow(nativeAsync: { runtime: NativeKnowledgeRuntime | null; admission: NativeKnowledgeAdmission | null; failed: boolean } | undefined,
+    businessId: string, platform: string, nowMs?: number) {
+    if (process.env.NODE_ENV !== "test") throw new Error("Test-only");
+    return knowledgeTurnScope.run({ nativeAsync } as any, () => durableConversationIntroWindowOpen(businessId, platform, nowMs));
   },
 
   explicitAssistantIdentityQuestion(text: string) {

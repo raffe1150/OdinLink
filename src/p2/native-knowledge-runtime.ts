@@ -279,6 +279,23 @@ export class NativeKnowledgeRuntime {
     if(foreground.slice(-2).some(h=>h.role==='assistant'&&h.content===answer))return keep(foreground);
     return keep([...foreground,{role:'user',content:question},{role:'assistant',content:answer}]);
   }
+  /** Time of the latest provider-acknowledged (SENT) durable reply in exactly this admitted conversation scope (tenant, channel,
+   * provider account and HMAC-bound conversation), or null when none exists. Unsent, failed, superseded, expired and uncertain
+   * deliveries never count. Read-only; throws on storage failure so callers can fail closed. */
+  async latestAcknowledgedReplyAt(admission:NativeKnowledgeAdmission):Promise<string|null>{
+    const s=admission.scope;
+    // Account and recipient isolation rest on the signed canonical identity, not on business/channel filters: canonicalKey is non-empty
+    // only when the conversation's HMAC binding belongs to exactly this business, channel and provider account, and every durable reply
+    // carries that key (which also encodes the recipient) as recipient_key.
+    const key=await this.bindings.canonicalKey(s);
+    if(!key)return null;
+    const {data,error}=await knowledgeDatabaseRead(this.options.db.from('odin_outbox').select('updated_at').eq('business_id',s.businessId)
+      .eq('conversation_id',s.conversationId).eq('channel',s.channel).eq('recipient_key',key).eq('knowledge_state','SENT')
+      .order('updated_at',{ascending:false}).limit(1));
+    if(error)throw new Error('knowledge_history_read_failed');
+    const at=data?.[0]?.updated_at;
+    return typeof at==='string' && at ? at : null;
+  }
   async tick():Promise<KnowledgeCycleReport>{
     if(this.stopped)return {ran:false,deliveries:[]};
     if(this.pending)return {ran:false,deliveries:[]};
