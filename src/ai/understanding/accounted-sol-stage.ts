@@ -1,0 +1,113 @@
+/**
+ * One financially accounted Sol dispatch through the EXISTING odin_ai_money_v1 durable authority, shared by semantic routing and
+ * managed general conversation. Reserve the conservative maximum before dispatch; one dispatch, no retries; verify the provider
+ * project; validate the receipt; settle the exact receipt; retain the FULL reservation as unknown exposure after any uncertain outcome.
+ * The sequence and checks are exactly the ones semantic routing has used since sol-routing-stage-v1; only the stage, its output limit,
+ * its per-request cap, the turn bound and the error mapping are parameters.
+ */
+import { createHash } from 'node:crypto';
+import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, metaOwnerCanarySpendActive } from '../owner-canary-spend';
+import { abortKnowledgeWork } from '../knowledge-timing-policy';
+
+/** The deployed Sol card (openai-sol-standard-30m-2026-10-28), nano-USD per token; mirrors the SQL rows exactly. */
+export const SOL_MONEY = Object.freeze({ model: 'gpt-6.1-sol' as const, ratesVersion: 'openai-sol-standard-30m-2026-10-28' as const,
+  framingBytes: 2048, maxInputTokenProxy: 272_000, price: Object.freeze({ input: 2000, read: 100, write: 2500, output: 10000 }) });
+
+/** Narrow accessor shape (generic reserve/settle/unknown transition of the installed durable owner). */
+export type SolMoneyAuthority = Readonly<{
+  id: string; approvalReference: string; providerProjectId?: string; maximumRequestNanoUsd: number; maximumTurnNanoUsd: number;
+  transition(command: 'reserve' | 'settle' | 'unknown', payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+}>;
+/** projectId: the provider project of the SAME authority that made the reservation (never read from elsewhere at dispatch time). */
+export type SolTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string, deadlineAt?: number) => Promise<Readonly<{ status: number; json: any }>>;
+export type SolStageIdentity = Readonly<{ businessId: number; requestKey: string; turnId: string }>;
+export type SolStageFailure = 'model' | 'owner' | 'project' | 'request_key' | 'request_budget' | 'reserve_uncertain' | 'denied' |
+  'transport_deadline' | 'receipt_invalid' | 'settlement_unconfirmed' | 'incomplete' | 'output_missing';
+export type SolStageCompletion = Readonly<{ transportDeadlineAt: number; signal?: AbortSignal; acceptReceipt(): void }>;
+
+const sha = (v: string) => createHash('sha256').update(v).digest('hex');
+const bytes = (v: string) => Buffer.byteLength(v, 'utf8');
+/** Conservative maximum: every input token proxied by one UTF-8 byte of the wire body plus framing, priced at the cache-write rate
+ * (the highest input rate), plus the full output limit (visible AND reasoning tokens on the Responses API) at the output rate. */
+export const solMaximumNanoUsd = (bodyBytes: number, outputTokenLimit: number) =>
+  (bodyBytes + SOL_MONEY.framingBytes) * SOL_MONEY.price.write + outputTokenLimit * SOL_MONEY.price.output;
+export function solCostNanoUsd(u: Readonly<{ inputTokens: number; cachedTokens: number; cacheWriteTokens: number; outputTokens: number }>) {
+  const p = SOL_MONEY.price;
+  return (u.inputTokens - u.cachedTokens - u.cacheWriteTokens) * p.input + u.cachedTokens * p.read + u.cacheWriteTokens * p.write + u.outputTokens * p.output;
+}
+/** Production reservation-key formula (businessId, requestKey, stage), deterministic across recovery and replay. */
+export const solReservationKey = (businessId: number, requestKey: string, stage: string) => sha(JSON.stringify([businessId, requestKey, stage]));
+
+export type AccountedSolStage = Readonly<{
+  stage: string; outputTokenLimit: number; stageCapNanoUsd: number;
+  /** Extra per-reservation turn bound (the quote's maximumTurnNanoUsd is least(owner turn cap, this)). Omit for the owner cap. */
+  turnBoundNanoUsd?: number;
+  fail: (kind: SolStageFailure) => Error;
+  /** Optional classification of a failure after the reservation, by execution phase ('dispatch': the provider request, before a
+   * receipt; 'settlement': the settle transition of a validated receipt). `unknownRecorded` is false when the unknown transition
+   * itself failed (the hold then stays counted at its full maximum). Omitted (semantic routing): the error is rethrown unchanged. */
+  classify?: (phase: 'dispatch' | 'settlement', error: unknown, unknownRecorded: boolean, aborted: boolean) => Error;
+}>;
+
+/** Returns the parsed structured output of exactly one accounted dispatch. */
+export async function runAccountedSolStage(input: Readonly<{ stage: AccountedSolStage; body: Record<string, unknown>; identity: SolStageIdentity;
+  owner: SolMoneyAuthority | undefined; transport: SolTransport; signal: AbortSignal; completion?: SolStageCompletion }>): Promise<{ output: unknown; requestSha256: string }> {
+  const { stage, body, identity, owner, signal, completion } = input;
+  if (body.model !== SOL_MONEY.model) throw stage.fail('model');
+  if (!owner) throw stage.fail('owner');
+  // The provider project is bound to the reserving authority; without one nothing is reserved or dispatched.
+  if (!owner.providerProjectId || !/^proj_[A-Za-z0-9_-]+$/u.test(owner.providerProjectId)) throw stage.fail('project');
+  if (!/^[a-f0-9]{64}$/.test(identity.requestKey)) throw stage.fail('request_key');
+  assertMetaCanarySpendKey(identity.businessId, identity.requestKey, owner.providerProjectId);
+  const text = JSON.stringify(body), requestSha256 = sha(text);
+  const turnBound = stage.turnBoundNanoUsd === undefined ? owner.maximumTurnNanoUsd : Math.min(owner.maximumTurnNanoUsd, stage.turnBoundNanoUsd);
+  const quote = { ownerId: owner.id, approvalReference: owner.approvalReference, ratesVersion: SOL_MONEY.ratesVersion, model: SOL_MONEY.model,
+    stage: stage.stage, businessId: identity.businessId, requestKey: identity.requestKey, requestSha256,
+    reservationKey: solReservationKey(identity.businessId, identity.requestKey, stage.stage), turnId: identity.turnId,
+    inputTokenProxy: bytes(text) + SOL_MONEY.framingBytes, outputTokenLimit: stage.outputTokenLimit,
+    maximumNanoUsd: solMaximumNanoUsd(bytes(text), stage.outputTokenLimit), maximumRequestNanoUsd: owner.maximumRequestNanoUsd, maximumTurnNanoUsd: turnBound,
+    ...(owner.providerProjectId ? { providerProjectId: owner.providerProjectId } : {}) };
+  if (quote.inputTokenProxy > SOL_MONEY.maxInputTokenProxy || quote.maximumNanoUsd > owner.maximumRequestNanoUsd || quote.maximumNanoUsd > turnBound ||
+    quote.maximumNanoUsd > stage.stageCapNanoUsd) throw stage.fail('request_budget');
+  signal.throwIfAborted();
+  let hold: any;
+  try { hold = await abortKnowledgeWork(owner.transition('reserve', { quote }, signal), signal); }
+  catch { await owner.transition('unknown', { id: null, quote }).catch(() => undefined); throw stage.fail('reserve_uncertain'); }
+  if (!hold || typeof hold.id !== 'string' && typeof hold.id !== 'number' || hold.denied) throw stage.fail('denied');
+  const id = String(hold.id);
+  let response: Readonly<{ status: number; json: any }>;
+  try {
+    if (metaOwnerCanarySpendActive()) await abortKnowledgeWork(assertMetaCanaryDispatchCurrent(), signal);
+    signal.throwIfAborted();
+    if (completion && Date.now() >= completion.transportDeadlineAt) throw stage.fail('transport_deadline');
+    response = await abortKnowledgeWork(input.transport(body, signal, owner.providerProjectId, completion?.transportDeadlineAt), signal);
+    completion?.acceptReceipt();
+  }
+  catch (error) { // dispatched: never release
+    const recorded = await owner.transition('unknown', { id, quote }).then(() => true, () => false);
+    throw stage.classify ? stage.classify('dispatch', error, recorded, signal.aborted) : error;
+  }
+  const j = response.json, u = j?.usage;
+  const n = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : NaN);
+  const usageCore = { inputTokens: n(u?.input_tokens), outputTokens: n(u?.output_tokens ?? 0), reasoningTokens: n(u?.output_tokens_details?.reasoning_tokens ?? 0),
+    cachedTokens: n(u?.input_tokens_details?.cached_tokens ?? 0), cacheWriteTokens: n(u?.input_tokens_details?.cache_write_tokens ?? 0) };
+  const valid = response.status === 200 && typeof j?.id === 'string' && /^resp_[A-Za-z0-9_-]+$/.test(j.id) && Object.values(usageCore).every(Number.isFinite) &&
+    usageCore.inputTokens <= quote.inputTokenProxy && usageCore.outputTokens <= stage.outputTokenLimit &&
+    usageCore.cachedTokens + usageCore.cacheWriteTokens <= usageCore.inputTokens && usageCore.reasoningTokens <= usageCore.outputTokens;
+  if (!valid) { await owner.transition('unknown', { id, quote }).catch(() => undefined); throw stage.fail('receipt_invalid'); }
+  const usage = { model: SOL_MONEY.model, ownerId: owner.id, ratesVersion: SOL_MONEY.ratesVersion, requestSha256, ...usageCore,
+    estimatedNanoUsd: solCostNanoUsd(usageCore), providerResponseId: j.id, ...(owner.providerProjectId ? { providerProjectId: owner.providerProjectId } : {}) };
+  try {
+    const settlementSignal = completion?.signal ?? signal;
+    settlementSignal.throwIfAborted();
+    const settled: any = await abortKnowledgeWork(owner.transition('settle', { id, quote, usage }, settlementSignal), settlementSignal);
+    if (!settled || settled.settled !== true) throw stage.fail('settlement_unconfirmed');
+  } catch (error) {
+    const recorded = await owner.transition('unknown', { id, quote }).then(() => true, () => false);
+    throw stage.classify ? stage.classify('settlement', error, recorded, (completion?.signal ?? signal).aborted) : error;
+  }
+  if (j.status !== 'completed') throw stage.fail('incomplete');
+  const out = (j.output ?? []).flatMap((o: any) => o.content ?? []).find((c: any) => c.type === 'output_text')?.text;
+  if (typeof out !== 'string') throw stage.fail('output_missing');
+  return { output: JSON.parse(out), requestSha256 };
+}

@@ -12,6 +12,19 @@ export type AiFailureCategory =
   | 'INVALID_REQUEST'
   | 'NOT_FOUND'
   | 'BILLING'
+  // Managed-spend and managed-delivery outcomes (truthful, content-free; never shown to customers).
+  | 'MANAGED_SPEND_REFUSED'
+  | 'BUDGET_REFUSED'
+  | 'RESERVATION_UNCERTAIN'
+  | 'INVALID_PERMIT'
+  | 'PROVIDER_FAILURE'
+  | 'RECEIPT_INVALID'
+  | 'SETTLEMENT_UNCERTAIN'
+  | 'UNSAFE_OUTPUT'
+  | 'MANAGED_STAGE_UNAVAILABLE'
+  | 'DELIVERY_REFUSED'
+  | 'AMBIGUOUS_DELIVERY'
+  | 'INTAKE_FINALIZATION_FAILED'
   | 'UNKNOWN';
 
 export class AiReliabilityError extends Error {
@@ -36,6 +49,8 @@ export function classifyAiFailure(error: unknown): AiFailureCategory {
     if (error.status === 402) return 'BILLING';
     if (error.status === 429) return 'RATE_LIMIT';
   }
+  // The owner-canary managed-spend guard: a deliberate financial refusal, not an unknown AI failure.
+  if (error instanceof Error && error.message === 'owner_canary_unmanaged_ai') return 'MANAGED_SPEND_REFUSED';
   const status = Number((error as any)?.status || (error as any)?.code || (error as any)?.response?.status);
   const message = String((error as any)?.message || error || '').toLowerCase();
   if (message.includes('timeout') || message.includes('timed out') || message.includes('abort')) return 'TIMEOUT';

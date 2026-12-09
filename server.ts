@@ -36,6 +36,7 @@ import { detectGrammaticalLatinLanguage, hasSharedGermanSwedishLexeme, resolveSh
 import { TelegramPollerSupervisor, recoverableTelegramLeaseFailure } from './src/p2/telegram-poller-supervisor';
 import { TelegramPollerLease } from './src/p2/telegram-poller-lease';
 import { NativeIntakeAcknowledgement } from './src/p2/native-intake-acknowledgement';
+import { classifyNativeSendResponse } from './src/p2/native-knowledge-transport';
 import { preflightRejected } from './src/p2/knowledge-preflight-diagnostic';
 import { NativeKnowledgeRuntime, nativeAsyncControls, type NativeKnowledgeAdmission } from './src/p2/native-knowledge-runtime';
 import { nativeKnowledgeOrder, type NativeKnowledgeOrder } from './src/p2/native-knowledge-order';
@@ -48,7 +49,10 @@ import { routingContractVersion } from './src/ai/understanding/routing/contract'
 import { captureVerified, type KnowledgeInput, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
 import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
-import { brainV2ProductionWiring } from './src/ai/brain-v2-production-wiring';
+import { brainV2ProductionWiring, CONVERSATION_TRANSPORT_TIMEOUT_MS } from './src/ai/brain-v2-production-wiring';
+import { assessGeneralReply, generalConversationBody, GENERAL_CLARIFICATION, supportedLanguage, SUPPORTED_LANGUAGES, type ConversationContextSource,
+  type ConversationTurnText } from './src/ai/understanding/conversation/managed-general';
+import { ConversationStageError, mintConversationPermit, type ConversationFailure, type ManagedConversationGenerator } from './src/ai/understanding/conversation/money';
 import { configureDurablePublicationScope, durablePublicationTenantGeneral } from './src/p2/durable-publication-scope';
 import { canonicalInboundSpendKey, canonicalMessageSpendPossible, configureCanonicalMessageSpend, configureRoutingTurnAllowance, inboundMessageSpendKey, knowledgeMessageRequestKey, knowledgeReferenceMoneyAuthority, knowledgeRoutingMoneyAuthority } from './src/ai/knowledge-model-policy';
 /** AI Brain V2 production bindings (src/ai/brain-v2-production-wiring.ts): every binding defaults OFF and needs its mode flag plus, where a
@@ -212,6 +216,7 @@ import {
 } from "./src/analytics";
 import {
   AiReliabilityError,
+  type AiFailureCategory,
   type BookingOperationResult,
   classifyAiFailure,
   containsUnverifiedBookingSuccessClaim,
@@ -1683,6 +1688,10 @@ type Priority1hTestDependencies = {
   evidenceFirstPublicationDiagnostic?: (event: Record<string, unknown>) => void;
   /** Test-only fault seam: runs as the routing recovery's final dispatch authority starts, before its reads. */
   routingRecoveryBeforeFinalAuthority?: () => Promise<void> | void;
+  /** Offline managed general-conversation generator (scripted money and transport); production uses brainV2.conversationGenerator. */
+  conversationGenerator?: ManagedConversationGenerator | null;
+  /** Test-only fault seam: runs as the managed reply's final dispatch authority starts, before its reads. */
+  managedConversationBeforeFinalAuthority?: () => Promise<void> | void;
   bookingPresentationGenerate?: (request: UnifiedAiGenerationRequest) => Promise<UnifiedAiGenerationResponse>;
   bookingPresentationDiagnostic?: (event: { kind: string; source: string; repeated: boolean; fallbackReason?: string; validationReason?: BookingValidationReason }) => void;
   geminiGenerate?: (params: any) => Promise<any>;
@@ -5708,14 +5717,20 @@ function semanticRoutingConversation(sessionId: string, pending: any, history: u
 }
 /** Scoped to one routing recovery send only: the final dispatch authority, whether the provider POST was dispatched, and its status. */
 type ProviderDispatchObservation = { posted: boolean; status?: number; refused?: string;
-  authorize: (input: string, init: RequestInit) => Promise<string | null> };
+  /** Set synchronously by the first dispatch attempt, before its asynchronous authorization: a concurrent second attempt is refused. */
+  claimed?: boolean;
+  authorize: (input: string, init: RequestInit) => Promise<string | null>;
+  /** When present, receives the provider's complete response (body already read) to classify its acknowledgement. */
+  acknowledge?: (response: Response, data: unknown) => void };
 const providerDispatchObservation = new AsyncLocalStorage<ProviderDispatchObservation>();
 /** The last step before every adapter POST. Inside a routing recovery send the recovery's final authority runs here, after every
  * adapter transformation and immediately before `fetch`; a refusal throws before any request leaves the process. */
 async function observeProviderDispatch(input: string, init: RequestInit, dispatch: () => Promise<Response>): Promise<Response> {
-  const observed = providerDispatchObservation.getStore();
+  // A routing recovery send's own scope first; otherwise a managed general-conversation turn's reply authority.
+  const observed = providerDispatchObservation.getStore() ?? nativeIntakeScope.getStore()?.managedReply;
   if (observed) {
-    if (observed.posted || observed.refused) { observed.refused ||= 'second_dispatch'; throw new Error('routing_recovery_dispatch_refused'); }
+    if (observed.claimed || observed.posted || observed.refused) { observed.refused ||= 'second_dispatch'; throw new Error('routing_recovery_dispatch_refused'); }
+    observed.claimed = true;
     let refusal: string | null;
     try { refusal = await observed.authorize(input, init); } catch { refusal = 'final_authority_unavailable'; }
     if (refusal) { observed.refused = refusal; throw new Error('routing_recovery_dispatch_refused'); }
@@ -5723,7 +5738,13 @@ async function observeProviderDispatch(input: string, init: RequestInit, dispatc
   }
   const response = await dispatch();
   if (observed) observed.status = response.status;
-  return response;
+  if (!observed?.acknowledge) return response;
+  // An interrupted body leaves the POST without an acknowledgement (ambiguous); the adapter then sees the same failure.
+  const body = await response.arrayBuffer();
+  let data: unknown = null;
+  try { data = JSON.parse(new TextDecoder().decode(body)); } catch { data = null; }
+  observed.acknowledge(response, data);
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 /** The exact provider target of a Meta conversation POST: account (WhatsApp path), recipient and credential. */
 function metaDispatchTarget(channel: 'whatsapp' | 'messenger' | 'instagram', input: string, init: RequestInit) {
@@ -5776,22 +5797,9 @@ async function deliverMetaRoutingRecovery(channel: 'whatsapp' | 'messenger' | 'i
   };
   if (!intake || intake.admission.eventId !== event.eventId || !intake.admission.intakeOwner)
     return unresolved('authorization', 'intake_missing', 'not_sent');
-  const { admission, runtime } = intake;
+  const { admission } = intake;
   const expiresAt = admission.result.acceptance?.identity.expiresAt;
-  /** Every authority except the provider target; null when all hold. A superseded or expired intake is terminalized by SQL. */
-  const authority = async (): Promise<{ refusal: string } | { live: NonNullable<Awaited<ReturnType<typeof runtime.bindings.resolve>>> }> => {
-    // The three authoritative reads run concurrently, so every one of them is at most one database round-trip from the POST.
-    // The intake reconcile also terminalizes a superseded or expired intake with its SQL reason.
-    const [status, current, live] = await Promise.all([runtime.intakeStatus(admission), metaCanaryDeliveryCurrent(),
-      runtime.bindings.resolve(admission.scope)]);
-    if (status.state !== 'ROUTING') return { refusal: status.reason || status.state };
-    if (status.owner !== admission.intakeOwner) return { refusal: 'intake_owner_changed' };
-    if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt!) return { refusal: 'intake_deadline' };
-    if (!current) return { refusal: 'binding_or_window_refused' };
-    if (!live || live.binding.recipient !== event.recipient || live.connection.providerAccountId !== admission.scope.providerAccount ||
-        live.connection.provider !== channel || !live.connection.credential?.accessToken) return { refusal: 'binding_or_credential_refused' };
-    return { live };
-  };
+  const authority = nativeDeliveryAuthority(channel, event, intake);
   let initial: Awaited<ReturnType<typeof authority>>;
   try { initial = await authority(); } catch { return unresolved('authorization', 'authority_unavailable', 'not_sent'); }
   if ('refusal' in initial) {
@@ -5808,6 +5816,7 @@ async function deliverMetaRoutingRecovery(channel: 'whatsapp' | 'messenger' | 'i
   const observed: ProviderDispatchObservation = { posted: false, authorize: async (input, init) => {
     const target = metaDispatchTarget(channel, input, init);
     if (!target) return 'dispatch_target_invalid';
+    if (intake.managedReply?.posted) return 'second_dispatch';
     await priority1hTestDependencies?.routingRecoveryBeforeFinalAuthority?.();
     const final = await authority();
     if ('refusal' in final) return final.refusal;
@@ -5833,6 +5842,208 @@ async function deliverMetaRoutingRecovery(channel: 'whatsapp' | 'messenger' | 'i
   unresolved('dispatch', 'authorized', !observed.posted ? 'not_sent'
     : observed.status !== undefined && observed.status >= 400 && observed.status < 500 ? 'provider_rejected' : 'ambiguous', language);
 }
+// ------------------------------------------------------------------------------------------------ managed general conversation
+type NativeIntakeStore = { runtime: NativeKnowledgeRuntime; admission: NativeKnowledgeAdmission; foregroundUnresolved?: string;
+  recoveryAccepted?: (fields: Record<string, unknown>) => void; managedReply?: ManagedReplyGate };
+type LiveNativeBinding = NonNullable<Awaited<ReturnType<NativeKnowledgeRuntime['bindings']['resolve']>>>;
+type NativeAuthority = () => Promise<{ refusal: string } | { live: LiveNativeBinding }>;
+/**
+ * Delivery authority of an owned native intake: every authority except the provider target; null refusal when all hold. A superseded
+ * or expired intake is terminalized by SQL. Meta (R1/R2, unchanged): durable intake ownership, latest-inbound watermark and deadline;
+ * the Meta binding MAC, connection, 24-hour event window and intake deadline proof; the live connected binding and credential.
+ * Telegram: the same durable intake and signed live binding (connection, account, recipient, credential) — Telegram has no
+ * provider messaging window and no Meta owner proof, so neither is required or assumed.
+ */
+function nativeDeliveryAuthority(channel: 'telegram' | 'whatsapp' | 'messenger' | 'instagram', event: NativeKnowledgeEvent,
+  intake: NativeIntakeStore): NativeAuthority {
+  const { admission, runtime } = intake;
+  const expiresAt = admission.result.acceptance?.identity.expiresAt;
+  return async () => {
+    // The three authoritative reads run concurrently, so every one of them is at most one database round-trip from the POST.
+    // The intake reconcile also terminalizes a superseded or expired intake with its SQL reason.
+    const [status, current, live] = await Promise.all([runtime.intakeStatus(admission),
+      channel === 'telegram' ? Promise.resolve(true) : metaCanaryDeliveryCurrent(), runtime.bindings.resolve(admission.scope)]);
+    if (status.state !== 'ROUTING') return { refusal: status.reason || status.state };
+    if (status.owner !== admission.intakeOwner) return { refusal: 'intake_owner_changed' };
+    if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt!) return { refusal: 'intake_deadline' };
+    if (!current) return { refusal: 'binding_or_window_refused' };
+    if (!live || live.binding.recipient !== event.recipient || live.connection.providerAccountId !== admission.scope.providerAccount ||
+        live.connection.provider !== channel || !live.connection.credential?.accessToken) return { refusal: 'binding_or_credential_refused' };
+    return { live };
+  };
+}
+/** The exact provider target and text of a native conversation POST (Meta: R1/R2 parser; Telegram: bot sendMessage). */
+function nativeDispatchTarget(channel: 'telegram' | 'whatsapp' | 'messenger' | 'instagram', input: string, init: RequestInit) {
+  try {
+    const url = new URL(input), body = JSON.parse(String(init.body ?? ''));
+    if (channel === 'telegram') {
+      const token = /^\/bot([^/]+)\/sendMessage$/u.exec(url.pathname)?.[1];
+      if (url.protocol !== 'https:' || init.method !== 'POST' || url.hostname !== 'api.telegram.org' || !token) return null;
+      return { account: token.split(':')[0], recipient: String(body?.chat_id ?? ''), token, text: typeof body?.text === 'string' ? body.text : null };
+    }
+    const meta = metaDispatchTarget(channel, input, init);
+    const text = channel === 'whatsapp' ? body?.text?.body : body?.message?.text;
+    return meta ? { ...meta, text: typeof text === 'string' ? text : null } : null;
+  } catch { return null; }
+}
+/** The only recovery texts a managed turn may send after its paid stage failed: the existing localized technical-failure texts. */
+const MANAGED_RECOVERY_TEXTS: ReadonlySet<string> = new Set(SUPPORTED_LANGUAGES.map(language => getErrorMessageByLanguage(language)));
+/**
+ * Final dispatch authority of a managed general-conversation turn: at most ONE customer POST, at the R1/R2 boundary
+ * (observeProviderDispatch), after every adapter transformation and immediately before `fetch`.
+ *  - mode reply: the final text must pass the output-safety boundary again (adapter transformations included);
+ *  - mode recovery (paid stage failed before any POST): only an existing localized technical-failure text;
+ *  - mode closed (delivery not authorized): every POST is refused — nothing is sent.
+ * The channel authority is re-read and the target bound to the live binding captured before any spend.
+ */
+type ManagedReplyGate = ProviderDispatchObservation & { mode: 'reply' | 'recovery' | 'closed'; closedReason?: string;
+  record: (fields: Record<string, unknown>) => void;
+  /** The provider acknowledgement of the single POST, by the shared native acknowledgement contract. */
+  delivery?: 'API_ACCEPTED' | 'DEFINITIVELY_UNSENT' | 'AMBIGUOUS';
+  /** The session history as it stood before this turn's reply; entries added after it are this turn's. */
+  history?: { entries: unknown[]; before: ReadonlySet<unknown> } };
+function managedReplyGate(channel: 'telegram' | 'whatsapp' | 'messenger' | 'instagram', intake: NativeIntakeStore, language: ReturnType<typeof supportedLanguage>,
+  bound: LiveNativeBinding | null, authority: NativeAuthority | null, record: (fields: Record<string, unknown>) => void): ManagedReplyGate {
+  const expiresAt = intake.admission.result.acceptance?.identity.expiresAt;
+  const gate: ManagedReplyGate = { posted: false, mode: bound && authority ? 'reply' : 'closed', record, authorize: async (input, init) => {
+    if (gate.mode === 'closed' || !bound || !authority) return gate.closedReason || 'managed_turn_closed';
+    const target = nativeDispatchTarget(channel, input, init);
+    if (!target || target.text === null) return 'dispatch_target_invalid';
+    gate.acknowledge = (response, data) => { gate.delivery = classifyNativeSendResponse(channel, target.recipient, response, data).kind; };
+    if (gate.mode === 'reply' ? !assessGeneralReply(target.text, language).ok || containsUnverifiedBookingSuccessClaim(target.text)
+        : !MANAGED_RECOVERY_TEXTS.has(target.text)) return 'unsafe_final_text';
+    await priority1hTestDependencies?.managedConversationBeforeFinalAuthority?.();
+    const final = await authority();
+    if ('refusal' in final) return final.refusal;
+    if (target.recipient !== final.live.binding.recipient || target.token !== final.live.connection.credential.accessToken ||
+        final.live.binding.mac !== bound.binding.mac || final.live.connection.id !== bound.connection.id ||
+        target.account !== null && target.account !== intake.admission.scope.providerAccount) return 'dispatch_target_mismatch';
+    if (!requestSecurity.current()) return 'request_superseded';
+    // Last synchronous check; nothing awaits between here and the POST.
+    return Number.isSafeInteger(expiresAt) && Date.now() < expiresAt! ? null : 'intake_deadline';
+  } };
+  return gate;
+}
+/** Truthful outcome of the managed turn's single POST, before the intake is finished. Provider acceptance is reported as
+ * finalization_pending; the persisted state is reported only after the database confirmed it (finishNativeForeground). */
+function settleManagedReplyOutcome(intake: { foregroundUnresolved?: string; recoveryAccepted?: (fields: Record<string, unknown>) => void;
+  managedReply?: ManagedReplyGate }): void {
+  const gate = intake.managedReply;
+  if (!gate || intake.foregroundUnresolved) return;
+  intake.managedReply = undefined;
+  const decision = gate.mode === 'reply' ? 'managed_reply' : gate.mode === 'recovery' ? 'recovery_reply' : 'none';
+  // Only the provider's acknowledgement (its message id for this recipient) establishes delivery; a 2xx status alone does not.
+  const accepted = gate.posted && gate.delivery === 'API_ACCEPTED';
+  if (!accepted && gate.history) {
+    // The adapter records its reply before sending; a reply the provider never acknowledged is not conversation history.
+    const added = gate.history.entries.filter(entry => !gate.history!.before.has(entry) && (entry as any)?.role === 'assistant');
+    for (const entry of added) gate.history.entries.splice(gate.history.entries.indexOf(entry), 1);
+  }
+  if (accepted) {
+    intake.recoveryAccepted = fields => gate.record({ decision, delivery: 'provider_accepted', ...fields });
+    return gate.record({ stage: 'dispatch', decision, authorization: 'authorized', delivery: 'provider_accepted', intake: 'finalization_pending' });
+  }
+  // Never retried and never followed by a second POST: a POST that may have reached the provider is ambiguous.
+  const delivery = !gate.posted ? 'not_sent' : gate.delivery === 'DEFINITIVELY_UNSENT' ? 'provider_rejected' : 'ambiguous';
+  intake.foregroundUnresolved = delivery;
+  gate.record({ stage: 'dispatch', decision, authorization: gate.refused || (gate.mode === 'closed' ? gate.closedReason || 'closed' : 'authorized'),
+    delivery, ...(delivery === 'ambiguous' ? { category: 'AMBIGUOUS_DELIVERY' } : delivery === 'not_sent' && gate.refused ? { category: 'DELIVERY_REFUSED' } : {}),
+    intake: 'ROUTING_UNTIL_DEADLINE' });
+}
+/** Process-local published session history behind the shared ConversationContextSource interface (replaceable by durable memory). */
+const sessionConversationContext: ConversationContextSource = {
+  recent: scope => (Array.isArray(chatSessions[scope.sessionId]) ? chatSessions[scope.sessionId] : [])
+    .filter((entry: any) => (entry?.role === 'user' || entry?.role === 'assistant') && typeof entry?.content === 'string')
+    .map((entry: any): ConversationTurnText => ({ role: entry.role === 'user' ? 'customer' : 'assistant', text: entry.content })),
+};
+type ManagedSelection = Readonly<{ route: SemanticRouteState; channel: 'telegram' | 'whatsapp' | 'messenger'; event: NativeKnowledgeEvent;
+  intake: NativeIntakeStore; businessId: number; spendKey: string; pending: any }>;
+/** Selected ONLY inside an owner-canary financial scope, for an authoritative applied semantic `general` decision of THIS native turn
+ * (not a fragment or split mixed turn, no active Knowledge support) that the existing booking intent authority
+ * (semanticGeneralConversationHolds) permits with freshly read booking state, in this exact scoped session. */
+async function managedGeneralConversationSelection(sessionId: string): Promise<ManagedSelection | null> {
+  if (!ownerCanarySpendActive()) return null;
+  const route = semanticRouteScope.getStore(), state = knowledgeTurnScope.getStore(), intake = nativeIntakeScope.getStore();
+  const event = state?.nativeEvent, channel = state?.nativeChannel;
+  if (!route?.native || route.decision?.lane !== 'general' || route.fragmentClause || route.clauses || route.sessionId !== sessionId ||
+      !route.spendKey || !/^[a-f0-9]{64}$/u.test(route.spendKey) || !Number.isSafeInteger(route.businessId) || !route.config ||
+      !event || !channel || channel === 'instagram' || !intake || intake.admission.eventId !== event.eventId || !intake.admission.intakeOwner ||
+      getActiveBusinessInformation(sessionId)) return null;
+  let pending: any;
+  try { pending = await loadPendingBooking(sessionId, channel, route.config, { throwOnReadFailure: true }); } catch { return null; }
+  if (!semanticGeneralConversationHolds(sessionId, route.text, pending, route.config, new Date())) return null;
+  return { route, channel, event, intake, businessId: route.businessId!, spendKey: route.spendKey, pending };
+}
+const MANAGED_FAILURE_CATEGORY: Readonly<Record<ConversationFailure, AiFailureCategory>> = Object.freeze({
+  BUDGET_REFUSED: 'BUDGET_REFUSED', RESERVATION_UNCERTAIN: 'RESERVATION_UNCERTAIN', INVALID_PERMIT: 'INVALID_PERMIT',
+  PROVIDER_FAILURE: 'PROVIDER_FAILURE', TIMEOUT: 'TIMEOUT', RECEIPT_INVALID: 'RECEIPT_INVALID', SETTLEMENT_UNCERTAIN: 'SETTLEMENT_UNCERTAIN',
+  UNSAFE_OUTPUT: 'UNSAFE_OUTPUT', NOT_INSTALLED: 'MANAGED_STAGE_UNAVAILABLE', REQUEST_TOO_LARGE: 'INVALID_REQUEST' });
+/** Delivery reserve kept before the intake deadline for the adapter send and its final authority. */
+const MANAGED_DELIVERY_RESERVE_MS = 2500;
+const MANAGED_MIN_GENERATION_MS = 1500;
+/**
+ * The shared managed general-conversation stage. Order: channel delivery authority (no spend if delivery is not authorized) ->
+ * bounded fact-free request -> server-minted single-use permit -> accounted Sol dispatch (full reservation, one dispatch, settle) ->
+ * output-safety boundary (unsafe -> localized fact-free clarification) -> the adapter's ordinary send through the armed final gate.
+ * Any stage failure arms the gate for exactly one localized unpaid recovery text and throws a truthful AiReliabilityError.
+ */
+async function runManagedGeneralConversation(sessionId: string, options: any, selection: ManagedSelection): Promise<{ text: string; functionCalls: [] }> {
+  const { route, channel, event, intake, businessId } = selection;
+  // The adapter's own reply language for this turn (its customer-reply language guard enforces the same value).
+  const language = supportedLanguage(options?.context?.language || getStoredFlowLanguage(sessionId) || route.currentLanguage);
+  const turnId = intake.admission.result.acceptance?.identity.turnId ?? null;
+  const record = (fields: Record<string, unknown>) => runOptionalDiagnostic(() => console.info('[ManagedConversation]', JSON.stringify({
+    schema: 'managed-conversation-v1', channel, businessId, turnId, language, ...fields })));
+  const authority = nativeDeliveryAuthority(channel, event, intake);
+  let initial: Awaited<ReturnType<NativeAuthority>>;
+  try { initial = await authority(); } catch { initial = { refusal: 'authority_unavailable' }; }
+  if ('refusal' in initial) {
+    // Not authorized to deliver: nothing is reserved, generated or sent (the closed gate refuses every adapter POST of this turn).
+    const gate = managedReplyGate(channel, intake, language, null, null, record);
+    gate.closedReason = initial.refusal;
+    intake.managedReply = gate;
+    record({ stage: 'authorization', outcome: 'refused', category: 'DELIVERY_REFUSED', authorization: initial.refusal });
+    throw new AiReliabilityError('DELIVERY_REFUSED', 'managed_conversation_delivery_refused');
+  }
+  const gate = managedReplyGate(channel, intake, language, initial.live, authority, record);
+  if (Array.isArray(chatSessions[sessionId])) gate.history = { entries: chatSessions[sessionId], before: new Set(chatSessions[sessionId]) };
+  intake.managedReply = gate;
+  const fail = (error: ConversationStageError) => {
+    gate.mode = 'recovery';
+    record({ stage: 'generation', outcome: 'failed', category: MANAGED_FAILURE_CATEGORY[error.failure], reason: error.reason });
+    return new AiReliabilityError(MANAGED_FAILURE_CATEGORY[error.failure], error.message, error);
+  };
+  const generator = process.env.NODE_ENV === 'test' && priority1hTestDependencies && 'conversationGenerator' in priority1hTestDependencies
+    ? priority1hTestDependencies.conversationGenerator : brainV2.conversationGenerator;
+  if (!generator) throw fail(new ConversationStageError('NOT_INSTALLED', 'stage_not_installed'));
+  const phase = selection.pending ? getBookingPhase(selection.pending) : null;
+  const body = generalConversationBody({ businessName: route.config.businessName || route.config.business_name, toneConfig: route.config.toneConfig,
+    language, booking: { inProgress: !!phase && !['idle', 'completed'].includes(phase), awaitingConfirmation: phase === 'awaiting_slot_confirmation' },
+    history: sessionConversationContext.recent({ businessId, channel, account: String(event.account), conversationId: String(event.recipient), sessionId }),
+    message: route.text });
+  if (!body) throw fail(new ConversationStageError('REQUEST_TOO_LARGE', 'request_too_large'));
+  const owner = generator.owner(businessId);
+  if (!owner?.providerProjectId) throw fail(new ConversationStageError('BUDGET_REFUSED', 'money_owner_missing'));
+  const identity = Object.freeze({ businessId, requestKey: selection.spendKey, turnId: `conversation:${selection.spendKey.slice(0, 32)}` });
+  const expiresAt = intake.admission.result.acceptance?.identity.expiresAt ?? 0;
+  const deadlineAt = Math.min(expiresAt - MANAGED_DELIVERY_RESERVE_MS, Date.now() + CONVERSATION_TRANSPORT_TIMEOUT_MS);
+  if (deadlineAt - Date.now() < MANAGED_MIN_GENERATION_MS) throw fail(new ConversationStageError('TIMEOUT', 'insufficient_time'));
+  const permit = mintConversationPermit(identity, owner, body);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('conversation_deadline')), Math.max(0, deadlineAt - Date.now()));
+  const started = Date.now();
+  let output: any;
+  try {
+    output = await generator.generate(body, identity, permit, controller.signal, { transportDeadlineAt: deadlineAt, acceptReceipt() {} });
+  } catch (error) {
+    throw fail(error instanceof ConversationStageError ? error : new ConversationStageError('PROVIDER_FAILURE', 'provider_error'));
+  } finally { clearTimeout(timer); }
+  const assessed = assessGeneralReply(output?.reply, language);
+  const safe = assessed.ok && !containsUnverifiedBookingSuccessClaim(assessed.text);
+  record({ stage: 'generation', outcome: safe ? 'generated' : 'unsafe_output_replaced', generationMs: Date.now() - started,
+    ...(safe ? {} : { category: 'UNSAFE_OUTPUT', reason: 'reason' in assessed ? assessed.reason : 'booking_success_claim' }) });
+  return { text: safe ? (assessed as { text: string }).text : GENERAL_CLARIFICATION[language], functionCalls: [] };
+}
 /** One classification per native turn, before accuracy-first timing; the executor reuses it. Booking state is read with the
  * same owner checks the handler uses; if it cannot be read the turn keeps legacy routing (no classification). */
 async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'instagram', event: NativeKnowledgeEvent, text: string, config: any,
@@ -5854,7 +6065,8 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   if (routed?.outcome === 'skipped') return null;
-  return { text: routedText, decision: routed?.applied ?? null, currentLanguage: routed?.currentLanguage,
+  return { text: routedText, decision: routed?.applied ?? null, currentLanguage: routed?.currentLanguage, sessionId, businessId, config,
+    ...(spendKey ? { spendKey } : {}),
     routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
     ...(routing.mode !== 'shadow' && routed?.outcome === 'unavailable' && routed.failure ? { routingFailure: routed.failure } : {}),
     legacyBookingFallback: routing.mode !== 'shadow' && (!routed || routed.decision?.lane === 'legacy') };
@@ -5865,11 +6077,14 @@ const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;
    * it stays ROUTING and the existing recovery scan terminalizes it at its deadline (SUPERSEDED / ROUTING_INTERRUPTED). */
   foregroundUnresolved?:'not_sent'|'provider_rejected'|'ambiguous';
   /** Set once a recovery reply was provider-accepted: its intake finalization is reported separately, only once verified. */
-  recoveryAccepted?:(fields:Record<string,unknown>)=>void}>();
+  recoveryAccepted?:(fields:Record<string,unknown>)=>void;
+  /** Managed general conversation: the final dispatch authority for this turn's single customer reply (or its unpaid recovery). */
+  managedReply?:ManagedReplyGate}>();
 /** Finish a native foreground intake. A provider-accepted recovery reply reports the persisted terminal state only after the
  * database confirmed it, or the finalization failure; it never claims persisted success in advance. */
 async function finishNativeForeground(intake:{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean;
-  foregroundUnresolved?:string;recoveryAccepted?:(fields:Record<string,unknown>)=>void}):Promise<void> {
+  foregroundUnresolved?:string;recoveryAccepted?:(fields:Record<string,unknown>)=>void;managedReply?:ManagedReplyGate}):Promise<void> {
+  settleManagedReplyOutcome(intake);
   if (intake.foregroundUnresolved) return;
   const report = intake.recoveryAccepted;
   try {
@@ -6115,7 +6330,10 @@ type SemanticRouteState = { text: string; decision: RouteDecision | null; native
   clauses?: Map<string, 'admit' | 'deny'>;
   /** Set only while the Booking Engine processes a semantic FRAGMENT (the booking span of a split mixed turn). A fragment is a routing
    * aid, never mutation or consent authority: every mutation point refuses while it is set (fragmentMutationForbidden). */
-  fragmentClause?: boolean };
+  fragmentClause?: boolean;
+  /** Native turns only: the canonical inbound spend key routing reserved under, the exact scoped session, tenant and business config;
+   * the managed general-conversation stage reuses them (same per-message money bucket, same conversation). */
+  spendKey?: string; sessionId?: string; businessId?: number; config?: any };
 const semanticRouteScope = new AsyncLocalStorage<SemanticRouteState>();
 /** Test boundary only (NODE_ENV=test): the authenticated inbound event of a directly driven foreground turn. */
 const testInboundEventScope = new AsyncLocalStorage<{ account: string; eventId: string }>();
@@ -6574,6 +6792,13 @@ async function generateSecureConversationContent(sessionId: string, options: any
   const required = Boolean(options.systemInstruction?.includes('untrusted_document_text:'));
   requestSecurity.capture(support ? { ...support, cancellationPolicyEpoch: cancellationPolicyEpoch(support.businessConfig) } : null, required, support && required
     ? documentEvidenceRegistry.capture(Number(getBusinessIdFromConfig(support.businessConfig)), support.retrievedKnowledge || '') : null);
+  // Managed general conversation (owner-canary scopes): one shared accounted, tool-free stage instead of unmanaged generation.
+  const managed = await managedGeneralConversationSelection(sessionId);
+  if (managed) {
+    requestSecurity.offer([]);
+    if (!requestSecurity.current()) throw new Error('request_superseded_or_expired');
+    return runManagedGeneralConversation(sessionId, options, managed);
+  }
   // Capture the exact schema for this invocation. State can only subtract permission later.
   const tools = requestSecurity.evidence?.required || nativeKnowledgeTiming() ? [] : structuredClone(options.tools || []);
   requestSecurity.offer(tools.flatMap((group: any) => (group.functionDeclarations || []).map((declaration: any) => declaration.name)));
@@ -28061,7 +28286,9 @@ async function processTelegramUpdateClaimedInternal(
       return;
     }
 
-    if (ownerCanarySpendActive()) {
+    // Owner-canary turns never run unmanaged generation. Only the shared managed general-conversation stage (same selection
+    // generateSecureConversationContent applies) may continue to the shared engine; every other turn keeps the fact-free fallback.
+    if (ownerCanarySpendActive() && !await managedGeneralConversationSelection(telegramSessionId)) {
       await sendTelegramPreferredReply({ sessionId: telegramSessionId, chatId: chatId.toString(),
         reply: knowledgeUnavailableReply(inboundUsageLanguage), inputMode: 'text', config,
         source: 'owner_canary_unmanaged_fallback', turnSequence: telegramTurnSequence });
@@ -38171,6 +38398,11 @@ Generate the final production-ready system prompt now.
 }
 
 export const priority1hUnifiedEngineTestBoundary = {
+  /** The provider dispatch boundary under one observation (managed reply or routing recovery gate). Test-only. */
+  observeProviderDispatch(observation: ProviderDispatchObservation, input: string, init: RequestInit, dispatch: () => Promise<Response>) {
+    if (process.env.NODE_ENV !== "test") throw new Error("test boundary unavailable");
+    return providerDispatchObservation.run(observation, () => observeProviderDispatch(input, init, dispatch));
+  },
   async prepareConversationLanguage(
     chatId: string,
     latestText: string,

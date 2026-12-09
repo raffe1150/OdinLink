@@ -244,6 +244,28 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
   }
 }
 
+/** The provider acknowledgement contract of one native text send (Telegram sendMessage, WhatsApp Cloud, Messenger/Instagram Send
+ * API): accepted only with the provider's message id for exactly this recipient; an HTTP 200 alone never establishes acceptance. */
+export function classifyNativeSendResponse(provider:string,recipient:string,response:Response,data:any):DeliveryOutcome{
+  if(response.ok && !data?.error){
+    if(provider==='telegram' && data?.ok===true && Number.isSafeInteger(data.result?.message_id) && data.result.message_id>0 && String(data.result.chat?.id)===recipient)
+      return {kind:'API_ACCEPTED',providerMessageId:String(data.result.message_id)};
+    if(provider==='whatsapp' && messageId(data?.messages?.[0]?.id) && /^wamid\./u.test(data.messages[0].id) && data.contacts?.[0]?.wa_id===recipient)
+      return {kind:'API_ACCEPTED',providerMessageId:data.messages[0].id};
+    if(['instagram','messenger'].includes(provider) && messageId(data?.message_id) && data.recipient_id===recipient)
+      return {kind:'API_ACCEPTED',providerMessageId:data.message_id};
+  }
+  const code=provider==='telegram'?data?.error_code:data?.error?.code;
+  const retryHeader=response.headers.get('retry-after');
+  const retrySeconds=retryHeader?(Number.isFinite(Number(retryHeader))?Number(retryHeader):(Date.parse(retryHeader)-Date.now())/1000):Number(data?.parameters?.retry_after);
+  // Never shorten a provider-mandated wait to fit our retry cap. A longer
+  // wait is a terminal unsent disposition within this bounded task budget.
+  const retryAllowed=!(Number.isFinite(retrySeconds)&&retrySeconds>60);
+  const retryAfterMs=retryAllowed&&Number.isFinite(retrySeconds)&&retrySeconds>0?Math.max(1000,Math.ceil(retrySeconds*1000)):undefined;
+  if(response.status>=400 && response.status<500 && response.status!==408 && Number.isInteger(code))return unsent(response.status===429&&retryAllowed,response.status===429?retryAfterMs:undefined);
+  if(provider==='telegram' && data?.ok===false && Number.isInteger(code) && code>=400 && code<500 && code!==408)return unsent(code===429&&retryAllowed,code===429?retryAfterMs:undefined);
+  return ambiguous();
+}
 /** Exactly one raw provider POST; never call foreground boolean helpers. No
  * logging of URLs/tokens/recipients/body/errors. Network/parse/5xx ambiguity is
  * quarantined by the lifecycle; an HTTP 200 alone does not establish acceptance.
@@ -260,25 +282,7 @@ export async function sendNativeKnowledge(c:ResolvedChannelConnection,recipient:
     return await knowledgeOperation(async boundedSignal=>{
     if (boundedSignal.aborted || !canDispatch()) return unsent();
     const response=await fetcher(url,{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(body),signal:boundedSignal});
-    const data:any=await response.json().catch(()=>null);
-    if(response.ok && !data?.error){
-      if(c.provider==='telegram' && data?.ok===true && Number.isSafeInteger(data.result?.message_id) && data.result.message_id>0 && String(data.result.chat?.id)===recipient)
-        return {kind:'API_ACCEPTED',providerMessageId:String(data.result.message_id)};
-      if(c.provider==='whatsapp' && messageId(data?.messages?.[0]?.id) && /^wamid\./u.test(data.messages[0].id) && data.contacts?.[0]?.wa_id===recipient)
-        return {kind:'API_ACCEPTED',providerMessageId:data.messages[0].id};
-      if(['instagram','messenger'].includes(c.provider) && messageId(data?.message_id) && data.recipient_id===recipient)
-        return {kind:'API_ACCEPTED',providerMessageId:data.message_id};
-    }
-    const code=c.provider==='telegram'?data?.error_code:data?.error?.code;
-    const retryHeader=response.headers.get('retry-after');
-    const retrySeconds=retryHeader?(Number.isFinite(Number(retryHeader))?Number(retryHeader):(Date.parse(retryHeader)-Date.now())/1000):Number(data?.parameters?.retry_after);
-    // Never shorten a provider-mandated wait to fit our retry cap. A longer
-    // wait is a terminal unsent disposition within this bounded task budget.
-    const retryAllowed=!(Number.isFinite(retrySeconds)&&retrySeconds>60);
-    const retryAfterMs=retryAllowed&&Number.isFinite(retrySeconds)&&retrySeconds>0?Math.max(1000,Math.ceil(retrySeconds*1000)):undefined;
-    if(response.status>=400 && response.status<500 && response.status!==408 && Number.isInteger(code))return unsent(response.status===429&&retryAllowed,response.status===429?retryAfterMs:undefined);
-    if(c.provider==='telegram' && data?.ok===false && Number.isInteger(code) && code>=400 && code<500 && code!==408)return unsent(code===429&&retryAllowed,code===429?retryAfterMs:undefined);
-    return ambiguous();
+    return classifyNativeSendResponse(c.provider,recipient,response,await response.json().catch(()=>null));
     },{signal,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.sendMs,factualResult:true});
   }catch{return ambiguous();}
 }

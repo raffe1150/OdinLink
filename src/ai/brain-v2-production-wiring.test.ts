@@ -39,7 +39,7 @@ const ATTESTED = { ...KEY, ...ROUTING_ON, ODINLINK_SEMANTIC_ROUTING_MONEY_STAGE:
 test('default environment: nothing installed (no classifier, no Reference binding, no request cap, no carriage)', () => {
   const w = brainV2ProductionWiring({ ...KEY }, deps([], []).d);
   assert.deepEqual(w.status, { routing: 'off', reference: 'off', interpretationCarriage: false, routingRequestCapNanoUsd: 0, canonicalSpendTenant: null,
-    routingMode: 'off', referenceMode: 'off', tenantAuthority: null, canonicalSpendAllTenantsFrom: null });
+    routingMode: 'off', referenceMode: 'off', tenantAuthority: null, canonicalSpendAllTenantsFrom: null, conversation: 'off' });
   assert.equal(w.canonicalSpend, null, 'OFF deployment: no canonical policy');
   assert.equal(w.canonicalSpendTenant, null, 'OFF deployment: baseline spend keys');
   assert.equal(w.routingClassifier, null); assert.equal(w.referenceBinding, undefined); assert.equal(w.routingAllowanceNanoUsd, 0);
@@ -315,4 +315,19 @@ test('adaptive Reference wiring opts in one canonical durable owner conversation
     assert.equal(referenceEngineSelected(task, config, () => false), false, 'canary does not confer authority');
     assert.equal(referenceEngineSelected(task, config, () => true), true);
   } finally { configureCanonicalMessageSpend(null); }
+});
+
+test('managed general conversation installs only with the installed routing stage AND the conversation money attestation', () => {
+  const off = brainV2ProductionWiring({ ...KEY, ODINLINK_CONVERSATION_MONEY_STAGE: 'sol-conversation-v1' }, deps([], []).d);
+  assert.equal(off.status.conversation, 'off', 'routing not installed: never installed by the attestation alone');
+  assert.equal(off.conversationGenerator, null);
+  const unattested = brainV2ProductionWiring({ ...ATTESTED }, deps([], []).d);
+  assert.equal(unattested.status.routing, 'installed');
+  assert.equal(unattested.status.conversation, 'not_attested');
+  assert.equal(unattested.conversationGenerator, null);
+  for (const value of ['true', 'sol-conversation-v0', 'SOL-CONVERSATION-V1'])
+    assert.equal(brainV2ProductionWiring({ ...ATTESTED, ODINLINK_CONVERSATION_MONEY_STAGE: value }, deps([], []).d).conversationGenerator, null, value);
+  const installed = brainV2ProductionWiring({ ...ATTESTED, ODINLINK_CONVERSATION_MONEY_STAGE: 'sol-conversation-v1' }, deps([], []).d);
+  assert.equal(installed.status.conversation, 'installed');
+  assert.ok(installed.conversationGenerator);
 });

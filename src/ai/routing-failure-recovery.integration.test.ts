@@ -22,7 +22,8 @@ type DeliveryMode = 'ok' | 'reject' | 'revoked' | 'error500' | 'throw' | 'crash'
 const accounts: Record<Channel, string> = { whatsapp: '10001', instagram: '30001', messenger: '40001' };
 const owner = '46700000001';
 const senders = [owner, '46700000011', '46700000012', '46700000013', '46700000014', '46700000015'];
-const business = { ...incidentConfig, id: 3, businessId: 3 };
+// The production webhook path overlays the bound channel connection's credential onto the business config (applyChannelConnectionToConfig).
+const business = { ...incidentConfig, id: 3, businessId: 3, messengerPageAccessToken: 'offline-token', whatsappAccessToken: 'offline-token' };
 const RECOVERY: Record<string, string> = {
   en: 'Sorry, a technical problem occurred. Please try again in a few minutes.',
   sv: 'Ursäkta, jag stötte på ett tekniskt problem. Försök gärna igen om några minuter.',
@@ -244,8 +245,9 @@ for (const mode of ['general', 'knowledge'] as const) test(`messenger: successfu
     assert.equal(h.tasks(), 1);
     assert.deepEqual(h.state.sends, []);
   } else {
-    // Identical to the unchanged baseline: the managed general lane's own foreground reply (Meta owner canaries run no unmanaged
-    // generation), sent once by the ordinary path, never through the recovery path, and finalized as FOREGROUND_HANDLED.
+    // No conversation stage is installed in this suite: the managed general lane fails truthfully (MANAGED_STAGE_UNAVAILABLE, not
+    // UNKNOWN) and its single localized recovery is sent once through the managed final gate, never the routing recovery path.
+    // (The natural managed reply itself is covered by managed-general-conversation.integration.test.ts.)
     assert.deepEqual(h.state.sends.map(s => [s.url, s.recipient, s.text]), [['/v25.0/me/messages', owner, RECOVERY.en]]);
     assert.deepEqual(h.intake(eventId), { state: 'TERMINAL', reason: 'FOREGROUND_HANDLED' });
     assert.equal(h.tasks(), 0);

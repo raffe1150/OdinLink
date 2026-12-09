@@ -29,8 +29,15 @@ import { readSemanticRoutingConfig, BRAIN_V2_TENANT_AUTHORITY, type AccountedRou
 import { canonicalSpendCutoverMs, type CanonicalSpendPolicy } from './knowledge-model-policy';
 import { referenceAdaptiveExtractionSelected, referenceEngineConfig, referenceTransportTimeout, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
 import { knowledgeExecutionDeadline } from '../p2/knowledge-operation';
+import { createManagedConversationGenerator, type ManagedConversationGenerator } from './understanding/conversation/money';
+import type { SolTransport } from './understanding/accounted-sol-stage';
 
-export const BRAIN_V2_ATTESTATIONS = Object.freeze({ routingMoneyStage: 'sol-routing-v1' as const });
+export const BRAIN_V2_ATTESTATIONS = Object.freeze({ routingMoneyStage: 'sol-routing-v1' as const,
+  /** Database fact: docs/designs/conversation-ai-money-migration-package applied (the `conversation` money stage exists). */
+  conversationMoneyStage: 'sol-conversation-v1' as const });
+/** Transport bound of the managed general-conversation stage (new stage; the routing and Knowledge timeouts are unchanged). The
+ * caller's absolute deadline (intake deadline minus the delivery reserve) bounds it further. */
+export const CONVERSATION_TRANSPORT_TIMEOUT_MS = 15_000;
 /** The only endpoint a Brain V2 credential may reach (identical to the managed Knowledge Sol contract). */
 export const MANAGED_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 
@@ -46,6 +53,7 @@ export type BrainV2WiringDeps = Readonly<{
   now?: () => number;
 }>;
 export type BrainV2Status = Readonly<{ routing: 'off' | 'not_attested' | 'no_credential' | 'endpoint_refused' | 'installed';
+  conversation: 'off' | 'not_attested' | 'installed';
   reference: 'off' | 'no_credential' | 'endpoint_refused' | 'installed'; interpretationCarriage: boolean; routingRequestCapNanoUsd: number; canonicalSpendTenant: number | null;
   /** Routing / Reference mode actually configured (content-free) and the tenant authority used by ACTIVE (null = pilot lists only). */
   routingMode: 'off' | 'shadow' | 'owner' | 'active'; referenceMode: 'off' | 'owner' | 'active'; tenantAuthority: typeof BRAIN_V2_TENANT_AUTHORITY | null;
@@ -53,6 +61,8 @@ export type BrainV2Status = Readonly<{ routing: 'off' | 'not_attested' | 'no_cre
   canonicalSpendAllTenantsFrom: string | null }>;
 export type BrainV2Wiring = Readonly<{
   routingClassifier: AccountedRoutingClassifier | null;
+  /** Managed general conversation (null unless routing is installed AND the conversation money stage is attested). */
+  conversationGenerator: ManagedConversationGenerator | null;
   /** Per-request routing bound (0 when routing is not installed). */
   routingAllowanceNanoUsd: number;
   /** The legacy pilot tenant using the canonical per-message spend identity (attested money stage + pilot tenant; independent of mode flags). */
@@ -77,7 +87,7 @@ export function managedEndpointConfigured(env: Env): boolean {
 }
 
 /** One credential-bearing dispatch under the managed contract. Every check precedes client construction. */
-function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference', routingTimeoutMs?: number) {
+function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference' | 'conversation', routingTimeoutMs?: number) {
   return async (body: unknown, signal: AbortSignal, projectId: string, deadlineAt?: number): Promise<Readonly<{ status: number; json: any }>> => {
     if (deps.trialEnforced()) throw new Error(`${name}_controlled_trial_refused`);
     if (!managedEndpointConfigured(env)) throw new Error(`${name}_endpoint_mismatch`);
@@ -133,6 +143,18 @@ export function brainV2ProductionWiring(env: Env, deps: BrainV2WiringDeps): Brai
       });
     }
   }
+  // ---- 3. Managed general conversation: requires the installed routing stage (the database orders conversation after this message's
+  // settled routing row) and its own database attestation. Without it owner-canary general turns get the unpaid recovery reply.
+  let conversation: BrainV2Status['conversation'] = 'off';
+  let conversationGenerator: ManagedConversationGenerator | null = null;
+  if (routingClassifier) {
+    if (env.ODINLINK_CONVERSATION_MONEY_STAGE !== BRAIN_V2_ATTESTATIONS.conversationMoneyStage) conversation = 'not_attested';
+    else {
+      conversation = 'installed';
+      conversationGenerator = createManagedConversationGenerator({ authority: deps.routingAuthority,
+        transport: managedDispatch(env, deps, 'conversation', CONVERSATION_TRANSPORT_TIMEOUT_MS) as SolTransport });
+    }
+  }
   const interpretationCarriage = env.ODINLINK_KNOWLEDGE_INTERPRETATION_CARRIAGE === 'true';
   const routingAllowanceNanoUsd = routingClassifier ? ROUTING_MONEY.routingAllowanceNanoUsd : 0;
   // Canonical per-message spend identity: bound to the database fact (money stage attested) and the single pilot tenant, independent of
@@ -147,9 +169,9 @@ export function brainV2ProductionWiring(env: Env, deps: BrainV2WiringDeps): Brai
   const canonicalSpend: CanonicalSpendPolicy | null = canonicalSpendTenant !== null || allTenantsFromMs !== null
     ? Object.freeze({ legacyTenant: canonicalSpendTenant, allTenantsFromMs }) : null;
   const tenantAuthority = routingConfig.mode === 'active' || referenceConfig.dynamic ? BRAIN_V2_TENANT_AUTHORITY : null;
-  return Object.freeze({ routingClassifier, routingAllowanceNanoUsd, referenceBinding, interpretationCarriage, canonicalSpendTenant, canonicalSpend,
+  return Object.freeze({ routingClassifier, conversationGenerator, routingAllowanceNanoUsd, referenceBinding, interpretationCarriage, canonicalSpendTenant, canonicalSpend,
     referenceDynamicTenants: referenceConfig.dynamic === true, durablePublicationAttestation: env.ODINLINK_DURABLE_PUBLICATION_SCOPE,
-    status: Object.freeze({ routing, reference, interpretationCarriage, routingRequestCapNanoUsd: routingAllowanceNanoUsd, canonicalSpendTenant,
+    status: Object.freeze({ routing, conversation, reference, interpretationCarriage, routingRequestCapNanoUsd: routingAllowanceNanoUsd, canonicalSpendTenant,
       routingMode: routingConfig.mode, referenceMode: referenceConfig.mode, tenantAuthority,
       canonicalSpendAllTenantsFrom: allTenantsFromMs === null ? null : new Date(allTenantsFromMs).toISOString().replace('.000Z', 'Z') }) });
 }
