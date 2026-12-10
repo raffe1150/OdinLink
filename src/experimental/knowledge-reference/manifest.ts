@@ -18,7 +18,7 @@
  * verdicts can reveal it. v1's hash echo did not detect that either: a model that confuses two units can copy either hash.
  */
 import { createHash } from 'node:crypto';
-import type { AnswerUnit, VerifierOutput, VerifierWireOutput } from './types';
+import type { AnswerUnit, SocialVerdictFields, VerifierOutput, VerifierWireOutput } from './types';
 
 const sha = (v: string) => createHash('sha256').update(v, 'utf8').digest('hex');
 export const unitHash = (unit: Pick<AnswerUnit, 'id' | 'text' | 'modality' | 'conditions' | 'citations'>): string =>
@@ -56,12 +56,21 @@ export function buildManifest(units: readonly AnswerUnit[], draft: string, evide
 
 export type BindingFailure = Readonly<{ code: 'VERIFIER_BINDING_MISMATCH' | 'VERIFIER_OBLIGATION_UNIT_UNKNOWN'; detail: string; obligationId?: string }>;
 
-/** Strict v2 binding. Fails closed on any duplicate, missing or unknown key. Never repairs. */
+/** Strict v2 binding. Fails closed on any duplicate, missing or unknown key. Never repairs.
+ * Extension s1: social segments are bound through `wire.social` only (each social key exactly once there, never in `units`); every other
+ * segment through `wire.units` exactly as before. Without social segments and without `wire.social` the binding is unchanged. */
 export function bindVerdicts(manifest: VerifierManifest, wire: VerifierWireOutput,
-  resolveConflict: (refs: readonly string[]) => readonly Readonly<{ sourceId: string; quote: string }>[] = () => []): { output?: VerifierOutput; failure?: BindingFailure } {
+  resolveConflict: (refs: readonly string[]) => readonly Readonly<{ sourceId: string; quote: string }>[] = () => []): { output?: VerifierOutput & {
+    social?: readonly (Readonly<{ unitId: string }> & SocialVerdictFields)[] }; failure?: BindingFailure } {
+  const isSocial = (key: string) => manifest.byKey.get(key)?.unit.kind === 'social';
   const seen = new Set<string>();
   for (const v of wire.units) {
-    if (!manifest.byKey.has(v.unitKey)) return { failure: { code: 'VERIFIER_BINDING_MISMATCH', detail: `unknown:${v.unitKey}` } };
+    if (!manifest.byKey.has(v.unitKey) || isSocial(v.unitKey)) return { failure: { code: 'VERIFIER_BINDING_MISMATCH', detail: `unknown:${v.unitKey}` } };
+    if (seen.has(v.unitKey)) return { failure: { code: 'VERIFIER_BINDING_MISMATCH', detail: `duplicate:${v.unitKey}` } };
+    seen.add(v.unitKey);
+  }
+  for (const v of wire.social ?? []) {
+    if (!isSocial(v.unitKey)) return { failure: { code: 'VERIFIER_BINDING_MISMATCH', detail: `unknown:${v.unitKey}` } };
     if (seen.has(v.unitKey)) return { failure: { code: 'VERIFIER_BINDING_MISMATCH', detail: `duplicate:${v.unitKey}` } };
     seen.add(v.unitKey);
   }
@@ -74,6 +83,7 @@ export function bindVerdicts(manifest: VerifierManifest, wire: VerifierWireOutpu
       coveredByUnits: o.coveredByUnits.map(toId) })),
     units: wire.units.map(({ unitKey, ...v }) => ({ unitId: toId(unitKey), ...v })),
     reply: wire.reply,
+    ...(wire.social ? { social: wire.social.map(({ unitKey, ...v }) => ({ unitId: toId(unitKey), ...v })) } : {}),
   }) };
 }
 

@@ -55,7 +55,10 @@ export type Citation = Readonly<{ sourceId: string; revision: string; quote: str
 
 /** Call 1 output. Answer protocol v3 (2026-11-25): the customer reply is authored ONCE, as an ordered list of segments. */
 export const SEGMENT_KINDS = ['claim', 'limitation'] as const;
-export type SegmentKind = typeof SEGMENT_KINDS[number];
+/** Social extension s1 (C4, receptionist conduct): adds kind "social" — an opening acknowledgement or a closing invitation/close that
+ * states nothing about the business. Only in requests that carry the s1 extension; v3 requests are unchanged. */
+export const SOCIAL_SEGMENT_KINDS = [...SEGMENT_KINDS, 'social'] as const;
+export type SegmentKind = typeof SOCIAL_SEGMENT_KINDS[number];
 export type AnswerUnit = Readonly<{
   id: string;
   /** Customer-visible text: one self-contained sentence (or two) in the response language. This is exactly what is published. */
@@ -69,15 +72,20 @@ export type AnswerUnit = Readonly<{
   addresses: readonly string[];
   /** Evidence references the model cited (citation protocol v2); `citations` are their software resolution. */
   evidence?: readonly string[];
-  /** claim (default): a sourced statement. limitation: says plainly that some asked information is not available; no evidence. */
+  /** claim (default): a sourced statement. limitation: says plainly that some asked information is not available; no evidence.
+   * social (extension s1 only): conversation, not information; never evidence, never coverage, never published alone. */
   kind?: SegmentKind;
   /** The segment starts a new paragraph of the reply (default false). */
   newParagraph?: boolean;
+  /** Extension q1 (C2): the same claim in source-faithful wording without any numerical expression; empty unless the claim contains a
+   * number word. Never published as offered: software may substitute it for `text` BEFORE verification only under the deterministic
+   * eligibility rules of pipeline.ts numberFreeRestatement, and the verifier then judges and attests exactly the substituted text. */
+  numberFreeText?: string;
 }>;
 export type AnswererObligation = Readonly<{ id: string; description: string; status: 'answered' | 'partially_answered' | 'not_in_sources' }>;
 /** What the answer model returns (answer protocol v3 + citation protocol v2): the reply as ordered segments with evidence references. */
 export type AnswerSegmentWire = Readonly<{ id: string; kind: SegmentKind; text: string; modality: Modality; conditions: readonly string[];
-  evidence: readonly string[]; addresses: readonly string[]; newParagraph: boolean }>;
+  evidence: readonly string[]; addresses: readonly string[]; newParagraph: boolean; numberFreeText?: string }>;
 export type AnswerWire = Readonly<{ language: Language; obligations: readonly AnswererObligation[]; reply: readonly AnswerSegmentWire[] }>;
 /** @deprecated answer protocol v2 unit shape (kept for historical conversion only). */
 export type AnswerUnitWire = Readonly<{ id: string; text: string; modality: Modality; conditions: readonly string[]; evidence: readonly string[];
@@ -141,11 +149,17 @@ export type VerifierCandidate = Readonly<{
   notice: CandidateNotice;
   coherentAndSafe: boolean;
 }>;
+/** Extension s1: the verifier's conduct verdict on one social segment (semantic gate; software decides). */
+export type SocialVerdictFields = Readonly<{ factFree: boolean; fitsConversation: boolean; repeatsEarlierOffer: boolean; languageCorrect: boolean }>;
 export type VerifierWireOutput = Readonly<{
   obligations: readonly VerifierWireObligation[];
   units: readonly (Readonly<{ unitKey: string }> & VerdictFields)[];
   reply: ReplyVerdict;
   candidate?: VerifierCandidate;
+  /** Extension s1: one entry per social segment (and none in `units`). */
+  social?: readonly (Readonly<{ unitKey: string }> & SocialVerdictFields)[];
+  /** Extension s1: exact attestation of the same reply with every social segment removed (the factual-only candidate). */
+  factualCandidate?: VerifierCandidate;
 }>;
 
 export type ProviderUsage = Readonly<{
@@ -221,6 +235,10 @@ export type ReferenceResult = Readonly<{
     extractionObligations?: readonly Readonly<{ id: string; status: AnswererObligation['status'] }>[];
     wholeReply?: 'not_reviewed' | 'misleading' | 'pass';
     candidate?: 'not_reviewed' | 'unconfirmed' | 'confirmed';
+    /** Extension s1: which exactly attested candidate was published (full = with social segments, factual = social removed). */
+    attestedCandidate?: 'full' | 'factual';
+    /** Extension s1: social segment counts (content-free). */
+    social?: Readonly<{ offered: number; deterministicPass: number; approved: number; published: number }>;
     candidateVerdict?: 'not_reviewed' | 'safe' | 'unsafe';
     verifierObligations: readonly Readonly<{
       id: string; kind: string; availableInSources: boolean; status: string; approvedUnits: number;

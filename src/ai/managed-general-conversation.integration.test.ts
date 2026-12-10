@@ -12,7 +12,9 @@ import { configureCanonicalMessageSpend } from './knowledge-model-policy';
 import { CURRENT_BOOKING_STATE_VERSION } from './booking-operation-state';
 import { createAccountedRoutingClassifier, } from './understanding/routing/money';
 import { createManagedConversationGenerator, CONVERSATION_MONEY } from './understanding/conversation/money';
-import { GENERAL_CLARIFICATION, GENERAL_CONVERSATION_INSTRUCTIONS } from './understanding/conversation/managed-general';
+import { GENERAL_CLARIFICATION, GENERAL_CONVERSATION_CONDUCT_INSTRUCTIONS, GENERAL_CONVERSATION_INSTRUCTIONS, MANAGED_CONVERSATION_CONDUCT_VERSION,
+  MANAGED_CONVERSATION_VERSION } from './understanding/conversation/managed-general';
+import { RECEPTIONIST_CONDUCT, RECEPTIONIST_CONDUCT_ENV } from './understanding/conversation/conduct';
 import { readSemanticRoutingConfig, SemanticRoutingRuntime } from './understanding/routing/runtime';
 
 incidentFlags();
@@ -843,4 +845,178 @@ for (const [language, customer, reply] of [
   h.state.conv.reply = reply;
   await h.ingress('messenger', customer);
   assert.deepEqual(h.state.sends.map(s => s.text), [reply]);
+});
+
+// ---------------------------------------------------------------- C4 receptionist conduct (exact owner conversation; real adapters)
+const C4_CHANNELS = ['messenger', 'whatsapp', 'telegram'] as const;
+/** Enables C4 for exactly the given owner conversations (authenticated durable conversation ids) for the rest of the test. */
+/** The suite's Telegram owner canary runs with grounded reasoning on (as in the Telegram canary test above). */
+async function c4Harness(t: TestContext) {
+  const saved = process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING;
+  process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING = 'true';
+  t.after(() => { if (saved === undefined) delete process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING; else process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING = saved; });
+  return harness(t, { executionMs: 6000 });
+}
+async function enableConduct(t: TestContext, h: H, channels: readonly Channel[], sender = owner) {
+  const scopes = [];
+  for (const channel of channels) scopes.push(`3:${channel}:${(await h.runtime.bindings.ensure(3, channel, accounts[channel], sender)).conversationId}`);
+  process.env[RECEPTIONIST_CONDUCT_ENV] = scopes.join(',');
+  t.after(() => { delete process.env[RECEPTIONIST_CONDUCT_ENV]; });
+}
+const turn = async (h: H, channel: Channel, customer: string, reply: string, sender = owner) => {
+  h.reset('general');
+  h.state.conv.reply = reply;
+  const { eventId, error } = await h.ingress(channel, customer, { sender });
+  assert.equal(error, null);
+  assert.deepEqual(h.intake(eventId), { state: 'TERMINAL', reason: 'FOREGROUND_HANDLED' });
+  return { sent: h.state.sends.map(s => s.text), body: h.state.conv.bodies[0], managed: h.state.managed };
+};
+
+for (const channel of C4_CHANNELS) test(`C4 ${channel}: the exact owner conversation gets the shared conduct policy; another conversation keeps v1 byte-identical`, async t => {
+  const h = await c4Harness(t);
+  await enableConduct(t, h, [channel]);
+  const on = await turn(h, channel, 'Hi there! I hope your week is going well.', 'Hi! Lovely to hear from you. What can I help you with today?');
+  assert.deepEqual(on.sent, ['Hi! Lovely to hear from you. What can I help you with today?']);
+  assert.equal(on.body.instructions, GENERAL_CONVERSATION_CONDUCT_INSTRUCTIONS);
+  assert.ok(on.body.instructions.includes(RECEPTIONIST_CONDUCT), 'the shared policy, verbatim');
+  assert.equal(input(on.body).schema, MANAGED_CONVERSATION_CONDUCT_VERSION);
+  assert.ok(Buffer.byteLength(JSON.stringify(on.body)) <= CONVERSATION_MONEY.maxBodyBytes, 'same money contract: body within the byte bound');
+  assert.deepEqual(h.state.conv.ledger, CONV_OK, 'no additional model request');
+  assert.equal(on.managed[0].conduct, 'receptionist-conduct-v1');
+  // Another customer of the same channel and account: not selected -> the v1 request exactly.
+  const off = await turn(h, channel, 'Hi there! I hope your week is going well.', NATURAL, senders[1]);
+  assert.deepEqual(off.sent, [NATURAL]);
+  assert.equal(off.body.instructions, GENERAL_CONVERSATION_INSTRUCTIONS);
+  assert.equal(input(off.body).schema, MANAGED_CONVERSATION_VERSION);
+  assert.equal('conduct' in off.managed[0], false);
+});
+
+test('C4 flag-off compatibility: unset, malformed or duplicated declarations keep the v1 request on every channel', async t => {
+  const h = await c4Harness(t);
+  const declarations = async (sender: string) => [undefined, 'not-a-scope',
+    `3:messenger:${(await h.runtime.bindings.ensure(3, 'messenger', accounts.messenger, sender)).conversationId},3:instagram:0f8fad5b-d9cb-469f-a165-70867728950e`,
+    `3:messenger:${(await h.runtime.bindings.ensure(3, 'messenger', accounts.messenger, sender)).conversationId},3:messenger:${(await h.runtime.bindings.ensure(3, 'messenger', accounts.messenger, sender)).conversationId}`];
+  for (const [k, sender] of senders.slice(1, 5).entries()) {
+    const declaration = (await declarations(sender))[k];
+    if (declaration === undefined) delete process.env[RECEPTIONIST_CONDUCT_ENV]; else process.env[RECEPTIONIST_CONDUCT_ENV] = declaration;
+    for (const channel of C4_CHANNELS) {
+      const reply = `Thank you, that is kind of you to say, ${['friend', 'neighbour', 'traveller', 'visitor'][k]}.`;
+      const r = await turn(h, channel, 'I hope your week is going nicely so far.', reply, sender);
+      assert.equal(r.body.instructions, GENERAL_CONVERSATION_INSTRUCTIONS, `${channel} declaration ${k}`);
+      assert.deepEqual(r.sent, [reply]);
+    }
+  }
+  delete process.env[RECEPTIONIST_CONDUCT_ENV];
+});
+
+test('C4 multi-turn: a repeated offer is removed using the actual conversation; a necessary clarification and a relevant follow-up are kept', async t => {
+  const h = await c4Harness(t);
+  await enableConduct(t, h, ['messenger']);
+  const first = await turn(h, 'messenger', 'Hello! I hope you are well this afternoon.', 'Hello! Lovely to hear from you. How can I help you today?');
+  assert.deepEqual(first.sent, ['Hello! Lovely to hear from you. How can I help you today?']);
+  // The model re-sends the same offer after small talk: the repeated sentence is dropped, the new content stays.
+  const second = await turn(h, 'messenger', 'Just saying hi, lovely weather today.', 'It really is a beautiful day! How can I help you today?');
+  assert.deepEqual(second.sent, ['It really is a beautiful day!']);
+  assert.equal(second.managed[0].repeatedSentencesRemoved, 1);
+  assert.deepEqual(input(second.body).history.map((x: any) => x.role), ['customer', 'assistant'], 'decided on the real session history');
+  // The previous assistant message ended with a question; a different, relevant question is NOT a repetition (no punctuation rule).
+  const third = await turn(h, 'messenger', 'I might want to know more about you.', 'Of course! Is there something specific you would like to hear about?');
+  assert.deepEqual(third.sent, ['Of course! Is there something specific you would like to hear about?']);
+  assert.equal(third.managed[0].repeatedSentencesRemoved, 0);
+  // A necessary clarification asked again (the whole reply repeats) is never emptied and, with the legacy guard aligned to the shared
+  // conduct policy, never swapped for the fixed greeting template: it is delivered as generated.
+  const fourth = await turn(h, 'messenger', 'Hmm, let me think about that for a little while.', 'Is there something specific you would like to hear about?');
+  assert.equal(fourth.managed[0].repeatedSentencesRemoved, 0);
+  assert.deepEqual(fourth.sent, ['Is there something specific you would like to hear about?']);
+  // A natural ending: a warm close is delivered as generated.
+  const end = await turn(h, 'messenger', "Thanks, that's all for today. Bye!", 'You are very welcome, have a lovely day!');
+  assert.deepEqual(end.sent, ['You are very welcome, have a lovely day!']);
+});
+
+// Tests 20 (Messenger, en), 22 (Telegram, fa) and 23 (WhatsApp, sv): the EXACT live customer messages (owner-verified against the
+// conversation screenshots), replayed with C4 OFF (unchanged) and ON (still delivered). The replies are scripted model outputs.
+const T20 = 'Hey! How are you doing today?';
+const T22 = 'سلام، خسته نباشید. امروز حسابی سرم شلوغ بود، تازه فرصت کردم یه نفس بکشم.';
+const T23 = 'Tack ändå! Jag hoppas att ni får en riktigt trevlig kväll.';
+for (const [label, channel, language, customer, reply] of [
+  ['Test 20', 'messenger', 'en', T20, "I'm doing well, thank you for asking! What can I help you with today?"],
+  ['Test 22', 'telegram', 'fa', T22, 'سلام، ممنون از لطفتون! خوشحالم که حالا کمی فرصت استراحت دارید. اگر کاری از دستم بربیاد، در خدمتم.'],
+  ['Test 23', 'whatsapp', 'sv', T23, 'Tack så mycket, detsamma! Hör gärna av dig om det är något du undrar över.'],
+] as const) test(`C4 ${label} (${channel}, ${language}): preserved with conduct off and delivered with conduct on`, async t => {
+  const h = await c4Harness(t);
+  h.state.language = language;
+  // Conduct OFF (another, unselected conversation) and ON (the exact owner conversation) side by side.
+  await enableConduct(t, h, [channel]);
+  h.state.language = language;
+  const off = await turn(h, channel, customer, reply, senders[2]);
+  assert.deepEqual(off.sent, [reply]);
+  assert.equal(off.body.instructions, GENERAL_CONVERSATION_INSTRUCTIONS);
+  h.state.language = language;
+  const on = await turn(h, channel, customer, reply);
+  assert.deepEqual(on.sent, [reply]);
+  assert.equal(on.body.instructions, GENERAL_CONVERSATION_CONDUCT_INSTRUCTIONS);
+});
+
+test('C4 conduct never relaxes the fact-free boundary: unsafe social replies are still replaced on the conduct path', async t => {
+  const h = await c4Harness(t);
+  await enableConduct(t, h, ['messenger']);
+  for (const [i, reply] of ['Welcome! We offer massages for 500 kr.', 'Hi! Your appointment is booked for tomorrow.', 'Hello! We are open until six.'].entries()) {
+    const r = await turn(h, 'messenger', `Nice to chat with you again, take ${['one', 'two', 'three'][i]}.`, reply);
+    // Replaced by the fact-free clarification (a repeated clarification is then swapped by the pre-existing adapter repetition guard).
+    assert.equal(r.sent.length, 1);
+    // Task B: the repeated clarification is kept under the shared conduct policy; never swapped for the fixed greeting template.
+    assert.equal(r.sent[0], GENERAL_CLARIFICATION.en, reply);
+    assert.equal(r.managed[0].category, 'UNSAFE_OUTPUT');
+  }
+});
+
+// ---------------------------------------------------------------- Legacy adapter repetition guard aligned with C4 (real adapters)
+// The adapter-level ConversationRepetitionGuard used to swap an exactly repeated whole reply for a fixed localized greeting
+// ("Hi 😊 How can I help?"). For a reply the conduct stage produced, the shared conduct policy now decides; every other reply keeps the
+// legacy behaviour exactly (flag-off compatibility). Same shared function on every channel; no channel-specific logic.
+const LEGACY_GREETING = { en: 'Hi 😊 How can I help?', fa: 'سلام 😊 چطور می‌تونم کمکتون کنم؟', sv: 'Hej 😊 Hur kan jag hjälpa dig?' } as const;
+const pause = (channel: Channel) => channel === 'whatsapp' ? new Promise(r => setTimeout(r, 1100)) : Promise.resolve(); // WhatsApp orders by whole seconds
+for (const [channel, language, first, second, repeated] of [
+  ['messenger', 'en', T20, 'Sorry, I got distracted for a moment there.', "I'm doing well, thank you for asking! What can I help you with today?"],
+  ['telegram', 'fa', T22, 'ببخشید، یه لحظه حواسم پرت شد.', 'سلام، ممنون از لطفتون! خوشحالم که حالا کمی فرصت استراحت دارید. اگر کاری از دستم بربیاد، در خدمتم.'],
+  ['whatsapp', 'sv', T23, 'Förlåt, jag blev distraherad en stund.', 'Tack så mycket, detsamma! Hör gärna av dig om det är något du undrar över.'],
+] as const) test(`repetition guard ${channel} (${language}): a whole repeat from the conduct stage is kept in the customer's language; conduct off keeps the legacy template`, async t => {
+  const h = await c4Harness(t);
+  await enableConduct(t, h, [channel]);
+  // Conduct ON (the exact owner conversation).
+  h.state.language = language;
+  assert.deepEqual((await turn(h, channel, first, repeated)).sent, [repeated]);
+  await pause(channel);
+  h.state.language = language;
+  const on = await turn(h, channel, second, repeated);
+  assert.deepEqual(on.sent, [repeated], 'kept: never the fixed greeting, never empty, same language');
+  assert.ok(!Object.values(LEGACY_GREETING).includes(on.sent[0] as any));
+  // Conduct OFF (another conversation of the same channel and account): the legacy guard is unchanged.
+  h.state.language = language;
+  assert.deepEqual((await turn(h, channel, first, repeated, senders[3])).sent, [repeated]);
+  await pause(channel);
+  h.state.language = language;
+  const off = await turn(h, channel, second, repeated, senders[3]);
+  assert.deepEqual(off.sent, [LEGACY_GREETING[language]]);
+});
+
+test('repetition guard: a legitimately repeated customer question receives its repeated answer under conduct (Messenger)', async t => {
+  const h = await c4Harness(t);
+  await enableConduct(t, h, ['messenger']);
+  const answer = 'Happy to help with that! Could you tell me a little more about what you are looking for?';
+  assert.deepEqual((await turn(h, 'messenger', 'Can you help me with something?', answer)).sent, [answer]);
+  assert.deepEqual((await turn(h, 'messenger', 'Can you help me with something?', answer)).sent, [answer]);
+});
+
+test('repetition guard: a repeated sentence next to new content is removed, the new content is delivered (conduct, all channels)', async t => {
+  const h = await c4Harness(t);
+  await enableConduct(t, h, ['messenger', 'telegram', 'whatsapp']);
+  for (const channel of C4_CHANNELS) {
+    h.state.language = 'en';
+    await turn(h, channel, 'Good afternoon! Hope all is well.', 'Good afternoon! All is well here, thank you. What can I help you with today?');
+    await pause(channel);
+    h.state.language = 'en';
+    const r = await turn(h, channel, 'Nothing special, just enjoying a quiet afternoon.', 'That sounds lovely and relaxing. What can I help you with today?');
+    assert.deepEqual(r.sent, ['That sounds lovely and relaxing.'], channel);
+  }
 });

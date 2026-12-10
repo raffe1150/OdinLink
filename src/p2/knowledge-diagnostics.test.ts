@@ -149,3 +149,19 @@ test('trace: diagnostics never throw into the caller', t => {
     assert.doesNotThrow(() => emitDurableExecutionSummary({ turn: turn('x'), providerWork: new Set() }));
   } finally { mock.mock.restore(); }
 });
+
+test('Reference summary: reason diagnostics are fixed-vocabulary enums only; unknown keys and values are dropped', () => {
+  const base = { publication: 'fallback', text: 'x', publishedUnitIds: [], limitationObligationIds: [], citedSources: [], metrics: { totalMs: 1, stages: [] },
+    trace: { answererObligations: 0, extractionObligations: [], wholeReply: 'pass', candidate: 'unconfirmed', candidateVerdict: 'safe', verifierObligations: [], units: [] } } as any;
+  const s = referenceResultSummary({ ...base, reasons: [
+    { code: 'NUMBER_NOT_IN_CITATION', stage: 'deterministic', fatal: false, detail: 'number:25', diagnostic: { numberForm: 'word', numberLocation: 'not_in_corpus', secret: 'PRIVATE' } },
+    { code: 'VERIFIER_CANDIDATE_UNCONFIRMED', stage: 'publication', fatal: true, diagnostic: { candidateMismatch: 'PRIVATE TEXT' } },
+    { code: 'NUMBER_NOT_IN_CITATION', stage: 'deterministic', fatal: false, diagnostic: { numberForm: 'digit' } },
+  ] });
+  assert.deepEqual(s.reasons, [
+    { code: 'NUMBER_NOT_IN_CITATION', stage: 'deterministic', fatal: false, diagnostic: { numberForm: 'word', numberLocation: 'not_in_corpus' } },
+    { code: 'VERIFIER_CANDIDATE_UNCONFIRMED', stage: 'publication', fatal: true },
+    { code: 'NUMBER_NOT_IN_CITATION', stage: 'deterministic', fatal: false, diagnostic: { numberForm: 'digit' } },
+  ]);
+  assert.ok(!JSON.stringify(s).includes('PRIVATE') && !JSON.stringify(s).includes('25'));
+});

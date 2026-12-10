@@ -6,11 +6,13 @@ import { unitHash, draftHash } from '../pipeline';
 import { DOCUMENTARY_VERIFIER_SCHEMA_NAME } from '../contracts';
 import { pinCorpus } from '../corpus';
 import { requestSha256 } from '../wire';
-import type { AnswerOutput, AnswerUnit, ProviderRequest, ProviderResult, ReferenceProvider, SourceRecord, VerifierCandidate, VerifierOutput } from '../types';
+import type { AnswerOutput, AnswerUnit, ProviderRequest, ProviderResult, ReferenceProvider, SocialVerdictFields, SourceRecord, VerifierCandidate, VerifierOutput } from '../types';
 
 /** A sent unit as a scripted verifier sees it: `id` is the answer unit id (resolved by the TEST harness), `key` the protocol key. */
 export type SentUnit = AnswerUnit & { key: string; paragraph?: number };
-type ScriptedVerdicts = VerifierOutput & { candidate?: VerifierCandidate };
+type ScriptedVerdicts = VerifierOutput & { candidate?: VerifierCandidate; factualCandidate?: VerifierCandidate;
+  /** Extension s1: social verdicts written against answer unit ids. */
+  social?: readonly ({ unitId: string } & SocialVerdictFields)[] };
 export type Script = Readonly<{
   answer: AnswerOutput | string | ((request: ProviderRequest) => Promise<ProviderResult>);
   /** Scripted verdicts written against answer unit ids (internal shape). The harness converts them to protocol v2 unit keys.
@@ -59,13 +61,17 @@ export function answerToWire(answer: AnswerOutput, request: ProviderRequest) {
   return { language: answer.language, obligations: answer.obligations,
     reply: answer.units.map(({ citations, evidence, kind, newParagraph: _p, ...u }, i) => ({ id: u.id, kind: kind ?? 'claim', text: u.text,
       modality: u.modality, conditions: u.conditions,
-      evidence: evidence ? [...evidence] : citations.flatMap(c => refsForQuote(request, c.quote)), addresses: u.addresses, newParagraph: flags[i] })) };
+      evidence: evidence ? [...evidence] : citations.flatMap(c => refsForQuote(request, c.quote)), addresses: u.addresses, newParagraph: flags[i],
+      // Extension q1 requests (schema name ends with _q1) carry the number-free wording of every segment ("" when none).
+      ...(/_q1$/u.test(request.schemaName) ? { numberFreeText: u.numberFreeText ?? '' } : {}) })) };
 }
 
 /** Recovers the segments the pipeline sent (by parsing the verifier input it built) and, for tests only, their answer unit ids. */
 export function sentUnits(request: ProviderRequest, answer?: AnswerOutput): SentUnit[] {
   const line = request.input.split('\n\n').find(part => part.startsWith('Reply segments to verify'))!;
-  const byContent = new Map((answer?.units ?? []).map(u => [content({ text: u.text, kind: u.kind ?? 'claim' }), u.id]));
+  // A unit sent in its number-free wording (extension q1) is recognised by that wording too.
+  const byContent = new Map((answer?.units ?? []).flatMap(u => [[content({ text: u.text, kind: u.kind ?? 'claim' }), u.id],
+    ...(u.numberFreeText ? [[content({ text: u.numberFreeText, kind: u.kind ?? 'claim' }), u.id]] : [])] as [string, string][]));
   return JSON.parse(line.slice(line.indexOf(': [') + 2)).map((u: any) => ({ id: byContent.get(content(u)) ?? u.unitKey, key: u.unitKey,
     text: u.text, kind: u.kind, modality: u.modality ?? 'descriptive', conditions: [], citations: [], evidence: u.evidence.map((e: any) => e.ref),
     addresses: [], paragraph: u.paragraph }));
@@ -80,7 +86,10 @@ export function toWire(out: ScriptedVerdicts, sent: readonly SentUnit[], request
       conflictingEvidence: request ? conflictingQuotes.flatMap(q => refsForQuote(request, q.quote)) : [] })),
     units: out.units.map(({ unitId, ...v }: any) => { const { unitHash: _h, ...rest } = v; return { unitKey: key(unitId), ...rest }; }),
     reply: { misleadingAsWhole: !!out.reply?.misleadingAsWhole },
-    ...(request?.schemaName === DOCUMENTARY_VERIFIER_SCHEMA_NAME && out.candidate ? { candidate: out.candidate } : {}),
+    ...(request?.schemaName.startsWith(DOCUMENTARY_VERIFIER_SCHEMA_NAME) && out.candidate ? { candidate: out.candidate } : {}),
+    ...(request?.schemaName.startsWith(DOCUMENTARY_VERIFIER_SCHEMA_NAME + '_s1') ? {
+      social: (out.social ?? []).map(({ unitId, ...v }) => ({ unitKey: key(unitId), ...v })),
+      factualCandidate: out.factualCandidate ?? out.candidate } : {}),
   };
 }
 

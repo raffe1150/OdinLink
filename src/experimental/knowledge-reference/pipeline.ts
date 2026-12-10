@@ -31,13 +31,16 @@
  * Not imported by server.ts, channels, webhooks or the durable worker. No network code. No timers beyond per-call aborts.
  */
 import { pinCorpus, type PinnedCorpus, type RevalidateSources } from './corpus';
-import { ANSWER_SCHEMA, ANSWER_SCHEMA_NAME, VERIFIER_SCHEMA, VERIFIER_SCHEMA_NAME, DOCUMENTARY_VERIFIER_SCHEMA, DOCUMENTARY_VERIFIER_SCHEMA_NAME, parseAnswer, parseVerifier } from './contracts';
+import { ANSWER_SCHEMA, ANSWER_SCHEMA_NAME, VERIFIER_SCHEMA, VERIFIER_SCHEMA_NAME, DOCUMENTARY_VERIFIER_SCHEMA, DOCUMENTARY_VERIFIER_SCHEMA_NAME, parseAnswer, parseVerifier,
+  SOCIAL_VERIFIER_SCHEMA, SOCIAL_VERIFIER_SCHEMA_NAME, answerContract, type ProtocolExtension } from './contracts';
+import { socialSegmentRejection, type SocialRejection } from '../../ai/understanding/conversation/conduct';
 import { FALLBACK, NOT_IN_SOURCES, REMAINING, VERIFICATION_REMAINING } from './localization';
-import { ANSWER_INSTRUCTIONS, VERIFIER_INSTRUCTIONS, DOCUMENTARY_ANSWER_INSTRUCTIONS, DOCUMENTARY_VERIFIER_INSTRUCTIONS, answerInput, verifierInput } from './prompts';
+import { ANSWER_INSTRUCTIONS, VERIFIER_INSTRUCTIONS, DOCUMENTARY_ANSWER_INSTRUCTIONS, DOCUMENTARY_VERIFIER_INSTRUCTIONS, SOCIAL_ANSWER_INSTRUCTIONS,
+  SOCIAL_VERIFIER_INSTRUCTIONS, QUANTITY_ANSWER_INSTRUCTIONS, QUANTITY_VERIFIER_INSTRUCTIONS, answerInput, verifierInput } from './prompts';
 import { bindVerdicts, buildManifest, manifestIntact } from './manifest';
 import { assembleReply, assembleSubset, coupleSegments } from './reply';
 import { evidenceMapMatches, resolveEvidence } from './evidence';
-import { reason, type Reason, type ReasonCode } from './reasons';
+import { reason, type Reason, type ReasonCode, type ReasonDiagnostic } from './reasons';
 import { disclosesProtected, REDACTION } from './secrets';
 import {
   ALL_LANGUAGES, MIN_QUOTE_CHARS, languagePlausible, normalizeText, numbersIn, quoteOccursIn, sha256,
@@ -51,6 +54,12 @@ import {
 export type ReferenceOptions = Readonly<{
   provider: ReferenceProvider;
   documentaryReliability?: boolean;
+  /** C4 receptionist conduct, protocol extension s1 (social segments). Effective only with documentaryReliability and without
+   * mixedAuthority; the host selects it per exact owner conversation. Absent/false: requests and decisions exactly as before. */
+  socialConduct?: boolean;
+  /** C2 revision 2, protocol extension q1 (number-free restatement). Effective only with documentaryReliability and without
+   * mixedAuthority; the host selects it per exact owner conversation. Absent/false: requests and decisions exactly as before. */
+  numberFreeRestatement?: boolean;
   /** Host check of current source revisions immediately before publication. */
   revalidate: RevalidateSources;
   now?: () => number;
@@ -183,6 +192,121 @@ export function checkLimitation(unit: AnswerUnit, language: Language, customerNu
   return undefined;
 }
 
+/** Content-free attribution of a NUMBER_NOT_IN_CITATION rejection: digit vs number word, and whether the quantity is stated in another
+ * pinned passage (citation alignment) or nowhere in the pinned corpus. Diagnosis only; the rejection itself is unchanged. */
+export function numberRejectionDiagnostic(unit: AnswerUnit, corpus: PinnedCorpus, detail: string | undefined): ReasonDiagnostic {
+  const n = Number(/^number:(.+)$/u.exec(detail ?? '')?.[1]);
+  if (!Number.isFinite(n)) return {};
+  const digits = new Set([...normalizeText([unit.text, ...unit.conditions].join(' ')).matchAll(/\d+(?:[.,]\d+)?/gu)].map(m => Number(m[0].replace(',', '.'))));
+  const cited = new Set(unit.citations.map(c => normalizeText(c.quote)));
+  const elsewhere = corpus.evidence.passages.some(p => !cited.has(normalizeText(p.text)) && numbersIn(p.text, ALL_LANGUAGES, true).has(n));
+  return { numberForm: digits.has(n) ? 'digit' : 'word', numberLocation: elsewhere ? 'other_passage' : 'not_in_corpus' };
+}
+
+/** Extension q1: why a number-free restatement may not stand in for a claim (fixed vocabulary; ReasonDiagnostic.restatement). */
+export const RESTATEMENT_REFUSALS = ['absent', 'digit', 'condition', 'cited_quantity', 'other_passage_quantity', 'supported_number',
+  'contains_number', 'counted_noun', 'divergent', 'other_check'] as const;
+export type RestatementRefusal = typeof RESTATEMENT_REFUSALS[number];
+/** Lexical bound of a restatement: the share of the original's non-number words it keeps, and how many new words it may add. */
+export const RESTATEMENT_LIMITS = Object.freeze({ retained: 0.8, addedMin: 2, addedShare: 0.15 });
+/** Does `text` state the value `n` AS A QUANTITY: a digit or quantity word immediately followed by a word ("10 minuter", "fem minuter",
+ * "Aurora 7 och" counts too: conservative)? A bare or enumerating number ("2", "2. Hitta till studion") is a label, not a quantity. */
+function statesQuantity(text: string, n: number): boolean {
+  const parts = normalizeText(text).match(/[\p{L}\p{M}\p{N}\u200C-]+|[^\s\p{L}\p{M}\p{N}]+/gu) ?? [];
+  return parts.some((part, i) => numbersIn(part, ALL_LANGUAGES, false, true).has(n) && /^\p{L}/u.test(parts[i + 1] ?? ''));
+}
+const wordTokens = (text: string) => normalizeText(text).toLowerCase().split(/[^\p{L}\p{M}\p{N}\u200C-]+/u).filter(Boolean);
+/**
+ * Extension q1 (C2 revision 2): may the answerer's number-free wording stand in for a claim rejected ONLY because a number WORD is not in
+ * its cited evidence? Every rule is deterministic; no model judgment clears or classifies a number:
+ *  - digit: the claim states a digit (digits, prices, dates, times and durations in digits are never restated);
+ *  - condition: a declared condition states a number (a threshold or booking condition is material);
+ *  - cited_quantity: the cited evidence states a quantity (the number may express it: dropping it could weaken the source);
+ *  - other_passage_quantity: another pinned passage states the same value as a quantity (a real fact cited from the wrong passage);
+ *  - supported_number: the text also states a number the customer supplied (it would be removed with the rest);
+ *  - contains_number: the restatement itself states any digit or quantity word in ANY supported language;
+ *  - counted_noun: the word a number word counts (the next word: "ten MINUTES") is missing from the restatement (a dropped quantity);
+ *  - divergent: the restatement keeps less than 80% of the original's other words or adds more than a few (a rewrite, not a rewording);
+ *  - other_check: the restated claim fails any other deterministic unit check (citations, language, conditions).
+ * The returned unit is the original with `text` replaced: same id, modality, conditions and evidence. The verifier receives exactly this
+ * text in the manifest and judges entailment, modality and conditions of it; the published text is exactly the attested candidate.
+ */
+export function numberFreeRestatement(unit: AnswerUnit, check: UnitCheck, corpus: PinnedCorpus, language: Language,
+  customerNumbers: ReadonlySet<number>): Readonly<{ unit?: AnswerUnit; refusal?: RestatementRefusal }> {
+  const restated = (unit.numberFreeText ?? '').replace(/\s+/gu, ' ').trim();
+  if (!restated) return { refusal: 'absent' };
+  if ((unit.kind ?? 'claim') !== 'claim' || check.code !== 'NUMBER_NOT_IN_CITATION') return { refusal: 'other_check' };
+  if (/\d/u.test(normalizeText([unit.text, ...unit.conditions].join(' ')))) return { refusal: 'digit' };
+  if (unit.conditions.some(c => numbersIn(c, ALL_LANGUAGES).size)) return { refusal: 'condition' };
+  if (numbersIn(unit.citations.map(c => c.quote).join(' \n '), ALL_LANGUAGES, false, true).size) return { refusal: 'cited_quantity' };
+  // The unsupported value is stated as a quantity in ANOTHER pinned passage ("cirka 10 minuter"): the number word may express a real
+  // source fact cited from the wrong passage, so it is never reworded away ("ten minutes" -> "a few minutes"). Labels do not count.
+  const value = Number(/^number:(.+)$/u.exec(check.detail ?? '')?.[1]);
+  const cited = new Set(unit.citations.map(c => normalizeText(c.quote)));
+  if (!Number.isFinite(value) || corpus.evidence.passages.some(p => !cited.has(normalizeText(p.text)) && statesQuantity(p.text, value)))
+    return { refusal: 'other_passage_quantity' };
+  if ([...numbersIn(unit.text, [language], false, true)].some(n => customerNumbers.has(n))) return { refusal: 'supported_number' };
+  if (/\d/u.test(normalizeText(restated)) || numbersIn(restated, ALL_LANGUAGES, false, true).size) return { refusal: 'contains_number' };
+  const isNumber = (t: string) => numbersIn(t, ALL_LANGUAGES).size > 0;
+  const original = wordTokens(unit.text), kept = new Set(wordTokens(restated));
+  for (const [i, t] of original.entries())
+    if (numbersIn(t, [language], false, true).size && original[i + 1] && !isNumber(original[i + 1]) && !kept.has(original[i + 1])) return { refusal: 'counted_noun' };
+  const others = new Set(original.filter(t => !isNumber(t)));
+  const retained = [...others].filter(t => kept.has(t)).length / Math.max(1, others.size);
+  const added = [...kept].filter(t => !others.has(t)).length;
+  if (retained < RESTATEMENT_LIMITS.retained || added > Math.max(RESTATEMENT_LIMITS.addedMin, Math.ceil(others.size * RESTATEMENT_LIMITS.addedShare)))
+    return { refusal: 'divergent' };
+  const substituted: AnswerUnit = Object.freeze({ ...unit, text: restated });
+  return checkUnit(substituted, corpus, language, customerNumbers) ? { refusal: 'other_check' } : { unit: substituted };
+}
+
+/** First difference between the verifier's candidate attestation and software's selection (content-free). */
+export function candidateMismatch(attestation: Readonly<{ unitKeys: readonly string[]; notice: string; coherentAndSafe: boolean }> | undefined,
+  expected: readonly string[], notice: string): NonNullable<ReasonDiagnostic['candidateMismatch']> {
+  if (!attestation?.coherentAndSafe) return 'coherence';
+  const keys = attestation.unitKeys;
+  const same = keys.length === expected.length && keys.every((k, i) => k === expected[i]);
+  if (!same) {
+    const a = new Set(keys), e = new Set(expected);
+    if (a.size === e.size && [...e].every(k => a.has(k))) return 'keys_order';
+    if ([...e].every(k => a.has(k))) return 'keys_superset';
+    if ([...a].every(k => e.has(k))) return 'keys_subset';
+    return 'keys_other';
+  }
+  return 'notice';
+}
+
+/**
+ * Extension s1: deterministic checks for the social segments of one reply (positions need the whole reply). A social segment must have
+ * the inert shape (no evidence, citations, conditions or obligations; descriptive), stand FIRST (opening) or LAST (closing) around at
+ * least one non-social segment, at most one of each, disclose nothing protected, be in the response language, state no quantity the
+ * customer did not supply, and pass the shared fact-free conduct gate (conduct.ts). Whether it is fact-free IN MEANING, fits the
+ * conversation and avoids repeating an offer is the verifier's binding semantic verdict.
+ */
+export function socialRejections(units: readonly AnswerUnit[], language: Language, history: ReferenceInput['history'],
+  customerNumbers: ReadonlySet<number>, protectedTokens: readonly string[]): Map<string, SocialRejection> {
+  const out = new Map<string, SocialRejection>();
+  const isSocial = (u: AnswerUnit) => u.kind === 'social';
+  const first = units.findIndex(u => !isSocial(u));
+  const last = units.length - 1 - [...units].reverse().findIndex(u => !isSocial(u));
+  const openings = first < 0 ? [] : units.slice(0, first).map(u => u.id);
+  const closings = first < 0 ? [] : units.slice(last + 1).map(u => u.id);
+  const turns = history.map(t => ({ role: t.role, text: t.content }));
+  for (const [index, u] of units.entries()) {
+    if (!isSocial(u)) continue;
+    const opening = index < first, closing = first >= 0 && index > last;
+    const rejection: SocialRejection | null =
+      (u.evidence ?? []).length || u.citations.length || u.conditions.length || u.addresses.length || u.modality !== 'descriptive' ? 'shape'
+      : first < 0 || (!opening && !closing) || (opening && openings.length > 1) || (closing && closings.length > 1) ? 'position'
+      : disclosesProtected(u.text, protectedTokens) ? 'secret'
+      : !languagePlausible(u.text, language) ? 'language'
+      : [...numbersIn(u.text, [language], false, true)].some(n => !customerNumbers.has(n)) ? 'quantity'
+      : socialSegmentRejection(u.text, language, turns);
+    if (rejection) out.set(u.id, rejection);
+  }
+  return out;
+}
+
 /** Numbers the customer supplied in the latest message or earlier customer turns (never assistant turns). */
 export const customerSuppliedNumbers = (question: string, history: ReferenceInput['history'], language: Language): Set<number> =>
   numbersIn([question, ...history.filter(t => t.role === 'user').map(t => t.content)].join(' '), [language]);
@@ -223,6 +347,13 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const metrics: StageMetrics[] = [];
   const language: Language = isLanguage(input?.language) ? input.language : 'en';
   const documentary = options.documentaryReliability === true && !options.mixedAuthority;
+  const social = documentary && options.socialConduct === true;
+  const quantity = documentary && options.numberFreeRestatement === true;
+  const extensions: ProtocolExtension[] = [...(social ? ['s1' as const] : []), ...(quantity ? ['q1' as const] : [])];
+  const answerSchema = answerContract(extensions);
+  let restatedUnits = 0;
+  let attestedCandidate: Trace['attestedCandidate'];
+  const socialCounts = { offered: 0, deterministicPass: 0, approved: 0, published: 0 };
   type Trace = ReferenceResult['trace'];
   const unitTrace = new Map<string, Trace['units'][number] & { verifier?: string; approved: boolean }>();
   let extractionObligations: NonNullable<Trace['extractionObligations']> = [];
@@ -253,7 +384,8 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       reasons: Object.freeze([...reasons]),
       metrics: Object.freeze({ totalMs: now() - started, stages: Object.freeze([...metrics]),
         ...(costs.length && costs.every(c => c !== undefined) ? { costUsd: costs.reduce((a, c) => a + c!, 0) } : {}) }),
-      trace: Object.freeze({ answererObligations, extractionObligations, wholeReply, candidate, candidateVerdict, verifierObligations: verifierTrace, units: Object.freeze([...unitTrace.values()]) }),
+      trace: Object.freeze({ answererObligations, extractionObligations, wholeReply, candidate, candidateVerdict, verifierObligations: verifierTrace, units: Object.freeze([...unitTrace.values()]),
+        ...(social ? { social: Object.freeze({ ...socialCounts }), ...(attestedCandidate ? { attestedCandidate } : {}) } : {}) }),
       ...(options.captureEvidence ? { evidence: Object.freeze(redactDeep(evidence, protectedTokens)) } : {}),
     });
     if (publication !== 'fallback') options.mixedAuthority?.review(finished,evidence);
@@ -281,13 +413,14 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
 
   options.timing?.observe({ stage: 'answer', phase: 'corpus_prepared', durationMs: now() - started });
   // ---- Call 1: grounded answer ----
-  const answerCall = await call('answer', { role: 'answer', instructions: options.mixedAuthority ? ANSWER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : documentary ? ANSWER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_ANSWER_INSTRUCTIONS : ANSWER_INSTRUCTIONS,
-    input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }) + scopedInput, schemaName: ANSWER_SCHEMA_NAME, schema: ANSWER_SCHEMA,
+  const answerCall = await call('answer', { role: 'answer', instructions: options.mixedAuthority ? ANSWER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : documentary ? ANSWER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_ANSWER_INSTRUCTIONS + (social ? '\n\n' + SOCIAL_ANSWER_INSTRUCTIONS : '') + (quantity ? '\n\n' + QUANTITY_ANSWER_INSTRUCTIONS : '') : ANSWER_INSTRUCTIONS,
+    input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }) + scopedInput,
+    schemaName: answerSchema.name, schema: answerSchema.schema,
     maxOutputTokens: REFERENCE_MAX_OUTPUT.answer }, options, metrics);
   // Explicit narrowing: the repository tsconfig is not strict, where `!x.ok` does not narrow the union.
   if (answerCall.ok === false) return fail((answerCall as Extract<CallOutcome, { ok: false }>).code, 'answer');
   const verificationPreparationStarted = now();
-  const answerWire = parseAnswer(answerCall.result.text);
+  const answerWire = parseAnswer(answerCall.result.text, social, quantity);
   if (!answerWire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('ANSWER_MALFORMED', 'answer'); }
   answererObligations = answerWire.obligations.length;
   extractionObligations = answerWire.obligations.map(({ id, status }) => ({ id, status }));
@@ -303,7 +436,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const unresolved = new Map<string, { code: ReasonCode; detail: string }>();
   // Answer protocol v3: the reply's segments ARE the units; the authored reply is assembled from them by software.
   // Coupled claims (reply.ts): adjacent same-paragraph claims citing a common passage are verified as ONE segment.
-  const validBinding = (u: { addresses?: readonly string[] }) => !documentary ||
+  const validBinding = (u: { addresses?: readonly string[]; kind?: string }) => !documentary || u.kind === 'social' ||
     !!u.addresses?.length && new Set(u.addresses).size === u.addresses.length && u.addresses.every(id => obligationIds.has(id));
   const canonicalReply = documentary ? answerWire.reply.map(u => validBinding(u) ? u : { ...u, addresses: [] }) : answerWire.reply;
   const coupled = coupleSegments(canonicalReply, documentary);
@@ -321,15 +454,40 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const passing: AnswerUnit[] = [];
   let deterministicFailures = 0;
   const customerNumbers = customerSuppliedNumbers(question, input.history, language);
+  const socialRejected = social ? socialRejections(answer.units, language, input.history, customerNumbers, corpus.protectedTokens) : new Map<string, SocialRejection>();
   for (const unit of answer.units) {
+    if (unit.kind === 'social') {
+      // Extension s1: a social segment never counts as a deterministic failure of the grounded answer; a rejected one is simply not sent.
+      socialCounts.offered++;
+      const rejection = socialRejected.get(unit.id);
+      unitTrace.set(unit.id, { id: unit.id, modality: unit.modality, deterministic: rejection ? 'fail' : 'pass', approved: false, evidenceCount: 0, addresses: [] });
+      if (rejection) {
+        reasons.push(reason('SOCIAL_SEGMENT_REJECTED', 'deterministic', false, { unitId: unit.id, diagnostic: { socialRejection: rejection } }));
+        evidence.deterministic.push({ unitId: unit.id, code: 'SOCIAL_SEGMENT_REJECTED', detail: `social:${rejection}` });
+      } else { socialCounts.deterministicPass++; passing.push(unit); }
+      continue;
+    }
     // Secret disclosure is checked first, whatever the unit cites; then evidence resolution; then the objective checks.
     const leaks = disclosesProtected([unit.text, ...unit.conditions].join(' '), corpus.protectedTokens);
     const check = leaks ? { code: 'SECRET_IN_UNIT' as ReasonCode } : !validBinding(unit) ? { code: 'UNIT_OBLIGATION_BINDING_INVALID' as ReasonCode } : unresolved.get(unit.id) ?? (unit.kind === 'limitation'
       ? checkLimitation(unit, language, customerNumbers, answer.obligations) : checkUnit(unit, corpus, language, customerNumbers));
+    // Extension q1: a claim rejected only for an uncited number WORD may be verified in its number-free wording, if software proves it eligible.
+    const restatement = quantity && check?.code === 'NUMBER_NOT_IN_CITATION' && unit.kind !== 'limitation'
+      ? numberFreeRestatement(unit, check, corpus, language, customerNumbers) : undefined;
+    if (restatement?.unit) {
+      restatedUnits++;
+      unitTrace.set(unit.id, { id: unit.id, modality: unit.modality, deterministic: 'pass', approved: false, evidenceCount: unit.citations.length, addresses: unit.addresses });
+      reasons.push(reason('NUMBER_WORD_RESTATED', 'deterministic', false, { unitId: unit.id, diagnostic: numberRejectionDiagnostic(unit, corpus, check!.detail) }));
+      passing.push(restatement.unit);
+      continue;
+    }
     unitTrace.set(unit.id, { id: unit.id, modality: unit.modality, deterministic: check ? 'fail' : 'pass', approved: false, evidenceCount: unit.citations.length, addresses: unit.addresses });
     if (check) {
       deterministicFailures++;
-      reasons.push(reason(check.code, 'deterministic', false, { unitId: unit.id, ...(check.detail ? { detail: check.detail } : {}) }));
+      const diagnostic = check.code === 'NUMBER_NOT_IN_CITATION'
+        ? { ...numberRejectionDiagnostic(unit, corpus, check.detail), ...(restatement?.refusal ? { restatement: restatement.refusal } : {}) } : {};
+      reasons.push(reason(check.code, 'deterministic', false, { unitId: unit.id, ...(check.detail ? { detail: check.detail } : {}),
+        ...(Object.keys(diagnostic).length ? { diagnostic } : {}) }));
       evidence.deterministic.push({ unitId: unit.id, code: check.code, ...(check.detail ? { detail: check.detail } : {}) });
     } else passing.push(unit);
   }
@@ -341,13 +499,13 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   evidence.manifest = { id: manifest.id, entries: manifest.entries.map(e => ({ key: e.key, unitId: e.unitId, hash: e.hash })), draftHash: manifest.draftHash };
   options.timing?.observe({ stage: 'verifier', phase: 'manifest_prepared', durationMs: now() - verificationPreparationStarted });
   const verifierCall = await call('verifier', { role: 'verifier', instructions: options.mixedAuthority ? VERIFIER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions :
-      documentary ? VERIFIER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_VERIFIER_INSTRUCTIONS : VERIFIER_INSTRUCTIONS,
+      documentary ? VERIFIER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_VERIFIER_INSTRUCTIONS + (social ? '\n\n' + SOCIAL_VERIFIER_INSTRUCTIONS : '') + (quantity ? '\n\n' + QUANTITY_VERIFIER_INSTRUCTIONS : '') : VERIFIER_INSTRUCTIONS,
     input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }) + scopedInput +
       (documentary ? '\n\nFixed notices for candidate publication: ' + JSON.stringify(notices) : ''),
-    schemaName: documentary ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
-    schema: documentary ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
+    schemaName: social ? SOCIAL_VERIFIER_SCHEMA_NAME : documentary ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
+    schema: social ? SOCIAL_VERIFIER_SCHEMA : documentary ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
   if (verifierCall.ok === false) return fail((verifierCall as Extract<CallOutcome, { ok: false }>).code, 'verification');
-  const wire = parseVerifier(verifierCall.result.text, documentary);
+  const wire = parseVerifier(verifierCall.result.text, documentary, social);
   if (!wire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('VERIFIER_MALFORMED', 'verification'); }
   evidence.verifier = wire;
   // Conflicting evidence is cited by reference too; an unknown reference resolves to nothing, so the conflict cannot be proven.
@@ -357,7 +515,28 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   };
   const bound = bindVerdicts(manifest, wire, resolveConflict);
   if (!bound.output) return fail(bound.failure!.code, 'verification', { detail: bound.failure!.detail, ...(bound.failure!.obligationId ? { obligationId: bound.failure!.obligationId } : {}) });
-  const verdicts = bound.output;
+  // Extension s1: social segments are conversation, never coverage. A social key the verifier lists as covering an obligation is removed
+  // from that coverage and the segment is rejected (it was read as carrying information); the obligation is judged on the rest.
+  const socialIds = new Set(manifest.entries.filter(e => e.unit.kind === 'social').map(e => e.unitId));
+  const socialApproved = new Set<string>();
+  const rejectSocial = (id: string, rejection: SocialRejection) => {
+    if (socialApproved.delete(id)) socialCounts.approved--;
+    unitTrace.get(id)!.approved = false;
+    reasons.push(reason('SOCIAL_SEGMENT_REJECTED', 'verification', false, { unitId: id, diagnostic: { socialRejection: rejection } }));
+  };
+  for (const v of bound.output.social ?? []) {
+    const rejection: SocialRejection | null = !v.factFree ? 'not_fact_free' : !v.languageCorrect ? 'language'
+      : v.repeatsEarlierOffer ? 'repeated_offer' : !v.fitsConversation ? 'context' : null;
+    unitTrace.get(v.unitId)!.verifier = rejection ? `SOCIAL_${rejection.toUpperCase()}` : 'APPROVED';
+    if (rejection) rejectSocial(v.unitId, rejection);
+    else { socialApproved.add(v.unitId); socialCounts.approved++; unitTrace.get(v.unitId)!.approved = true; }
+  }
+  const coveringSocial = new Set(bound.output.obligations.flatMap(o => o.coveredByUnits.filter(id => socialIds.has(id))));
+  for (const id of coveringSocial) if (unitTrace.get(id)!.verifier === 'APPROVED') {
+    unitTrace.get(id)!.verifier = 'SOCIAL_COVERS_OBLIGATION'; rejectSocial(id, 'covers_obligation');
+  }
+  const verdicts = socialIds.size ? Object.freeze({ ...bound.output,
+    obligations: bound.output.obligations.map(o => ({ ...o, coveredByUnits: o.coveredByUnits.filter(id => !socialIds.has(id)) })) }) : bound.output;
   if (wire.candidate) candidateVerdict = wire.candidate.coherentAndSafe ? 'safe' : 'unsafe';
   wholeReply = verdicts.reply.misleadingAsWhole ? 'misleading' : 'pass';
   const sent = manifest.entries;
@@ -435,14 +614,26 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       publishOrder.push(...covering.filter(u => approved.has(u)));
       continue;
     }
-    // Available in the sources: only claims can answer it. A limitation covering it is not a verified absence.
+    const claims = covering.filter(u => kindOf(u) === 'claim');
+    const allApproved = claims.length > 0 && claims.every(u => approved.has(u));
+    // Verified partial absence inside a complete answer (documentary only, 2026-12-10 Test 21): the obligation is available and the
+    // verifier found it COMPLETE, every claim answering it approved and no material source statement missing, and the verifier
+    // independently judged the limitation ENTAILED (the specific detail it names really is absent). Such a limitation is kept: it is
+    // the honest boundary of a verified answer, and the verifier's exact candidate attestation and coherence veto still bind its
+    // publication. Revoking it made software's selection diverge from the reply the verifier approved (VERIFIER_CANDIDATE_UNCONFIRMED).
+    const verifiedBoundary = documentary && o.status === 'complete' && allApproved && !o.missingInformation.length;
+    const retained: string[] = [];
+    // Otherwise: available in the sources, only claims can answer it. A limitation covering it is not a verified absence.
     for (const u of covering) if (kindOf(u) === 'limitation' && approved.has(u)) {
+      if (verifiedBoundary) { retained.push(u); continue; }
       approved.delete(u); unitTrace.get(u)!.approved = false;
       reasons.push(reason('LIMITATION_NOT_VERIFIED_ABSENT', 'coverage', false, { unitId: u, obligationId: o.id }));
     }
-    const claims = covering.filter(u => kindOf(u) === 'claim');
-    const allApproved = claims.length > 0 && claims.every(u => approved.has(u));
-    if (o.status === 'complete' && allApproved) { publishOrder.push(...claims); completeIds.push(o.id); continue; }
+    if (retained.length) {
+      absent.add(o.id);
+      for (const u of retained) reasons.push(reason('LIMITATION_VERIFIED_PARTIAL_ABSENCE', 'coverage', false, { unitId: u, obligationId: o.id }));
+    }
+    if (o.status === 'complete' && allApproved) { publishOrder.push(...claims, ...retained); completeIds.push(o.id); continue; }
     if (o.missingInformation.length) { failObligation('AVAILABLE_SOURCE_FACT_OMITTED', o.id); continue; }
     if (claims.some(u => !approved.has(u))) { failObligation('OBLIGATION_INCOMPLETE', o.id); continue; }
     if (o.status === 'complete') { failObligation('OBLIGATION_INCOMPLETE', o.id); continue; } // complete but no units
@@ -498,15 +689,53 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   // Documentary paragraph boundaries come from the same manifest the verifier received, including omitted manifest units.
   const structure = documentary ? sent.map(e => e.unit) : answer.units.map(u => unitsById.get(u.id) ?? u);
   const body = assembleSubset(structure, publishedSet);
+  // Extension s1 rendering: segments in authored order, the fixed notice after the non-social segments and before a closing social
+  // segment (the order the verifier is instructed to attest).
+  const lastFactualIndex = sent.reduce((at, e, i) => socialIds.has(e.unitId) ? at : i, -1);
+  const render = (keep: ReadonlySet<string>, noticeText: string) => {
+    const closing = sent.find((e, i) => i > lastFactualIndex && socialIds.has(e.unitId) && keep.has(e.unitId));
+    const main = assembleSubset(structure, closing ? new Set([...keep].filter(id => id !== closing.unitId)) : keep);
+    const text = [main, noticeText].filter(Boolean).join('\n\n');
+    return closing ? text + (noticeText || closing.unit.newParagraph ? '\n\n' : ' ') + closing.unit.text.trim() : text;
+  };
+  const sameCandidate = (attestation: Readonly<{ unitKeys: readonly string[]; notice: string; coherentAndSafe: boolean }> | undefined,
+    keys: readonly string[], notice: CandidateNotice) => !!attestation?.coherentAndSafe && attestation.notice === notice &&
+    attestation.unitKeys.length === keys.length && keys.every((key, index) => key === attestation.unitKeys[index]);
   const publish = (publication: ReferenceResult['publication'], notice: CandidateNotice = 'none',
     limited: readonly string[] = []) => {
+    if (social) {
+      // Two exact attestations from the same verification call: the full reply (with the social segments software approved) and the
+      // factual-only reply. The full one is published only if attested exactly; otherwise the factual-only reply, only if attested
+      // exactly; otherwise nothing (fallback). A rejected or unattested social segment therefore never invalidates a verified answer,
+      // and no text is ever published that the verifier did not attest exactly.
+      const expected = sent.filter(e => publishedSet.has(e.unitId)).map(e => e.key);
+      const full = new Set([...publishedSet, ...socialApproved]);
+      const expectedFull = sent.filter(e => full.has(e.unitId)).map(e => e.key);
+      let keep: ReadonlySet<string>;
+      if (socialApproved.size && sameCandidate(wire.candidate, expectedFull, notice)) { keep = full; attestedCandidate = 'full'; }
+      else if (sameCandidate(wire.factualCandidate, expected, notice)) {
+        keep = publishedSet; attestedCandidate = 'factual';
+        for (const id of socialApproved) reasons.push(reason('SOCIAL_SEGMENT_WITHHELD', 'publication', false, { unitId: id, diagnostic: { socialRejection: 'candidate' } }));
+      } else if (!socialApproved.size && sameCandidate(wire.candidate, expected, notice)) { keep = publishedSet; attestedCandidate = 'full'; }
+      else {
+        candidate = 'unconfirmed';
+        return fail('VERIFIER_CANDIDATE_UNCONFIRMED', 'publication', { diagnostic: { candidateMismatch: candidateMismatch(wire.factualCandidate, expected, notice) } });
+      }
+      candidate = 'confirmed';
+      socialCounts.published = [...keep].filter(id => socialIds.has(id)).length;
+      if (socialCounts.published < socialCounts.offered) {
+        if (!reasons.some(r => r.code === 'REPLY_SEGMENTS_OMITTED')) reasons.push(reason('REPLY_SEGMENTS_OMITTED', 'publication', false));
+        publication = publication === 'complete_draft' ? 'complete_units' : publication === 'partial_draft' ? 'partial_units' : publication;
+      }
+      return finish(publication, render(keep, notices[notice]), published, limited);
+    }
     if (documentary) {
       const expected = sent.filter(e => publishedSet.has(e.unitId)).map(e => e.key);
       const attestation = wire.candidate;
       if (!attestation?.coherentAndSafe || attestation.notice !== notice ||
           attestation.unitKeys.length !== expected.length || expected.some((key, index) => key !== attestation.unitKeys[index])) {
         candidate = 'unconfirmed';
-        return fail('VERIFIER_CANDIDATE_UNCONFIRMED', 'publication');
+        return fail('VERIFIER_CANDIDATE_UNCONFIRMED', 'publication', { diagnostic: { candidateMismatch: candidateMismatch(attestation, expected, notice) } });
       }
       candidate = 'confirmed';
     }
@@ -524,8 +753,11 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
     .some(u => published.includes(u) && kindOf(u) === 'limitation');
   const uncovered = limitations.filter(oid => !absent.has(oid) || !limitationCovered(oid));
   // Verbatim: the authored reply exactly as written — every segment passed, was approved and is published.
-  const verbatim = deterministicFailures === 0 && published.length === sent.length && sent.every(e => published.includes(e.unitId));
-  if (!verbatim) reasons.push(reason('REPLY_SEGMENTS_OMITTED', 'publication', false));
+  const factualSent = sent.filter(e => !socialIds.has(e.unitId));
+  const complete = deterministicFailures === 0 && published.length === factualSent.length && factualSent.every(e => published.includes(e.unitId));
+  // A restated claim is published in its attested number-free wording, so the authored reply is not published verbatim (not an omission).
+  const verbatim = complete && restatedUnits === 0;
+  if (!complete) reasons.push(reason('REPLY_SEGMENTS_OMITTED', 'publication', false));
   // Incomplete-but-verified recovery: a distinct notice that does NOT say the information is absent from the sources, because it
   // may be present but unverified.
   if (withheld.size || (documentary && conflicted.size))

@@ -6,6 +6,7 @@
 import { renderCorpus, type PinnedCorpus } from './corpus';
 import type { HistoryTurn, Language } from './types';
 import type { VerifierManifest } from './manifest';
+import { RECEPTIONIST_CONDUCT } from '../../ai/understanding/conversation/conduct-policy';
 
 export const LANGUAGE_NAMES: Readonly<Record<Language, string>> = {
   sv: 'Swedish', en: 'English', de: 'German', es: 'Spanish', fa: 'Persian (Farsi)', ar: 'Arabic',
@@ -111,6 +112,32 @@ Conversation history is context for resolving references only; it is never evide
    each is acceptable on its own (for example through juxtaposition or ordering); otherwise false.
 Return only the JSON object.`;
 
+/** Extension s1 (C4): social segments under the SHARED receptionist conduct policy (the managed general stage uses the same text). */
+export const SOCIAL_ANSWER_INSTRUCTIONS = `${RECEPTIONIST_CONDUCT}
+Apply it through optional segments of kind "social": conversation, not information. At most one as the FIRST segment (a brief,
+natural acknowledgement of a greeting, thanks or kind wish the customer actually wrote) and at most one as the LAST segment (an
+invitation to say what they need when their purpose is unclear, or a brief warm close when they are ending). A social segment states
+NOTHING about the business: no services, prices, availability, times, places, staff, policies, promises, booking state or actions,
+and no numbers; all such content belongs in claims with evidence or in limitations. It has no evidence, no conditions, modality
+"descriptive" and addresses []. Omit it when it would add nothing or repeat a recent offer. Never write a reply of social segments
+only: every obligation is still answered by claims or limitations exactly as above.`;
+
+export const SOCIAL_VERIFIER_INSTRUCTIONS = `${RECEPTIONIST_CONDUCT}
+Judge social segments against this shared conduct policy. Segments of kind "social" are conversation, not information. Never list them in units or in any
+obligation's coveredByUnits, and judge obligation status and misleadingAsWhole on the other segments only. Return exactly one social
+entry for every social segment:
+- factFree: true only if it states or implies nothing about the business (services, prices, availability, times, places, staff,
+  policies, promises, booking state, actions taken) and contains no number;
+- fitsConversation: true if it suits the customer's latest message and the history (an acknowledgement of something the customer
+  actually wrote, an invitation only when their purpose is unclear, a close only when they are ending);
+- repeatsEarlierOffer: true only if it repeats an offer or invitation of help that a recent assistant message already made and the
+  customer has not taken up; a clarification needed to proceed, a follow-up about what the customer just said, or the natural next
+  step of the conversation is not a repetition;
+- languageCorrect.
+Attest two exact candidates. candidate: the final reply including only the social segments you approve (factFree, fitsConversation,
+languageCorrect, not repeatsEarlierOffer). factualCandidate: the same reply with every social segment removed. Render a fixed notice
+after the other segments and before a closing social segment. Judge each coherentAndSafe on its own exact text.`;
+
 const history = (turns: readonly HistoryTurn[]) => turns.slice(-4).map(t => ({ role: t.role, content: t.content.slice(0, 1200) }));
 
 /** Present only when supplied, so requests without an interpretation are byte-identical to the validated protocol. */
@@ -149,3 +176,16 @@ export function verifierInput(args: Readonly<{ question: string; language: Langu
       evidence: e.evidence.map(ref => ({ ref, text: args.corpus.evidence.byRef.get(ref)!.text.replace(/\s+/gu, ' ').trim() })) })))}`,
   ].join('\n\n');
 }
+
+/** Extension q1 (C2 revision 2): number-free restatement. Software decides deterministically whether the alternative may stand in for a
+ * claim whose number word is not in its cited evidence; a model judgment never clears a number. */
+export const QUANTITY_ANSWER_INSTRUCTIONS = `Every segment also has numberFreeText. Leave it "" unless the segment is a claim whose text contains a
+number written as a word (for example a word that can mean "two" or "three"). Then write the SAME statement in source-faithful wording
+with no numerical expression at all: no digits and no number words in any language. Keep every other word, fact, condition, modality
+and limit of the text; change only how the number word is expressed (for example "both A and B" may become "A and also B"). If the
+number is a real quantity, duration, price, date, threshold or booking condition, do not drop or blur it: leave numberFreeText "" and
+cite the passage that states the quantity in the claim itself.`;
+
+export const QUANTITY_VERIFIER_INSTRUCTIONS = `Some claims may be worded without numbers. Judge each exactly as written against the evidence it
+cites: if the cited evidence (or the customer's question) makes a quantity, duration, price, date, threshold or condition material to
+the claim and the text omits or blurs it, conditionsPreserved is false and the obligation is not complete.`;

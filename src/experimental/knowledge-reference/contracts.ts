@@ -3,7 +3,7 @@
  * The schemas are shaped for strict structured outputs (all properties required, no extras).
  * Validators re-check everything: a provider's schema enforcement is never trusted on its own.
  */
-import { CANDIDATE_NOTICES, LANGUAGES, MODALITIES, OBLIGATION_STATUSES, SEGMENT_KINDS, UNIT_VERDICTS, isLanguage,
+import { CANDIDATE_NOTICES, LANGUAGES, MODALITIES, OBLIGATION_STATUSES, SEGMENT_KINDS, SOCIAL_SEGMENT_KINDS, UNIT_VERDICTS, isLanguage,
   type AnswerWire, type VerifierWireOutput } from './types';
 import { EVIDENCE_REF } from './evidence';
 
@@ -52,6 +52,43 @@ export const DOCUMENTARY_VERIFIER_SCHEMA = obj({
   }),
 });
 
+// ---------- protocol extensions ----------
+/**
+ * Additive protocol extensions, versioned independently of the base protocols so they compose (C4 now, C2 later):
+ *  - s1: social segments (C4 receptionist conduct): answer kind "social"; verifier `social` verdicts + `factualCandidate`.
+ *  - q1: number-free restatement (C2 revision 2): every answer segment carries `numberFreeText` (empty unless a claim contains a number
+ *    word). The verifier schema is unchanged: the verifier receives and attests the exact text software selected.
+ * A request with extensions is named `<base>_<ext>[_<ext>]` in this canonical order (for example odinlink_reference_verification_v5_s1,
+ * later _v5_q1 or _v5_s1_q1). With no extension the name, schema and instructions are byte-identical to the base protocol.
+ */
+export const PROTOCOL_EXTENSIONS = ['s1', 'q1'] as const;
+export type ProtocolExtension = typeof PROTOCOL_EXTENSIONS[number];
+export const extendedSchemaName = (base: string, extensions: readonly ProtocolExtension[]) =>
+  [base, ...PROTOCOL_EXTENSIONS.filter(e => extensions.includes(e))].join('_');
+
+export const SOCIAL_ANSWER_SCHEMA_NAME = extendedSchemaName(ANSWER_SCHEMA_NAME, ['s1']);
+export const SOCIAL_ANSWER_SCHEMA = obj({
+  ...ANSWER_SCHEMA.properties,
+  reply: { type: 'array', items: obj({ ...(ANSWER_SCHEMA.properties.reply as any).items.properties,
+    kind: { type: 'string', enum: [...SOCIAL_SEGMENT_KINDS] } }) },
+});
+/** The answer contract for a set of extensions: base v3, + s1 (kind "social"), + q1 (numberFreeText). */
+export function answerContract(extensions: readonly ProtocolExtension[]): Readonly<{ name: string; schema: typeof ANSWER_SCHEMA }> {
+  if (!extensions.length) return { name: ANSWER_SCHEMA_NAME, schema: ANSWER_SCHEMA };
+  const items = (ANSWER_SCHEMA.properties.reply as any).items.properties;
+  return { name: extendedSchemaName(ANSWER_SCHEMA_NAME, extensions), schema: obj({ ...ANSWER_SCHEMA.properties,
+    reply: { type: 'array', items: obj({ ...items,
+      ...(extensions.includes('s1') ? { kind: { type: 'string', enum: [...SOCIAL_SEGMENT_KINDS] } } : {}),
+      ...(extensions.includes('q1') ? { numberFreeText: str } : {}) }) } }) as typeof ANSWER_SCHEMA };
+}
+const candidateSchema = () => obj({ unitKeys: strArr, notice: { type: 'string', enum: [...CANDIDATE_NOTICES] }, coherentAndSafe: bool });
+export const SOCIAL_VERIFIER_SCHEMA_NAME = extendedSchemaName(DOCUMENTARY_VERIFIER_SCHEMA_NAME, ['s1']);
+export const SOCIAL_VERIFIER_SCHEMA = obj({
+  ...DOCUMENTARY_VERIFIER_SCHEMA.properties,
+  social: { type: 'array', items: obj({ unitKey: str, factFree: bool, fitsConversation: bool, repeatsEarlierOffer: bool, languageCorrect: bool }) },
+  factualCandidate: candidateSchema(),
+});
+
 // ---------- validators ----------
 type Check = (value: unknown) => boolean;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -73,11 +110,24 @@ const segmentCheck = shape({
   addresses: arr(id, LIMITS.obligations),
   newParagraph: b,
 });
-const answerCheck: Check = v => shape({
+const socialSegmentCheck = shape({
+  id, kind: oneOf(SOCIAL_SEGMENT_KINDS), text: s(LIMITS.unitChars), modality: oneOf(MODALITIES), conditions: arr(s(300), LIMITS.conditions),
+  evidence: arr(ref, LIMITS.evidencePerUnit),
+  addresses: arr(id, LIMITS.obligations),
+  newParagraph: b,
+});
+const quantitySegmentCheck = (social: boolean) => shape({
+  id, kind: oneOf(social ? SOCIAL_SEGMENT_KINDS : SEGMENT_KINDS), text: s(LIMITS.unitChars), modality: oneOf(MODALITIES),
+  conditions: arr(s(300), LIMITS.conditions), evidence: arr(ref, LIMITS.evidencePerUnit), addresses: arr(id, LIMITS.obligations), newParagraph: b,
+  numberFreeText: sOpt(LIMITS.unitChars),
+});
+const answerCheckWith = (segment: Check): Check => v => shape({
   language: x => isLanguage(x),
   obligations: arr(shape({ id, description: s(300), status: oneOf(['answered', 'partially_answered', 'not_in_sources']) }), LIMITS.obligations),
-  reply: arr(segmentCheck, LIMITS.units),
+  reply: arr(segment, LIMITS.units),
 })(v) && (v as any).reply.reduce((n: number, x: any) => n + x.text.length, 0) <= LIMITS.replyChars;
+const answerCheck = answerCheckWith(segmentCheck);
+const socialAnswerCheck = answerCheckWith(socialSegmentCheck);
 const unitKey: Check = v => typeof v === 'string' && /^U[1-9]\d{0,2}$/u.test(v);
 const verifierFields = {
   obligations: arr(shape({
@@ -90,17 +140,28 @@ const verifierFields = {
   reply: shape({ misleadingAsWhole: b }),
 };
 const verifierCheck = shape(verifierFields);
+const candidateCheck = shape({ unitKeys: arr(unitKey, LIMITS.units), notice: oneOf(CANDIDATE_NOTICES), coherentAndSafe: b });
 const documentaryVerifierCheck = shape({
   ...verifierFields,
-  candidate: shape({ unitKeys: arr(unitKey, LIMITS.units), notice: oneOf(CANDIDATE_NOTICES), coherentAndSafe: b }),
+  candidate: candidateCheck,
+});
+const socialVerifierCheck = shape({
+  ...verifierFields,
+  candidate: candidateCheck,
+  social: arr(shape({ unitKey, factFree: b, fitsConversation: b, repeatsEarlierOffer: b, languageCorrect: b }), LIMITS.units),
+  factualCandidate: candidateCheck,
 });
 
 const parse = (text: string): unknown => { try { return JSON.parse(text); } catch { return undefined; } };
-export function parseAnswer(text: string): AnswerWire | undefined {
+const quantityAnswerCheck = answerCheckWith(quantitySegmentCheck(false));
+const socialQuantityAnswerCheck = answerCheckWith(quantitySegmentCheck(true));
+export function parseAnswer(text: string, social = false, quantity = false): AnswerWire | undefined {
   const value = parse(text);
-  return answerCheck(value) ? Object.freeze(value as AnswerWire) : undefined;
+  const check = quantity ? (social ? socialQuantityAnswerCheck : quantityAnswerCheck) : social ? socialAnswerCheck : answerCheck;
+  return check(value) ? Object.freeze(value as AnswerWire) : undefined;
 }
-export function parseVerifier(text: string, documentary = false): VerifierWireOutput | undefined {
+export function parseVerifier(text: string, documentary = false, social = false): VerifierWireOutput | undefined {
   const value = parse(text);
-  return (documentary ? documentaryVerifierCheck : verifierCheck)(value) ? Object.freeze(value as VerifierWireOutput) : undefined;
+  const check = documentary && social ? socialVerifierCheck : documentary ? documentaryVerifierCheck : verifierCheck;
+  return check(value) ? Object.freeze(value as VerifierWireOutput) : undefined;
 }

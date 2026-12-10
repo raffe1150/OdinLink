@@ -42,6 +42,25 @@ export function knowledgeEngineSelection(input: Readonly<{ referenceBound: boole
   });
 }
 
+/** Fixed-vocabulary reason diagnostics only; any value outside the vocabulary is dropped, never copied. */
+const DIAGNOSTIC_VOCABULARY: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  numberForm: new Set(['digit', 'word']),
+  numberLocation: new Set(['other_passage', 'not_in_corpus']),
+  candidateMismatch: new Set(['coherence', 'notice', 'keys_superset', 'keys_subset', 'keys_order', 'keys_other']),
+  socialRejection: new Set(['shape', 'position', 'unsafe_content', 'booking_claim', 'length', 'quantity', 'repetition', 'secret', 'language',
+    'not_fact_free', 'context', 'repeated_offer', 'covers_obligation', 'candidate']),
+  restatement: new Set(['absent', 'digit', 'condition', 'cited_quantity', 'other_passage_quantity', 'supported_number', 'contains_number', 'counted_noun', 'divergent', 'other_check']),
+});
+function diagnosticOf(r: { diagnostic?: unknown }): Readonly<Record<string, string>> | undefined {
+  const d = r.diagnostic;
+  if (!d || typeof d !== 'object') return undefined;
+  const out = Object.fromEntries(Object.entries(DIAGNOSTIC_VOCABULARY).flatMap(([key, allowed]) => {
+    const value = (d as Record<string, unknown>)[key];
+    return typeof value === 'string' && allowed.has(value) ? [[key, value]] : [];
+  }));
+  return Object.keys(out).length ? Object.freeze(out) : undefined;
+}
+
 /** Content-free Reference Engine outcome: the first failing stage, every reason with positional references, the verifier's obligation
  * shapes, the per-unit decisions and the provider stage outcomes. Model-chosen obligation and unit IDs become positions. */
 export function referenceResultSummary(result: ReferenceResult) {
@@ -56,6 +75,7 @@ export function referenceResultSummary(result: ReferenceResult) {
     code: label(r.code), stage: label(r.stage), fatal: r.fatal === true,
     ...(r.obligationId !== undefined ? { obligation: position(obligations, r.obligationId) } : {}),
     ...(r.unitId !== undefined ? { unit: position(units, r.unitId) } : {}),
+    ...(diagnosticOf(r) ? { diagnostic: diagnosticOf(r) } : {}),
   }));
   const fatal = result.reasons.find(r => r.fatal === true);
   return Object.freeze({
@@ -70,6 +90,10 @@ export function referenceResultSummary(result: ReferenceResult) {
     wholeReply: result.trace?.wholeReply ?? 'not_reviewed',
     candidate: result.trace?.candidate ?? 'not_reviewed',
     candidateVerdict: result.trace?.candidateVerdict ?? 'not_reviewed',
+    // C4 extension s1 (only when it ran): counts and which exact attestation was published; never text.
+    ...(result.trace?.social ? { social: { offered: count(result.trace.social.offered, 99), deterministicPass: count(result.trace.social.deterministicPass, 99),
+      approved: count(result.trace.social.approved, 99), published: count(result.trace.social.published, 99),
+      attestedCandidate: result.trace.attestedCandidate === 'full' || result.trace.attestedCandidate === 'factual' ? result.trace.attestedCandidate : 'none' } } : {}),
     obligations: Object.freeze(obligations.slice(0, LIMITS.obligations).map(o => Object.freeze({
       kind: label(o.kind), status: label(o.status), availableInSources: o.availableInSources === true, approvedUnits: count(o.approvedUnits, LIMITS.units),
       coveredUnits: (o.coveredUnits ?? []).slice(0, LIMITS.units).map(id => position(units, id)),

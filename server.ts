@@ -52,6 +52,7 @@ import OpenAIClient from 'openai';
 import { brainV2ProductionWiring, CONVERSATION_TRANSPORT_TIMEOUT_MS } from './src/ai/brain-v2-production-wiring';
 import { assessGeneralReply, generalConversationBody, GENERAL_CLARIFICATION, supportedLanguage, SUPPORTED_LANGUAGES, type ConversationContextSource,
   type ConversationTurnText } from './src/ai/understanding/conversation/managed-general';
+import { conductRepetitionOutcome, numberFreeRestatementSelected, receptionistConductSelected, withoutRepeatedSentences } from './src/ai/understanding/conversation/conduct';
 import { ConversationStageError, mintConversationPermit, type ConversationFailure, type ManagedConversationGenerator } from './src/ai/understanding/conversation/money';
 import { configureDurablePublicationScope, durablePublicationTenantGeneral } from './src/p2/durable-publication-scope';
 import { canonicalInboundSpendKey, canonicalMessageSpendPossible, configureCanonicalMessageSpend, configureRoutingTurnAllowance, inboundMessageSpendKey, knowledgeMessageRequestKey, knowledgeReferenceMoneyAuthority, knowledgeRoutingMoneyAuthority } from './src/ai/knowledge-model-policy';
@@ -6017,10 +6018,12 @@ async function runManagedGeneralConversation(sessionId: string, options: any, se
     ? priority1hTestDependencies.conversationGenerator : brainV2.conversationGenerator;
   if (!generator) throw fail(new ConversationStageError('NOT_INSTALLED', 'stage_not_installed'));
   const phase = selection.pending ? getBookingPhase(selection.pending) : null;
-  const body = generalConversationBody({ businessName: route.config.businessName || route.config.business_name, toneConfig: route.config.toneConfig,
+  // C4 receptionist conduct: the exact authenticated durable conversation of this intake; default OFF (v1 request byte-identical).
+  const conduct = receptionistConductSelected({ businessId, channel, conversationId: String(intake.admission.scope.conversationId ?? '') });
+  const history = sessionConversationContext.recent({ businessId, channel, account: String(event.account), conversationId: String(event.recipient), sessionId });
+  const body = generalConversationBody({ conduct, businessName: route.config.businessName || route.config.business_name, toneConfig: route.config.toneConfig,
     language, booking: { inProgress: !!phase && !['idle', 'completed'].includes(phase), awaitingConfirmation: phase === 'awaiting_slot_confirmation' },
-    history: sessionConversationContext.recent({ businessId, channel, account: String(event.account), conversationId: String(event.recipient), sessionId }),
-    message: route.text });
+    history, message: route.text });
   if (!body) throw fail(new ConversationStageError('REQUEST_TOO_LARGE', 'request_too_large'));
   const owner = generator.owner(businessId);
   if (!owner?.providerProjectId) throw fail(new ConversationStageError('BUDGET_REFUSED', 'money_owner_missing'));
@@ -6040,9 +6043,17 @@ async function runManagedGeneralConversation(sessionId: string, options: any, se
   } finally { clearTimeout(timer); }
   const assessed = assessGeneralReply(output?.reply, language);
   const safe = assessed.ok && !containsUnverifiedBookingSuccessClaim(assessed.text);
+  // C4: a sentence that restates a recent assistant sentence of this conversation is removed when other content remains (deterministic,
+  // language-independent; never empties a reply). Removal only shortens an already-safe reply, which the final gate re-checks.
+  const repetition = conduct && safe ? withoutRepeatedSentences((assessed as { text: string }).text, history) : { text: '', removed: 0 };
   record({ stage: 'generation', outcome: safe ? 'generated' : 'unsafe_output_replaced', generationMs: Date.now() - started,
+    ...(conduct ? { conduct: 'receptionist-conduct-v1', repeatedSentencesRemoved: repetition.removed } : {}),
     ...(safe ? {} : { category: 'UNSAFE_OUTPUT', reason: 'reason' in assessed ? assessed.reason : 'booking_success_claim' }) });
-  return { text: safe ? (assessed as { text: string }).text : GENERAL_CLARIFICATION[language], functionCalls: [] };
+  const text = safe ? (repetition.removed ? repetition.text : (assessed as { text: string }).text) : GENERAL_CLARIFICATION[language];
+  // C4: this exact reply (the conduct reply, or the stage's own fact-free clarification) was produced under the shared conduct policy;
+  // the adapter repetition guard defers to that policy for it.
+  if (conduct) conductOwnedReplies.set(sessionId, { text, at: Date.now() });
+  return { text, functionCalls: [] };
 }
 /** One classification per native turn, before accuracy-first timing; the executor reuses it. Booking state is read with the
  * same owner checks the handler uses; if it cannot be read the turn keeps legacy routing (no classification). */
@@ -6120,6 +6131,9 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
           configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
+          // C4 receptionist conduct: exact owner conversation only (ODINLINK_RECEPTIONIST_CONDUCT_OWNER_CONVERSATIONS); default OFF.
+          receptionistConduct:t=>receptionistConductSelected(t.scope),
+          numberFreeRestatement:t=>numberFreeRestatementSelected(t.scope),
           ...(mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION) ? {
             mixedAuthority: {
               generation: async signal => {
@@ -13320,12 +13334,20 @@ async function guardBusinessSupportGroundingImpl(
     !assessment || Boolean(entailmentResults.verificationUnavailable));
 }
 
+/** C4: the exact reply text the managed conduct stage produced for a session this turn (one-shot; read and cleared by the guard). Bound
+ * to the exact text: when a later guard changed the reply, the reply is no longer the conduct stage's and the legacy guard applies. */
+const conductOwnedReplies = new Map<string, { text: string; at: number }>();
+const CONDUCT_OWNED_REPLY_TTL_MS = 120_000;
+
 function guardGeneralAiReplyRepetition(
   sessionId: string,
   candidateReply: string,
   language: string,
   latestCustomerMessage?: string,
 ): string {
+  const owned = conductOwnedReplies.get(sessionId);
+  conductOwnedReplies.delete(sessionId);
+  const conductOwned = !!owned && owned.text === candidateReply && Date.now() - owned.at < CONDUCT_OWNED_REPLY_TTL_MS;
   const completedSupport = getActiveBusinessInformation(sessionId) || getActiveRecentCompletedBusinessSupport(sessionId);
   if (completedSupport && latestCustomerMessage && !isGreetingOnlyText(latestCustomerMessage)) {
     if (isGreetingOnlyBusinessSupportReply(candidateReply)) {
@@ -13342,6 +13364,16 @@ function guardGeneralAiReplyRepetition(
 
   if (!hasRecentAssistantReplyRepetition(sessionId, candidateReply)) {
     return candidateReply;
+  }
+
+  if (conductOwned) {
+    // C4: the shared conduct policy decides (conduct.ts): repeated sentences removed when other content remains, otherwise the reply is
+    // kept in the customer's language. Never the fixed greeting template, never empty, no channel-specific logic.
+    const history = (Array.isArray(chatSessions[sessionId]) ? chatSessions[sessionId] : [])
+      .map((entry: any) => ({ role: String(entry?.role ?? ''), text: typeof entry?.content === 'string' ? entry.content : '' }));
+    const outcome = conductRepetitionOutcome(candidateReply, history, latestCustomerMessage ?? '');
+    console.warn("[ConversationRepetitionGuard]", { sessionId, action: `conduct_${outcome.action}` });
+    return outcome.text;
   }
 
   console.warn("[ConversationRepetitionGuard]", {

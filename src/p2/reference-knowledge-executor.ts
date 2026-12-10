@@ -29,6 +29,7 @@ import { trackDurableProviderWork } from './durable-knowledge-trace';
 import { referenceResultSummary } from './knowledge-diagnostics';
 import { canonicalMessageSpendActive, inboundMessageSpendKey, KNOWLEDGE_SOL_RATES, type KnowledgeBudgetOwner, type KnowledgeCostQuote, type KnowledgeUsage } from '../ai/knowledge-model-policy';
 import { numbersIn } from '../experimental/knowledge-reference/text-checks';
+import { QUANTITY_ANSWER_INSTRUCTIONS, QUANTITY_VERIFIER_INSTRUCTIONS, SOCIAL_ANSWER_INSTRUCTIONS, SOCIAL_VERIFIER_INSTRUCTIONS } from '../experimental/knowledge-reference/prompts';
 import { runReferenceAnswer, responsesBody, REFERENCE_MAX_OUTPUT, type ProviderRequest, type ProviderResult, type ReferenceProvider,
   type ReferenceResult, type SourceRecord } from '../experimental/knowledge-reference/index';
 
@@ -377,6 +378,12 @@ export type ReferenceExecutorDeps = Readonly<{
    * configured policy as authoritative evidence, so an uploaded document cannot override it. */
   configuredPolicyAuthority?: (task: KnowledgeTask) => boolean;
   mixedAuthority?: MixedAuthorityReader;
+  /** C4 receptionist conduct (social segments, protocol extension s1) for this task: the exact owner-conversation authority
+   * (conduct.ts receptionistConductSelected). Absent or false: the existing requests and decisions exactly. Never for mixed turns. */
+  receptionistConduct?: (task: KnowledgeTask) => boolean;
+  /** C2 revision 2: protocol extension q1 (number-free restatement) for this task, selected per EXACT owner conversation
+   * (conduct.ts numberFreeRestatementSelected). Absent or false: the existing requests and decisions exactly. Never for mixed turns. */
+  numberFreeRestatement?: (task: KnowledgeTask) => boolean;
   diagnostic?: (event: Readonly<Record<string, unknown>>) => void;
 }>;
 
@@ -438,6 +445,22 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     const live = await deps.listSources(businessId, context.signal);
     return new Map(live.filter(s => s.businessId === businessId && s.status === 'ready' && ids.includes(s.id)).map(s => [s.id, knowledgeSourceRevision(s)]));
   };
+  // C4: social segments add instructions to both calls; the owner limits are checked with those bytes too (same rule as mixed).
+  let socialConduct = false;
+  try { socialConduct = !mixed && deps.receptionistConduct?.(task) === true; } catch { socialConduct = false; }
+  // C2 q1: the number-free field and instructions add bytes to both calls as well; the same owner-limit rule applies to the sum.
+  let numberFree = false;
+  try { numberFree = !mixed && deps.numberFreeRestatement?.(task) === true; } catch { numberFree = false; }
+  if (socialConduct || numberFree) {
+    const extraBytes = (socialConduct ? bytes(SOCIAL_ANSWER_INSTRUCTIONS) + bytes(SOCIAL_VERIFIER_INSTRUCTIONS) + 1024 : 0)
+      + (numberFree ? bytes(QUANTITY_ANSWER_INSTRUCTIONS) + bytes(QUANTITY_VERIFIER_INSTRUCTIONS) + 1024 : 0);
+    const extra = worstNano(extraBytes) - worstNano(0);
+    if (a.estimate!.answerNano + extra > owner.maximumRequestNanoUsd || a.estimate!.verifierNano + extra > owner.maximumRequestNanoUsd ||
+        a.estimate!.answerNano + a.estimate!.verifierNano + 2 * extra > owner.maximumTurnNanoUsd)
+      return { admitted: false, refusal: 'COST_ABOVE_OWNER_LIMIT' };
+    if (socialConduct) emit({ stage: 'preparation', phase: 'receptionist_conduct', protocol: 's1' });
+    if (numberFree) emit({ stage: 'preparation', phase: 'number_free_restatement', protocol: 'q1' });
+  }
   const adaptive = deps.adaptiveExtraction?.(task) === true;
   let extractionExtended = false;
   let typed: ConfiguredResult | null = null;
@@ -446,6 +469,8 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     ...(task.input.interpretation ? { interpretation: task.input.interpretation } : {}) },
   { provider: moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
       current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now, documentaryReliability: !mixed,
+    ...(socialConduct ? { socialConduct: true } : {}),
+    ...(numberFree ? { numberFreeRestatement: true } : {}),
     ...(mixed ? {mixedAuthority: { instructions: MIXED_REFERENCE_INSTRUCTIONS, scope: { configuredIdentities:mixed.configuredIdentities, documentaryRegions:mixed.regions },
       review: (published, evidence) => {
         typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value)=>numbersIn(text,[a.language!]).has(value));

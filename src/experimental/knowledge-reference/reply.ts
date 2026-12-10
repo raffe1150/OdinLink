@@ -22,7 +22,10 @@ export function coupleSegments(reply: readonly AnswerSegmentWire[], separateObli
     const prev = out.at(-1);
     if (prev && prev.kind === 'claim' && s.kind === 'claim' && !s.newParagraph && s.evidence.some(r => prev.evidence.includes(r)) &&
         (!separateObligations || s.addresses.some(id => prev.addresses.includes(id)))) {
-      out[out.length - 1] = { ...prev, text: `${prev.text.trim()} ${s.text.trim()}`,
+      // Extension q1: a coupled segment's number-free wording is the parts' number-free wordings (or texts) in the same order.
+      const numberFree = prev.numberFreeText?.trim() || s.numberFreeText?.trim()
+        ? { numberFreeText: `${(prev.numberFreeText?.trim() || prev.text.trim())} ${(s.numberFreeText?.trim() || s.text.trim())}` } : {};
+      out[out.length - 1] = { ...prev, ...numberFree, text: `${prev.text.trim()} ${s.text.trim()}`,
         modality: prev.modality === s.modality ? prev.modality : 'descriptive',
         conditions: [...new Set([...prev.conditions, ...s.conditions])], evidence: [...new Set([...prev.evidence, ...s.evidence])],
         addresses: [...new Set([...prev.addresses, ...s.addresses])] };
