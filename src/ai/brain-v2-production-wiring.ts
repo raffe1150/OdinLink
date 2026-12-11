@@ -88,7 +88,7 @@ export function managedEndpointConfigured(env: Env): boolean {
 
 /** One credential-bearing dispatch under the managed contract. Every check precedes client construction. */
 function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference' | 'conversation', routingTimeoutMs?: number) {
-  return async (body: unknown, signal: AbortSignal, projectId: string, deadlineAt?: number): Promise<Readonly<{ status: number; json: any }>> => {
+  return async (body: unknown, signal: AbortSignal, projectId: string, deadlineAt?: number, milestones?: Readonly<{ dispatched(): void; headers(): void }>): Promise<Readonly<{ status: number; json: any }>> => {
     if (deps.trialEnforced()) throw new Error(`${name}_controlled_trial_refused`);
     if (!managedEndpointConfigured(env)) throw new Error(`${name}_endpoint_mismatch`);
     if (typeof projectId !== 'string' || !/^proj_[A-Za-z0-9_-]+$/u.test(projectId)) throw new Error(`${name}_provider_project_missing`);
@@ -99,8 +99,11 @@ function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'r
       : deadlineAt === undefined ? routingTimeoutMs! : Math.min(routingTimeoutMs!, deadlineAt - Date.now());
     if (timeout <= 0) throw new Error(`${name}_transport_deadline`);
     const client = deps.createClient(Object.freeze({ apiKey, baseURL: MANAGED_OPENAI_BASE_URL, maxRetries: 0 as const }));
-    const { data, response } = await client.responses.create(body, { signal, timeout, maxRetries: 0,
-      headers: { 'OpenAI-Project': projectId } }).withResponse();
+    if (name === 'routing') milestones?.dispatched();
+    const request = client.responses.create(body, { signal, timeout, maxRetries: 0, headers: { 'OpenAI-Project': projectId } });
+    // Both SDK views share a single HTTP request. Observe headers while the same response is decoded.
+    if (name === 'routing' && milestones && request.asResponse) void request.asResponse().then(milestones.headers, () => undefined);
+    const { data, response } = await request.withResponse();
     // The provider must answer for the reserving owner's project; a mismatch is an uncertain outcome (exposure retained by the caller).
     if (response.headers.get('openai-project') !== projectId) throw new Error(`${name}_project_mismatch`);
     return { status: response.status, json: data };

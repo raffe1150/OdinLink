@@ -518,7 +518,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
 
 // ---------------------------------------------------------------- production transport (existing credential architecture)
 /** Minimal structural view of the OpenAI SDK client used by production (src/ai/providers/openai.ts). */
-export type ResponsesClient = { responses: { create(body: any, options: any): { withResponse(): Promise<{ data: any; response: { status: number; headers: { get(name: string): string | null } } }> } } };
+export type ResponsesClient = { responses: { create(body: any, options: any): { asResponse?(): Promise<{ status: number }>; withResponse(): Promise<{ data: any; response: { status: number; headers: { get(name: string): string | null } } }> } } };
 /** Same credential path as production: OPENAI_API_KEY from the environment, the official endpoint, maxRetries 0, the owner's project
  * header, and the provider's project echo verified before the result is used. The key is never read here unless a request is made,
  * and never logged. NOT installed in server.ts in this phase. */

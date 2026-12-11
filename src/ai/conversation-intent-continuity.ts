@@ -112,6 +112,33 @@ export function referenceClarificationReply(language: string, repeated = false, 
   return (copy[language] || copy.en)[repeated ? 1 : 0];
 }
 
+/** Context is quoted conversation text. Require whole, plain phrases from the last reply and never publish model-written prose. */
+export function semanticClarificationReply(language: string, previousReply: string, candidates?: readonly string[]): string {
+  const subject = /^[\p{L}\p{M}][\p{L}\p{M} ‌’'-]{1,59}$/u;
+  const boundedReply = previousReply.slice(0, 1200);
+  const words = (value: string) => value.toLocaleLowerCase().split(/[^\p{L}\p{M}‌’'-]+/u).filter(Boolean).join(' ');
+  const quoted = candidates?.map(value => value.trim());
+  const a = quoted?.[0], b = quoted?.[1];
+  const script = language === 'ar' || language === 'fa' ? /\p{Script=Arabic}/u : /\p{Script=Latin}/u;
+  const contains = (label: string, source: string) => {
+    const haystack = ` ${words(source)} `, phrase = words(label);
+    // Arabic attaches the coordinating conjunction to the following noun.
+    return haystack.includes(` ${phrase} `) || language === 'ar' && haystack.includes(` و${phrase} `);
+  };
+  const contextual = a && b && [a, b].every(label => subject.test(label) && script.test(label) && contains(label, boundedReply) &&
+    label.split(/ +/u).length <= 7) && !contains(a, b) && !contains(b, a);
+  const copy: Record<string, [string, (a: string, b: string) => string]> = {
+    en: ['Could you tell me what you’re referring to?', (a, b) => `Do you mean “${a}” or “${b}”?`],
+    sv: ['Vad syftar du på?', (a, b) => `Menar du ”${a}” eller ”${b}”?`],
+    de: ['Worauf beziehen Sie sich genau?', (a, b) => `Meinen Sie „${a}“ oder „${b}“?`],
+    es: ['¿A qué te refieres exactamente?', (a, b) => `¿Te refieres a «${a}» o a «${b}»?`],
+    fa: ['منظورتان دقیقاً چیست؟', (a, b) => `منظورتان «${a}» است یا «${b}»؟`],
+    ar: ['ما الذي تقصده بالتحديد؟', (a, b) => `هل تقصد «${a}» أم «${b}»؟`],
+  };
+  const [generic, question] = copy[language] || copy.en;
+  return contextual ? question(a, b) : generic;
+}
+
 export function mixedActionClarificationReply(language: string): string {
   const copy: Record<string, string> = {
     en: 'Which service or appointment would you like help with?',

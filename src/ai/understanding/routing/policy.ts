@@ -18,6 +18,7 @@ export type RouteDecision = Readonly<{
   preserveBookingState: boolean;
   order: readonly ('knowledge' | 'booking')[];
   reason: string;
+  clarificationCandidates?: readonly string[];
   /** Mixed lane only: semantic split of the customer's own words (information span -> knowledge; booking span -> Booking Engine). */
   parts?: Readonly<{ informationSpan: string; bookingSpan: string; informationQuestion: string }>;
   /** Booking and mixed lanes: Sol's structured booking intent for the booking text (service words verbatim or null). */
@@ -54,7 +55,10 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   const hasBooking = [...intents].some(i => BOOKING_INTENTS.has(i));
   const hasMutation = [...intents].some(i => MUTATION_INTENTS.has(i));
 
-  if (u.primaryIntent === 'clarification') return decision('clarify', 'deny', true, [], 'model_clarification');
+  if (u.primaryIntent === 'clarification') {
+    const clarify = decision('clarify', 'deny', true, [], 'model_clarification');
+    return u.clarificationCandidates ? Object.freeze({ ...clarify, clarificationCandidates: u.clarificationCandidates }) : clarify;
+  }
   if (u.primaryIntent === 'mixed') {
     if (!hasInfo || !hasBooking || !u.asksInformation) return decision('clarify', 'deny', true, [], 'mixed_incomplete');
     if (!u.mixedParts) return decision('clarify', 'deny', true, [], 'mixed_without_parts');

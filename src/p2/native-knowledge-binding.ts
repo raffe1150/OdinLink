@@ -58,6 +58,9 @@ export class NativeKnowledgeBindings {
   }
   private async result(query: PromiseLike<any>) { const {data,error}=await knowledgeDatabaseRead(query);if(error)throw new Error('knowledge_binding_storage_failed');return data; }
   async ensure(businessId:number,channel:KnowledgeScope['channel'],account:string,recipient:string):Promise<KnowledgeScope> {
+    return (await this.ensureWithKey(businessId, channel, account, recipient)).scope;
+  }
+  async ensureWithKey(businessId:number,channel:KnowledgeScope['channel'],account:string,recipient:string) {
     const c=await this.connections(businessId,channel);
     if (!c || c.businessId !== businessId || c.provider !== channel || c.providerAccountId !== account ||
       c.status !== 'connected' || c.reconnectRequired || !validNativeRecipient(channel,recipient)) throw new Error('knowledge_native_binding_refused');
@@ -71,7 +74,7 @@ export class NativeKnowledgeBindings {
       .eq('business_id',businessId).eq('conversation_key',key).maybeSingle());
     const stored=row?.aggregate_meta?.[NS];
     if(!row || !this.valid(stored) || this.frame(stored)!==this.frame(b) || row.conversation_key!==key)throw new Error('knowledge_binding_conflict');
-    return snapshot({businessId,channel,providerAccount:account,conversationId:row.id});
+    return snapshot({scope:{businessId,channel,providerAccount:account,conversationId:String(row.id)},key});
   }
   private async stored(scope:KnowledgeScope):Promise<Readonly<{binding:Binding;key:string}>|null> {
     const row=await this.result(this.db.from('odin_conversations').select('business_id,conversation_key,aggregate_meta')

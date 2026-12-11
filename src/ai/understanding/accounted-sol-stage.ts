@@ -19,11 +19,15 @@ export type SolMoneyAuthority = Readonly<{
   transition(command: 'reserve' | 'settle' | 'unknown', payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
 }>;
 /** projectId: the provider project of the SAME authority that made the reservation (never read from elsewhere at dispatch time). */
-export type SolTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string, deadlineAt?: number) => Promise<Readonly<{ status: number; json: any }>>;
+export type SolTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string, deadlineAt?: number, milestones?: Readonly<{ dispatched(): void; headers(): void }>) => Promise<Readonly<{ status: number; json: any }>>;
 export type SolStageIdentity = Readonly<{ businessId: number; requestKey: string; turnId: string }>;
 export type SolStageFailure = 'model' | 'owner' | 'project' | 'request_key' | 'request_budget' | 'reserve_uncertain' | 'denied' |
   'transport_deadline' | 'receipt_invalid' | 'settlement_unconfirmed' | 'incomplete' | 'output_missing';
-export type SolStageCompletion = Readonly<{ transportDeadlineAt: number; signal?: AbortSignal; acceptReceipt(): void }>;
+export type SolRoutingMilestone = 'authorization_start' | 'authorized' | 'reservation_start' | 'reservation_ok' | 'reservation_refused' | 'reservation_uncertain' |
+  'binding_start' | 'binding_ok' | 'binding_failed' | 'transport_start' | 'provider_dispatch' | 'response_headers' | 'receipt_complete' | 'receipt_valid' |
+  'settlement_start' | 'settlement_ok' | 'settlement_failed' | 'transport_failed' | 'sdk_timeout';
+export type SolStageCompletion = Readonly<{ transportDeadlineAt: number; signal?: AbortSignal; acceptReceipt(): void;
+  observe?: (stage: SolRoutingMilestone) => void }>;
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
 const bytes = (v: string) => Buffer.byteLength(v, 'utf8');
@@ -53,6 +57,8 @@ export type AccountedSolStage = Readonly<{
 export async function runAccountedSolStage(input: Readonly<{ stage: AccountedSolStage; body: Record<string, unknown>; identity: SolStageIdentity;
   owner: SolMoneyAuthority | undefined; transport: SolTransport; signal: AbortSignal; completion?: SolStageCompletion }>): Promise<{ output: unknown; requestSha256: string }> {
   const { stage, body, identity, owner, signal, completion } = input;
+  const observe = completion?.observe;
+  observe?.('authorization_start');
   if (body.model !== SOL_MONEY.model) throw stage.fail('model');
   if (!owner) throw stage.fail('owner');
   // The provider project is bound to the reserving authority; without one nothing is reserved or dispatched.
@@ -69,21 +75,46 @@ export async function runAccountedSolStage(input: Readonly<{ stage: AccountedSol
     ...(owner.providerProjectId ? { providerProjectId: owner.providerProjectId } : {}) };
   if (quote.inputTokenProxy > SOL_MONEY.maxInputTokenProxy || quote.maximumNanoUsd > owner.maximumRequestNanoUsd || quote.maximumNanoUsd > turnBound ||
     quote.maximumNanoUsd > stage.stageCapNanoUsd) throw stage.fail('request_budget');
+  observe?.('authorized');
   signal.throwIfAborted();
   let hold: any;
+  observe?.('reservation_start');
   try { hold = await abortKnowledgeWork(owner.transition('reserve', { quote }, signal), signal); }
-  catch { await owner.transition('unknown', { id: null, quote }).catch(() => undefined); throw stage.fail('reserve_uncertain'); }
-  if (!hold || typeof hold.id !== 'string' && typeof hold.id !== 'number' || hold.denied) throw stage.fail('denied');
+  catch {
+    observe?.('reservation_uncertain');
+    await owner.transition('unknown', { id: null, quote }).catch(() => undefined);
+    throw stage.fail('reserve_uncertain');
+  }
+  if (!hold || typeof hold.id !== 'string' && typeof hold.id !== 'number' || hold.denied) {
+    observe?.('reservation_refused');
+    throw stage.fail('denied');
+  }
+  observe?.('reservation_ok');
   const id = String(hold.id);
   let response: Readonly<{ status: number; json: any }>;
+  let transportStarted = false;
   try {
-    if (metaOwnerCanarySpendActive()) await abortKnowledgeWork(assertMetaCanaryDispatchCurrent(), signal);
+    if (metaOwnerCanarySpendActive()) {
+      observe?.('binding_start');
+      try {
+        await abortKnowledgeWork(assertMetaCanaryDispatchCurrent(), signal);
+        observe?.('binding_ok');
+      } catch (error) {
+        observe?.('binding_failed');
+        throw error;
+      }
+    }
     signal.throwIfAborted();
     if (completion && Date.now() >= completion.transportDeadlineAt) throw stage.fail('transport_deadline');
-    response = await abortKnowledgeWork(input.transport(body, signal, owner.providerProjectId, completion?.transportDeadlineAt), signal);
+    transportStarted = true;
+    observe?.('transport_start');
+    response = await abortKnowledgeWork(input.transport(body, signal, owner.providerProjectId, completion?.transportDeadlineAt,
+      observe ? { dispatched: () => observe('provider_dispatch'), headers: () => observe('response_headers') } : undefined), signal);
+    observe?.('receipt_complete');
     completion?.acceptReceipt();
   }
-  catch (error) { // dispatched: never release
+  catch (error) { // uncertain exposure: never release
+    if (transportStarted) observe?.(error instanceof Error && error.constructor.name === 'APIConnectionTimeoutError' ? 'sdk_timeout' : 'transport_failed');
     const recorded = await owner.transition('unknown', { id, quote }).then(() => true, () => false);
     throw stage.classify ? stage.classify('dispatch', error, recorded, signal.aborted) : error;
   }
@@ -95,14 +126,18 @@ export async function runAccountedSolStage(input: Readonly<{ stage: AccountedSol
     usageCore.inputTokens <= quote.inputTokenProxy && usageCore.outputTokens <= stage.outputTokenLimit &&
     usageCore.cachedTokens + usageCore.cacheWriteTokens <= usageCore.inputTokens && usageCore.reasoningTokens <= usageCore.outputTokens;
   if (!valid) { await owner.transition('unknown', { id, quote }).catch(() => undefined); throw stage.fail('receipt_invalid'); }
+  observe?.('receipt_valid');
   const usage = { model: SOL_MONEY.model, ownerId: owner.id, ratesVersion: SOL_MONEY.ratesVersion, requestSha256, ...usageCore,
     estimatedNanoUsd: solCostNanoUsd(usageCore), providerResponseId: j.id, ...(owner.providerProjectId ? { providerProjectId: owner.providerProjectId } : {}) };
+  observe?.('settlement_start');
   try {
     const settlementSignal = completion?.signal ?? signal;
     settlementSignal.throwIfAborted();
     const settled: any = await abortKnowledgeWork(owner.transition('settle', { id, quote, usage }, settlementSignal), settlementSignal);
     if (!settled || settled.settled !== true) throw stage.fail('settlement_unconfirmed');
+    observe?.('settlement_ok');
   } catch (error) {
+    observe?.('settlement_failed');
     const recorded = await owner.transition('unknown', { id, quote }).then(() => true, () => false);
     throw stage.classify ? stage.classify('settlement', error, recorded, (completion?.signal ?? signal).aborted) : error;
   }

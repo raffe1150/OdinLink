@@ -4,6 +4,7 @@ import {
   businessInformationTopics,
   buildConfiguredServiceCatalogPlan,
   formatConfiguredServiceCatalogPlan,
+  formatBusinessSupportVerificationUnavailable,
   isBusinessInformationQuestion,
   isBusinessRecommendationQuestion,
   isServiceCatalogQuestion,
@@ -253,3 +254,16 @@ for (const text of [
  'آیا می‌توانم آنجا رزرو کنم؟ Video Consultation را رزرو کنید.',
  'هل يمكنني الحجز هناك؟ احجز Video Consultation.',
 ]) assert.equal(isBusinessInformationQuestion(text), false, text);
+
+
+for (const [language, opening] of Object.entries({
+  en: 'I can’t confirm those details', sv: 'Jag kan inte bekräfta uppgifterna', de: 'Mit den vorliegenden Informationen',
+  es: 'Con la información que tengo', fa: 'با اطلاعاتی که در اختیار دارم', ar: 'لا أستطيع تأكيد هذه التفاصيل',
+})) {
+  const noSubject = formatBusinessSupportVerificationUnavailable(language, '');
+  assert.ok(noSubject.startsWith(opening), language);
+  assert.equal(formatBusinessSupportVerificationUnavailable(language, '   '), noSubject, language);
+  assert.equal(noSubject.trim(), noSubject, language);
+  assert.ok(noSubject.endsWith('.'), language);
+  assert.ok(formatBusinessSupportVerificationUnavailable(language, 'exact subject').includes('exact subject'));
+}

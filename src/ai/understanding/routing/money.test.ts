@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { ROUTING_MODEL, ROUTING_MONEY, routingRequestBody, createAccountedRoutingClassifier, createRoutingResponsesTransport, routingCostNanoUsd, routingMaximumNanoUsd, routingReservationKey } from './money';
 import { RoutingBudgetRefused, SemanticRoutingRuntime, readSemanticRoutingConfig } from './runtime';
+import { withMetaOwnerCanarySpend } from '../../owner-canary-spend';
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
 const input = { message: 'Måste jag komma tidigt?', history: [], booking: null, conversationLanguage: null, pendingClarification: null };
@@ -77,7 +78,9 @@ function timedRouting(t: import('node:test').TestContext, signal?: AbortSignal) 
       if (command === 'unknown') unknown.resolve();
       return result;
     } }),
-    transport: async (_body, _signal, _project, deadlineAt) => {
+    transport: async (_body, _signal, _project, deadlineAt, milestones) => {
+      milestones?.dispatched();
+      milestones?.headers();
       assert.equal(deadlineAt, 106_000);
       sends++;
       dispatched.resolve();
@@ -86,11 +89,12 @@ function timedRouting(t: import('node:test').TestContext, signal?: AbortSignal) 
   });
   const config = readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '3',
     ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: '3:telegram:c1' });
-  const runtime = new SemanticRoutingRuntime({ config, classifier });
+  const observations: import('./runtime').RoutingObservation[] = [];
+  const runtime = new SemanticRoutingRuntime({ config, classifier, observe: diagnostic => observations.push(diagnostic) });
   const turn = { businessId: 3, channel: 'telegram', conversationId: 'c1', turnKey: 'timed', spendKey: identity.requestKey,
     message: input.message, context: { activeBooking: null }, legacy: { knowledgeAdmitted: false, explicitAction: false }, signal };
   const result = runtime.route(turn);
-  return { ...m, runtime, turn, result, dispatched, provider, settling, finish, unknown,
+  return { ...m, runtime, turn, result, observations, dispatched, provider, settling, finish, unknown,
     get sends() { return sends; }, get settlementSignal() { return settlementSignal; } };
 }
 
@@ -110,6 +114,10 @@ test('timely receipt survives the transport cutoff and only applies after confir
   assert.equal((await f.result).applied?.lane, 'knowledge');
   assert.equal(f.sends, 1);
   assert.deepEqual(f.log, ['reserve', 'settle']);
+  assert.deepEqual(f.observations[0].milestonesMs, {
+    authorization_start: 0, authorized: 0, reservation_start: 0, reservation_ok: 0, transport_start: 0, provider_dispatch: 0, response_headers: 0,
+    receipt_complete: 5999, receipt_valid: 5999, settlement_start: 5999, settlement_ok: 7498,
+  });
 });
 
 test('transport timeout keeps the hold unknown and discards a late provider response', async t => {
@@ -120,6 +128,9 @@ test('transport timeout keeps the hold unknown and discards a late provider resp
   await f.unknown.promise;
   assert.equal((await f.result).decision?.reason, 'unavailable:timeout');
   assert.deepEqual(f.log, ['reserve', 'unknown']);
+  assert.equal(f.observations[0].abortSource, 'transport_deadline');
+  assert.equal(f.observations[0].milestonesMs?.response_headers, 0);
+  assert.equal(f.observations[0].milestonesMs?.receipt_complete, undefined);
   assert.equal([...f.rows.values()][0].state, 'unknown');
   assert.equal(f.sends, 1);
 });
@@ -139,6 +150,8 @@ for (const reason of ['completion timeout', 'cancellation', 'settlement refused'
     else f.finish.resolve(reason !== 'settlement refused');
     const result = await f.result;
     assert.equal(result.applied, null);
+    assert.equal(f.observations[0].abortSource, reason === 'cancellation' ? 'parent'
+      : reason === 'completion timeout' ? 'completion_deadline' : undefined);
     assert.equal(result.decision?.reason, reason === 'invalid semantics' ? 'unavailable:invalid' :
       reason === 'settlement refused' ? 'unavailable:provider_error' : 'unavailable:timeout');
     if (reason !== 'invalid semantics') await f.unknown.promise;
@@ -257,4 +270,42 @@ test('Sol understanding body: explicit low reasoning, 2048 output tokens, strict
   const c = createAccountedRoutingClassifier({ body: i => ({ ...routingRequestBody(i), model: 'gpt-5.6-luna' }), authority: () => m.a, transport: async () => { sends++; return okResponse(); } });
   await assert.rejects(c.classify(input, identity, new AbortController().signal), /routing_money_stage_not_prepared_for_model/);
   assert.deepEqual([m.log.length, sends], [0, 0]);
+});
+
+
+for (const slow of ['reservation', 'binding'] as const) test(`routing distinguishes a slow ${slow} before provider dispatch`, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 });
+  const money = authority(), slowStageReached = gate<void>(), unblock = gate<void>();
+  const dispatcher = createAccountedRoutingClassifier({
+    authority: () => ({ ...money.a, transition: async (command, payload) => {
+      if (command === 'reserve' && slow === 'reservation') {
+        slowStageReached.resolve();
+        await unblock.promise;
+      }
+      return money.a.transition(command, payload);
+    } }),
+    transport: async () => assert.fail('deadline preceded provider dispatch'),
+  });
+  const config = readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '3',
+    ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: '3:messenger:owner' });
+  const observations: import('./runtime').RoutingObservation[] = [];
+  const runtime = new SemanticRoutingRuntime({ config, classifier: dispatcher, observe: diagnostic => observations.push(diagnostic) });
+  const result = withMetaOwnerCanarySpend({ businessId: 3, requestKey: identity.requestKey, current: async () => {
+    slowStageReached.resolve();
+    await unblock.promise;
+    return true;
+  } }, () => runtime.route({ businessId: 3, channel: 'messenger', conversationId: 'owner', turnKey: 'timed',
+    spendKey: identity.requestKey, message: input.message, context: { activeBooking: null },
+    legacy: { knowledgeAdmitted: false, explicitAction: false } }));
+  await slowStageReached.promise;
+  t.mock.timers.tick(6_000);
+  assert.equal((await result).failure, 'timeout');
+  const observed = observations[0];
+  assert.equal(observed.abortSource, 'transport_deadline');
+  assert.equal(observed.milestonesMs?.reservation_start, 0);
+  assert.equal(observed.milestonesMs?.provider_dispatch, undefined);
+  assert.equal(observed.milestonesMs?.binding_start, slow === 'binding' ? 0 : undefined);
+  assert.equal(observed.milestonesMs?.reservation_ok, slow === 'binding' ? 0 : undefined);
+  assert.ok(!JSON.stringify(observed).includes(input.message));
+  unblock.resolve();
 });

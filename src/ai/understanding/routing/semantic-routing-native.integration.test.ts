@@ -75,3 +75,47 @@ test('latency (offline, scripted zero-delay classifier): report only', () => {
   if (process.env.SEMANTIC_ROUTING_LATENCY) writeFileSync(process.env.SEMANTIC_ROUTING_LATENCY, JSON.stringify({ offMs: avg(timing.off), ownerMs: avg(timing.owner), routeOverheadMs: timing.routeOverheadMs }));
   assert.ok(timing.off.length === 4 && timing.owner.length === 4);
 });
+
+for (const scenario of ['off', 'shadow', 'non-canary', 'skipped after eligibility', 'applied outside the canary'] as const) {
+  test(`routing history release gate: ${scenario} preserves the existing transcript`, async t => {
+    b.reset();
+    t.after(() => b.reset());
+    const sessionId = b.channelSessionId('messenger', RECIPIENT, incidentConfig, incidentConfig.messengerPageId);
+    const previous = [{ role: 'user', content: 'Earlier question' }, { role: 'assistant', content: 'Earlier reply' }];
+    b.promptAuditHistory(sessionId, previous);
+    const proposedHistory: unknown[] = [];
+    const routing = new SemanticRoutingRuntime({
+      config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: scenario === 'off' || scenario === 'shadow' ? scenario : 'owner',
+        ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '77',
+        ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `77:messenger:${scenario === 'non-canary' ? 'someone-else' : RECIPIENT}` }),
+      classifier: { classify: async ({ message, history }) => { proposedHistory.push(history); return { output: proposal(message) }; } },
+    });
+    let eligibleChecks = 0, canRouteAgain = false;
+    if (scenario === 'skipped after eligibility') {
+      // The early check passes. The runtime's own check then refuses the turn.
+      t.mock.method(routing, 'eligible', () => canRouteAgain || ++eligibleChecks === 1);
+    }
+    t.mock.method(globalThis, 'fetch', async (input: any, options: any) => {
+      interceptedIncidentSend(input, options);
+      return Response.json({ message_id: 'offline-ack', recipient_id: RECIPIENT });
+    });
+    b.configure({ semanticRoutingRuntime: routing,
+      semanticLanguageResolver: async () => ({ language: 'en', confidence: 1 }),
+      postProcess: async () => {}, incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
+      knowledgeSearch: async () => [], semanticKnowledgeSearch: async () => [],
+      geminiGenerate: async () => ({ text: 'I can help with that.' }) } as any);
+    await incidentInbound(b, 'messenger', KNOWLEDGE, RECIPIENT);
+    assert.deepEqual(b.promptAuditHistory(sessionId).slice(0, previous.length), previous);
+    if (scenario === 'skipped after eligibility') assert.ok(eligibleChecks >= 2);
+    if (scenario === 'shadow') assert.deepEqual(proposedHistory, [[{ role: 'customer', text: 'Earlier question' },
+      { role: 'assistant', text: 'Earlier reply' }]]);
+    else if (scenario === 'applied outside the canary') assert.deepEqual(proposedHistory, [[]], 'unbound history is excluded from the scoped router');
+    else assert.deepEqual(proposedHistory, []);
+    if (scenario === 'skipped after eligibility') {
+      assert.ok(b.promptAuditHistory(sessionId).length > previous.length, 'legacy handling appended an exchange');
+      canRouteAgain = true;
+      await incidentInbound(b, 'messenger', 'What if I forget it?', RECIPIENT);
+      assert.deepEqual(proposedHistory, [[]], 'skipped routing did not bind later legacy entries to the router');
+    }
+  });
+}

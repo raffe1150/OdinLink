@@ -197,6 +197,18 @@ export function businessInformationSubject(
 
 /** A failed verifier says nothing about whether the business has the fact. */
 export function formatBusinessSupportVerificationUnavailable(language: string, subject: string): string {
+  subject = subject.trim();
+  if (!subject) {
+    const copy: Record<string, string> = {
+      en: 'I can’t confirm those details from the information I have. The business can tell you what applies.',
+      sv: 'Jag kan inte bekräfta uppgifterna med den information jag har. Verksamheten kan berätta vad som gäller.',
+      de: 'Mit den vorliegenden Informationen kann ich das nicht bestätigen. Das Unternehmen kann Ihnen sagen, was gilt.',
+      es: 'Con la información que tengo, no puedo confirmar esos detalles. El negocio puede decirte qué corresponde.',
+      fa: 'با اطلاعاتی که در اختیار دارم، نمی‌توانم این جزئیات را تأیید کنم. برای اطمینان می‌توانید از خود مجموعه بپرسید.',
+      ar: 'لا أستطيع تأكيد هذه التفاصيل من المعلومات المتاحة لي. يمكنك سؤال المنشأة للتأكد.',
+    };
+    return copy[language] || copy.en;
+  }
   if (language === 'sv') return `Jag kan inte verifiera ett svar om ${subject} just nu. Verksamheten kan bekräfta vad som gäller.`;
   if (language === 'de') return `Ich kann eine Antwort zu ${subject} derzeit nicht überprüfen. Das Unternehmen kann bestätigen, was gilt.`;
   if (language === 'es') return `No puedo verificar una respuesta sobre ${subject} en este momento. El negocio puede confirmar qué corresponde.`;

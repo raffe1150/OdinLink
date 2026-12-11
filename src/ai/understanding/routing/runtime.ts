@@ -1,3 +1,4 @@
+import type { SolRoutingMilestone } from '../accounted-sol-stage';
 import { createHash } from 'node:crypto';
 import { abortKnowledgeWork } from '../../knowledge-timing-policy';
 import { decodeRoutingUnderstanding, routingContractVersion, ROUTING_UNDERSTANDING_VERSION_V4 } from './contract';
@@ -73,6 +74,7 @@ export type RoutingCompletionWindow = Readonly<{
   transportDeadlineAt: number;
   signal: AbortSignal;
   acceptReceipt(): void;
+  observe?(stage: SolRoutingMilestone): void;
 }>;
 export interface AccountedRoutingClassifier {
   classify(input: RoutingClassifierInput, identity: RoutingDispatchIdentity, signal: AbortSignal, completion?: RoutingCompletionWindow): Promise<Readonly<{ output: unknown }>>;
@@ -84,10 +86,13 @@ export type RoutingTurn = Readonly<{
    * dispatch: the routing reservation shares the message's single per-turn bucket with every later paid phase. */
   spendKey?: string;
   signal?: AbortSignal;
+  diagnosticTurnId?: string;
   message: string; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
-  legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number }>;
+  legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number;
+  channel?: string; turnId?: string; milestonesMs?: Partial<Record<SolRoutingMilestone, number>>;
+  abortSource?: 'parent' | 'transport_deadline' | 'completion_deadline' | 'sdk_timeout' }>;
 export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string;
   /** The classifier's own reason when outcome is 'unavailable' (timeout, invalid, provider_error, budget_refused, not_accounted). */
   failure?: string }>;
@@ -131,16 +136,27 @@ export class SemanticRoutingRuntime {
     const now = this.deps.now || Date.now, started = now();
     const transportDeadlineAt = Date.now() + transportWindowMs(this.deps.config);
     const completionDeadlineAt = transportDeadlineAt + COMPLETION_ALLOWANCE_MS;
-    let outcome = await this.classify(turn, transportDeadlineAt, completionDeadlineAt);
-    if (outcome.kind === 'ok' && (turn.signal?.aborted || Date.now() >= completionDeadlineAt))
+    const milestonesMs: Partial<Record<SolRoutingMilestone, number>> = {};
+    let abortSource: RoutingObservation['abortSource'];
+    let outcome = await this.classify(turn, transportDeadlineAt, completionDeadlineAt, {
+      observe: stage => { milestonesMs[stage] ??= Math.max(0, now() - started); if (stage === 'sdk_timeout') abortSource ??= 'sdk_timeout'; },
+      abort: source => { abortSource ??= source; },
+    });
+    if (outcome.kind === 'ok' && (turn.signal?.aborted || Date.now() >= completionDeadlineAt)) {
+      abortSource ??= turn.signal?.aborted ? 'parent' : 'completion_deadline';
       outcome = { kind: 'unavailable', reason: 'timeout' };
+    }
     const decision = decideRoute(outcome, turn.context, turn.legacy);
     // OWNER (allowlisted conversation) and ACTIVE (authorized tenant) apply the decision; SHADOW only observes.
     const applied = (this.deps.config.mode === 'owner' || this.deps.config.mode === 'active') && decision.lane !== 'legacy' ? decision : null;
     try {
       this.deps.observe?.(Object.freeze({ mode: this.deps.config.mode, outcome: outcome.kind === 'ok' ? 'ok' : outcome.reason, lane: decision.lane, reason: decision.reason,
         legacyKnowledge: turn.legacy.knowledgeAdmitted, semanticKnowledge: decision.knowledge,
-        agreement: decision.knowledge === null || (decision.knowledge === 'admit') === turn.legacy.knowledgeAdmitted, latencyMs: Math.max(0, now() - started) }));
+        agreement: decision.knowledge === null || (decision.knowledge === 'admit') === turn.legacy.knowledgeAdmitted, latencyMs: Math.max(0, now() - started),
+        ...(/^(telegram|whatsapp|messenger|instagram)$/u.test(turn.channel) ? { channel: turn.channel } : {}),
+        ...(turn.diagnosticTurnId && /^[a-f0-9-]{36}$/u.test(turn.diagnosticTurnId) ? { turnId: turn.diagnosticTurnId } : {}),
+        ...(Object.keys(milestonesMs).length ? { milestonesMs: Object.freeze({ ...milestonesMs }) } : {}),
+        ...(abortSource ? { abortSource } : {}) }));
     } catch { /* observation never changes routing */ }
     const currentLanguage = this.mode === 'owner' && applied && outcome.kind === 'ok' &&
       outcome.value.version === ROUTING_UNDERSTANDING_VERSION_V4 && outcome.value.confidence >= 0.85
@@ -149,7 +165,10 @@ export class SemanticRoutingRuntime {
       ...(outcome.kind === 'unavailable' ? { failure: outcome.reason } : {}) });
   }
 
-  private async classify(turn: RoutingTurn, transportDeadlineAt: number, completionDeadlineAt: number): Promise<ClassifierOutcome> {
+  private async classify(turn: RoutingTurn, transportDeadlineAt: number, completionDeadlineAt: number, diagnostic: {
+    observe(stage: SolRoutingMilestone): void;
+    abort(source: NonNullable<RoutingObservation['abortSource']>): void;
+  }): Promise<ClassifierOutcome> {
     const { classifier } = this.deps;
     if (!classifier) return { kind: 'unavailable', reason: 'not_accounted' };
     const c = turn.conversation;
@@ -161,21 +180,27 @@ export class SemanticRoutingRuntime {
     const requestKey = turn.spendKey;
     const identity = Object.freeze({ businessId: turn.businessId, requestKey, turnId: `routing:${requestKey.slice(0, 32)}` });
     const transport = new AbortController(), completion = new AbortController();
-    const cancel = () => { transport.abort(); completion.abort(); };
+    const cancel = () => { diagnostic.abort('parent'); transport.abort(); completion.abort(); };
     turn.signal?.addEventListener('abort', cancel, { once: true });
     if (turn.signal?.aborted) cancel();
-    const transportTimer = setTimeout(() => transport.abort(), Math.max(0, transportDeadlineAt - Date.now()));
-    const completionTimer = setTimeout(() => completion.abort(), Math.max(0, completionDeadlineAt - Date.now()));
+    const abortTransport = () => { diagnostic.abort('transport_deadline'); transport.abort(); };
+    const transportTimer = setTimeout(abortTransport, Math.max(0, transportDeadlineAt - Date.now()));
+    const completionTimer = setTimeout(() => { diagnostic.abort('completion_deadline'); completion.abort(); }, Math.max(0, completionDeadlineAt - Date.now()));
     let receiptAccepted = false;
-    const timedOut = () => transport.signal.aborted || completion.signal.aborted ||
-      Date.now() >= (receiptAccepted ? completionDeadlineAt : transportDeadlineAt);
+    const timedOut = () => {
+      if (transport.signal.aborted || completion.signal.aborted) return true;
+      if (Date.now() < (receiptAccepted ? completionDeadlineAt : transportDeadlineAt)) return false;
+      diagnostic.abort(receiptAccepted ? 'completion_deadline' : 'transport_deadline');
+      return true;
+    };
     try {
       transport.signal.throwIfAborted();
       const result = await abortKnowledgeWork(classifier.classify(input, identity, transport.signal, {
         transportDeadlineAt,
         signal: completion.signal,
+        observe: diagnostic.observe,
         acceptReceipt() {
-          if (Date.now() >= transportDeadlineAt) transport.abort();
+          if (Date.now() >= transportDeadlineAt) abortTransport();
           transport.signal.throwIfAborted();
           receiptAccepted = true;
           clearTimeout(transportTimer);

@@ -185,14 +185,18 @@ export class NativeKnowledgeRuntime {
       ()=>knowledgeCycleTimeoutMs(nativeMaxExecutionMs(options.controls())));
   }
   private event(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>){runOptionalDiagnostic(()=>this.options.diagnostic?.(Object.freeze(event)));}
+  /** Witnessed during admission, after exact recipient verification. No extra binding round-trip before routing. */
+  private readonly historyBindings = new WeakMap<NativeKnowledgeAdmission, { recipient: string; key: string }>();
   async accept(ingress:NativeKnowledgeIngress):Promise<NativeKnowledgeAdmission|null>{
     if(!this.admissionEnabledFor(ingress.businessId,ingress.channel))return null;
     ingress=snapshot(ingress);
-    const scope=await this.bindings.ensure(ingress.businessId,ingress.channel,ingress.account,ingress.recipient);
+    const {scope,key}=await this.bindings.ensureWithKey(ingress.businessId,ingress.channel,ingress.account,ingress.recipient);
     if (this.stopped) return null;
     const result=await this.repository.acceptOrdered(scope,ingress.eventId,ingress.order,undefined,{executionMs:nativeExecutionMsFor(this.options.controls(),scope.businessId)});
     this.event({stage:`native_${result.disposition.toLowerCase()}`,turnId:result.acceptance?.identity.turnId,channel:ingress.channel});
-    return snapshot({scope,eventId:ingress.eventId,order:ingress.order,result});
+    const admission = snapshot({scope,eventId:ingress.eventId,order:ingress.order,result});
+    this.historyBindings.set(admission, { recipient: ingress.recipient, key });
+    return admission;
   }
   admissionEnabledFor(businessId: number, channel?: KnowledgeScope['channel']): boolean {
     const controls = this.options.controls();
@@ -206,7 +210,7 @@ export class NativeKnowledgeRuntime {
   async beginIntake(ingress:NativeKnowledgeIngress, context:string, expectedConversationId?:string) {
     if(!this.admissionEnabledFor(ingress.businessId,ingress.channel))return null;
     const started = Date.now();
-    const scope=await this.bindings.ensure(ingress.businessId,ingress.channel,ingress.account,ingress.recipient);
+    const {scope,key}=await this.bindings.ensureWithKey(ingress.businessId,ingress.channel,ingress.account,ingress.recipient);
     if (this.stopped || expectedConversationId !== undefined && scope.conversationId !== expectedConversationId) return null;
     const owner=randomUUID();
     const controls=this.options.controls();
@@ -218,6 +222,7 @@ export class NativeKnowledgeRuntime {
     const accepted=await this.repository.intake(scope,ingress.eventId,ingress.order,'begin',owner,context.slice(0,4000),undefined,
       intakeExecutionMs(controls,scope.businessId,maxModels!==undefined&&this.brainV2Tenant(scope.businessId)),maxModels);
     const admission:NativeKnowledgeAdmission=snapshot({scope,eventId:ingress.eventId,order:ingress.order,result:accepted.result,intakeOwner:accepted.owner});
+    this.historyBindings.set(admission, { recipient: ingress.recipient, key });
     const run=accepted.result.acceptance?.inserted===true && accepted.state==='ROUTING' && accepted.owner===owner;
     const identity = accepted.result.acceptance?.identity;
     if (identity) emitDurableTiming({ turnId: identity.turnId, acceptedAt: identity.acceptedAt, channel: scope.channel },
@@ -255,9 +260,12 @@ export class NativeKnowledgeRuntime {
       'attachment', { durationMs: Date.now() - started, attached: identity.taskId !== null });
     return result;
   }
-  async history(admission:NativeKnowledgeAdmission,foreground:readonly any[]):Promise<KnowledgeInput['history']>{
+  async history(admission:NativeKnowledgeAdmission,foreground:readonly any[],
+    routing?: Readonly<{ recipient: string; limit: number }>):Promise<KnowledgeInput['history']>{
+    const binding = routing ? this.historyBindings.get(admission) : undefined;
+    if (routing && (!binding || binding.recipient !== routing.recipient)) return snapshot([]);
     const keep=(values:readonly any[])=>snapshot(values.filter(h=>['user','assistant'].includes(h.role)&&typeof h.content==='string'&&h.content.trim())
-      .slice(-4).map(h=>({role:h.role as 'user'|'assistant',content:h.content.slice(0,1200)})));
+      .slice(-(routing?.limit ?? 4)).map(h=>({role:h.role as 'user'|'assistant',content:h.content.slice(0,1200)})));
     const sequence=admission.result.acceptance?.identity.sequence;
     if(!sequence || sequence<2)return keep(foreground);
     const s=admission.scope;const {data:tasks,error}=await knowledgeDatabaseRead(this.options.db.from('odin_tasks').select('id,payload,knowledge_result,knowledge_result_digest,knowledge_turn_id')
@@ -265,8 +273,10 @@ export class NativeKnowledgeRuntime {
       .eq('knowledge_sequence',sequence-1).eq('knowledge_state','FINALIZED').limit(1));
     if(error)throw new Error('knowledge_history_read_failed');const previous=tasks?.[0];
     if(!previous)return keep(foreground);
-    const {data:out,error:outError}=await knowledgeDatabaseRead(this.options.db.from('odin_outbox').select('artifact').eq('business_id',s.businessId).eq('conversation_id',s.conversationId)
-      .eq('knowledge_task_id',previous.id).eq('knowledge_kind','final').eq('knowledge_state','SENT').limit(1));
+    let outbox = this.options.db.from('odin_outbox').select('artifact,provider_message_id').eq('business_id',s.businessId).eq('conversation_id',s.conversationId)
+      .eq('knowledge_task_id',previous.id).eq('knowledge_kind','final').eq('knowledge_state','SENT');
+    if (binding) outbox = outbox.eq('channel', s.channel).eq('recipient_key', binding.key).not('provider_message_id', 'is', null);
+    const {data:out,error:outError}=await knowledgeDatabaseRead(outbox.limit(1));
     if(outError)throw new Error('knowledge_history_read_failed');
     const raw=previous.knowledge_result;
     const dropPriorAnswer=()=>keep(foreground.filter(item=>item.role!=='assistant' || item.content!==raw?.text));
@@ -283,6 +293,13 @@ export class NativeKnowledgeRuntime {
         p_account:s.providerAccount,p_digest:previous.knowledge_result_digest,p_history:true,
       }));
       if(authorityError || data!==true)return dropPriorAnswer();
+    }
+    if (routing) {
+      // Remove only copies of this exact exchange. The preceding durable sequence belongs last.
+      return keep([...foreground.filter((entry, index) =>
+        !(entry.role === 'user' && entry.content === question && foreground[index + 1]?.role === 'assistant' && foreground[index + 1].content === answer) &&
+        !(entry.role === 'assistant' && entry.content === answer && foreground[index - 1]?.role === 'user' && foreground[index - 1].content === question)),
+      {role:'user',content:question},{role:'assistant',content:answer}]);
     }
     if(foreground.slice(-2).some(h=>h.role==='assistant'&&h.content===answer))return keep(foreground);
     return keep([...foreground,{role:'user',content:question},{role:'assistant',content:answer}]);

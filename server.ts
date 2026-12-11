@@ -76,7 +76,7 @@ console.info('[BrainV2Wiring]', JSON.stringify({ ...brainV2.status, durablePubli
 runOptionalDiagnostic(() => console.info('[SemanticAuthorityWiring]', JSON.stringify(semanticAuthorityWiring(process.env, routingContractVersion(), configuredSemanticCarriageEnabled()))));
 const referenceKnowledgeBinding: Pick<ReferenceExecutorDeps, 'owner' | 'transport' | 'remainingMs'> | undefined = brainV2.referenceBinding;
 import type { KnowledgeExecutor } from './src/p2/knowledge-runner';
-import { prepareLiteralTurn, type SharedTurnExecutionResult, hasConversationReference, hasExternalConversationReference, continuesReferenceClarification, referenceClarificationReply, mixedActionClarificationReply } from './src/ai/conversation-intent-continuity';
+import { prepareLiteralTurn, type SharedTurnExecutionResult, hasConversationReference, hasExternalConversationReference, continuesReferenceClarification, referenceClarificationReply, semanticClarificationReply, mixedActionClarificationReply } from './src/ai/conversation-intent-continuity';
 import { wholeQuestionInformationPlan, documentKnowledgeTopicsEligible, deterministicLocationPlan, literalInformationFallback, literalInformationPlan, knowledgeProposalAllowance, KNOWLEDGE_PLANNING_LIMIT_MS, KNOWLEDGE_VERIFICATION_MIN_MS } from './src/ai/knowledge-planning';
 import { hasBookingInterruption, isBookingResumeRequest, withoutNegatedBookingClauses, bookingPauseReply } from './src/ai/booking-interruption';
 import { numericalConstraintSafe, NUMERICAL_DIRECTION_GUIDANCE } from './src/ai/numerical-constraints';
@@ -252,7 +252,7 @@ import { understandBookingTurn } from "./src/ai/understanding/understand-booking
 import type { UnderstandingProviderInput } from "./src/ai/understanding/provider";
 import { createConfiguredUnderstandingShadowRuntime } from "./src/ai/understanding/shadow";
 import { createConfiguredUnderstandingProvider } from "./src/ai/understanding/config";
-import { SemanticRoutingRuntime, readSemanticRoutingConfig, boundedRoutingHistory, type RoutingConversation } from "./src/ai/understanding/routing/runtime";
+import { SemanticRoutingRuntime, readSemanticRoutingConfig, boundedRoutingHistory, ROUTING_HISTORY_DEFAULTS, type RoutingConversation } from "./src/ai/understanding/routing/runtime";
 import type { RouteDecision } from "./src/ai/understanding/routing/policy";
 import {
   resolveLanguageBrain,
@@ -405,6 +405,14 @@ function safeLogFingerprint(value: unknown): string | null {
   return crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
 }
 
+type MessengerIngressReason = 'secret_unavailable' | 'signature_missing' | 'signature_invalid' | 'trial_refused' |
+  'page_object_required' | 'messaging_entries_absent' | 'echo' | 'message_id_missing' | 'page_missing' |
+  'sender_missing' | 'unsupported_payload' | 'owner_scope_refused' | 'owner_intake_unavailable' |
+  'provider_order_missing' | 'durable_admission_refused' | 'duplicate_or_stale' | 'owner_binding_refused';
+function messengerIngressDiagnostic(reason: MessengerIngressReason) {
+  runOptionalDiagnostic(() => console.info('[MessengerIngress]', JSON.stringify({ reason })));
+}
+
 function verifyMetaWebhookSignature(req: express.Request, res: express.Response, next: express.NextFunction) {
   const instagramWebhook = req.path === '/webhook/instagram' ||
     (req.path === '/webhook' && req.body?.object === 'instagram');
@@ -430,7 +438,12 @@ function verifyMetaWebhookSignature(req: express.Request, res: express.Response,
     .map((value) => String(value || '').trim())
     .filter(Boolean);
 
-  if (usableSecrets.length === 0) return res.sendStatus(503);
+  const messengerRoute = req.path === '/webhook/messenger' || req.path === '/webhook/facebook' ||
+    req.path === '/webhook' && req.body?.object === 'page';
+  if (usableSecrets.length === 0) {
+    if (messengerRoute) messengerIngressDiagnostic('secret_unavailable');
+    return res.sendStatus(503);
+  }
 
   const signature = String(req.header('x-hub-signature-256') || '');
   const rawBody = (req as any).rawBody as Buffer | undefined;
@@ -440,12 +453,16 @@ function verifyMetaWebhookSignature(req: express.Request, res: express.Response,
   );
 
   if (!signatureValid) {
+    if (messengerRoute) messengerIngressDiagnostic(signature ? 'signature_invalid' : 'signature_missing');
     res.sendStatus(401);
     return;
   }
 
   if(trialModeOn()) {
-    try{return withVerifiedTrialMeta(rawBody!,()=>next());}catch{return res.sendStatus(403);}
+    try{return withVerifiedTrialMeta(rawBody!,()=>next());}catch{
+      if (messengerRoute) messengerIngressDiagnostic('trial_refused');
+      return res.sendStatus(403);
+    }
   }
   next();
 }
@@ -5705,12 +5722,37 @@ function runUnifiedConversationRequest<T>(work: () => Promise<T>, nativeChannel:
 }
 /** Conversation context for semantic understanding: the session's own (tenant/channel/customer-scoped) published history, the
  * authoritative booking state and the stored conversation language. Passed to the model as untrusted data, never as instructions. */
-function semanticRoutingConversation(sessionId: string, pending: any, history: unknown): RoutingConversation {
+const acknowledgedSemanticClarifications = new WeakMap<object, { question: string; at: number; sequence?: number }>();
+const nativeRoutingHistoryScopes = new WeakMap<object, { scope: string; earlier: WeakSet<object> }>();
+function nativeHistoryScope(businessId: number, channel: string, event: NativeKnowledgeEvent, intake?: NativeIntakeStore) {
+  return JSON.stringify([businessId, channel, event.account, event.recipient, intake?.admission.scope.conversationId ?? null]);
+}
+function scopedNativeRoutingHistory(sessionId: string, scope: string) {
+  const entries = chatSessions[sessionId];
+  const binding = entries && nativeRoutingHistoryScopes.get(entries);
+  return binding?.scope === scope ? entries.filter(entry => !binding.earlier.has(entry)) : [];
+}
+function bindNativeRoutingHistory(sessionId: string, scope: string) {
+  const entries = chatSessions[sessionId] ?? (chatSessions[sessionId] = []);
+  if (nativeRoutingHistoryScopes.get(entries)?.scope !== scope) {
+    // Older entries remain available to their existing callers. Only later entries
+    // are eligible for this scoped router, even if the adapter trims the array.
+    nativeRoutingHistoryScopes.set(entries, { scope, earlier: new WeakSet(entries.filter(entry => entry && typeof entry === 'object')) });
+  }
+}
+
+function semanticRoutingConversation(sessionId: string, pending: any, history: readonly any[], sequence?: number): RoutingConversation {
   const phase = pending ? getBookingPhase(pending) : null;
   const known = pending ? (['service', 'date', 'time', 'name', 'phone'] as const).filter(field =>
     field === 'service' ? !!pending.service : field === 'date' ? !!(pending.selectedDate || pending.dateTime) : field === 'time' ? !!pending.dateTime :
     field === 'name' ? !!pending.customerName : !!pending.customerPhone) : [];
-  const clarification = getActiveBusinessInformation(sessionId)?.referenceClarification ? getActiveBusinessInformation(sessionId)?.question : null;
+  const last = chatSessions[sessionId]?.at(-1);
+  const acknowledged = last?.role === 'assistant' && acknowledgedSemanticClarifications.get(last);
+  const semanticClarification = acknowledged && Date.now() - acknowledged.at < 2 * 60 * 1000 &&
+    (sequence === undefined ? acknowledged.sequence === undefined : acknowledged.sequence === sequence - 1) &&
+    history.at(-1)?.content === last.content ? acknowledged.question : null;
+  const previous = getActiveBusinessInformation(sessionId);
+  const clarification = semanticClarification || (previous?.referenceClarification ? previous.question : null);
   return { history: boundedRoutingHistory(Array.isArray(history) ? history : []),
     booking: phase && !['idle', 'completed'].includes(phase) ? { phase, operation: pending?.operation ? String(pending.operation) : null, knownFields: known,
       awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null,
@@ -5882,6 +5924,12 @@ function nativeDispatchTarget(channel: 'telegram' | 'whatsapp' | 'messenger' | '
       if (url.protocol !== 'https:' || init.method !== 'POST' || url.hostname !== 'api.telegram.org' || !token) return null;
       return { account: token.split(':')[0], recipient: String(body?.chat_id ?? ''), token, text: typeof body?.text === 'string' ? body.text : null };
     }
+    if (channel === 'instagram') {
+      if (url.protocol !== 'https:' || url.hostname !== 'graph.instagram.com' || init.method !== 'POST' ||
+          !/^\/v[0-9.]+\/me\/messages$/u.test(url.pathname)) return null;
+      return { account: null, recipient: String(body?.recipient?.id ?? ''), token: url.searchParams.get('access_token'),
+        text: typeof body?.message?.text === 'string' ? body.message.text : null };
+    }
     const meta = metaDispatchTarget(channel, input, init);
     const text = channel === 'whatsapp' ? body?.text?.body : body?.message?.text;
     return meta ? { ...meta, text: typeof text === 'string' ? text : null } : null;
@@ -5953,9 +6001,14 @@ function settleManagedReplyOutcome(intake: { foregroundUnresolved?: string; reco
 }
 /** Process-local published session history behind the shared ConversationContextSource interface (replaceable by durable memory). */
 const sessionConversationContext: ConversationContextSource = {
-  recent: scope => (Array.isArray(chatSessions[scope.sessionId]) ? chatSessions[scope.sessionId] : [])
-    .filter((entry: any) => (entry?.role === 'user' || entry?.role === 'assistant') && typeof entry?.content === 'string')
-    .map((entry: any): ConversationTurnText => ({ role: entry.role === 'user' ? 'customer' : 'assistant', text: entry.content })),
+  recent: scope => {
+    const route = semanticRouteScope.getStore();
+    const scoped = route?.sessionId === scope.sessionId ? route.history ??
+      (route.historyScope ? scopedNativeRoutingHistory(scope.sessionId, route.historyScope) : undefined) : undefined;
+    return (scoped ?? chatSessions[scope.sessionId] ?? [])
+      .filter((entry: any) => (entry?.role === 'user' || entry?.role === 'assistant') && typeof entry?.content === 'string')
+      .map((entry: any): ConversationTurnText => ({ role: entry.role === 'user' ? 'customer' : 'assistant', text: entry.content }));
+  },
 };
 type ManagedSelection = Readonly<{ route: SemanticRouteState; channel: 'telegram' | 'whatsapp' | 'messenger'; event: NativeKnowledgeEvent;
   intake: NativeIntakeStore; businessId: number; spendKey: string; pending: any }>;
@@ -6066,17 +6119,37 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     ? `tg:${businessId}:${telegramTokenFingerprint(String(config?.telegramToken || ''))}:${event.recipient}`
     : getScopedChannelSessionId(channel, event.recipient, config, event.account);
   let pending: any;
-  try { pending = await loadPendingBooking(sessionId, channel, config, { throwOnReadFailure: true }); }
+  try { pending = await loadPendingBooking(sessionId, channel, config, { throwOnReadFailure: true, readOnly: routing.mode !== 'shadow' }); }
   catch { return { text: routedText, decision: null, legacyBookingFallback: routing.mode !== 'shadow' }; }
   const phase = pending ? getBookingPhase(pending) : null;
   const active = phase && !['idle', 'completed'].includes(phase) ? { phase, awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null;
   const spendKey = routingSpendKey({ businessId, channel, account: String(event.account || ''), eventId: String(event.eventId || '') });
+  const intake = nativeIntakeScope.getStore();
+  const admitted = intake?.admission;
+  const historyScope = nativeHistoryScope(businessId, channel, event, intake);
+  const local = routing.mode === 'shadow' ? chatSessions[sessionId] || [] : scopedNativeRoutingHistory(sessionId, historyScope);
+  const foreground = local.slice(-ROUTING_HISTORY_DEFAULTS.turns).map(entry => ({ role: entry?.role, content: entry?.content }));
+  let history: KnowledgeInput['history'] | undefined;
+  let historyUnavailable = false;
+  if (routing.mode !== 'shadow' && intake && admitted?.eventId === event.eventId &&
+      admitted.scope.businessId === businessId && admitted.scope.channel === channel && admitted.scope.providerAccount === event.account) {
+    try { history = await intake.runtime.history(admitted, foreground, { recipient: event.recipient, limit: ROUTING_HISTORY_DEFAULTS.turns }); }
+    catch {
+      historyUnavailable = true;
+      runOptionalDiagnostic(() => console.warn('[AsyncKnowledge]', { stage: 'routing_history_unavailable', channel,
+        turnId: admitted.result.acceptance?.identity.turnId }));
+    }
+  }
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
-    message: routedText, context: { activeBooking: active }, conversation: semanticRoutingConversation(sessionId, pending, chatSessions[sessionId]),
+    diagnosticTurnId: admitted?.result.acceptance?.identity.turnId,
+    message: routedText, context: { activeBooking: active },
+    conversation: semanticRoutingConversation(sessionId, pending, history ?? foreground, admitted?.result.acceptance?.identity.sequence),
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   if (routed?.outcome === 'skipped') return null;
+  if (routed?.applied) bindNativeRoutingHistory(sessionId, historyScope);
   return { text: routedText, decision: routed?.applied ?? null, currentLanguage: routed?.currentLanguage, sessionId, businessId, config,
+    history, historyUnavailable, ...(routed?.applied ? { historyScope } : {}),
     ...(spendKey ? { spendKey } : {}),
     routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
     ...(routing.mode !== 'shadow' && routed?.outcome === 'unavailable' && routed.failure ? { routingFailure: routed.failure } : {}),
@@ -6184,6 +6257,10 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
   handler:(checkNativeInbox?:()=>Promise<boolean>)=>Promise<boolean>):Promise<boolean> {
   const metaRollout = channel === 'telegram' ? undefined : metaRolloutConfiguration();
   const identity = { channel, account, recipient };
+  const skipped = (reason: MessengerIngressReason) => {
+    if (channel === 'messenger') messengerIngressDiagnostic(reason);
+    return true;
+  };
   if(trialModeOn()) {
     if(isExplicitBusinessActionRequest(text))return true;
     const connection=async()=>{
@@ -6219,11 +6296,11 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
   const decision = metaRollout && authorizeMetaOwner(metaRollout, {
     ...identity, ...(Number.isSafeInteger(businessId) && businessId>0 ? { businessId } : {}),
   });
-  if (decision?.kind === 'deny') return true;
+  if (decision?.kind === 'deny') return skipped('owner_scope_refused');
   const metaTarget = decision?.kind === 'owner' ? decision.target : undefined;
   if (metaTarget && (metaTarget.businessId !== businessId || channel === 'instagram' || !text.trim() ||
       (channel === 'whatsapp' ? event?.type !== 'text' : !!event?.postback || !!event?.message?.attachments?.length) ||
-      !canonicalMessageSpendPossible(businessId) || !runtime?.admissionEnabledFor(businessId, channel))) return true;
+      !canonicalMessageSpendPossible(businessId) || !runtime?.admissionEnabledFor(businessId, channel))) return skipped('owner_intake_unavailable');
   if (!runtime?.admissionEnabledFor(businessId, channel) || metaRollout && !metaTarget) {
     if(!Number.isSafeInteger(businessId) || businessId<=0 ||
       (channel==='telegram' && (!config?.telegramBusinessResolved ||
@@ -6235,15 +6312,15 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
       if(error)throw new Error('knowledge_replay_inbox_unavailable');
       return Boolean(data);
     } : undefined;
-    if(await checkNativeInbox?.() || await inboundClaimExists(nativeInboundClaimScope(businessId,channel,account),channel,eventId))return true;
+    if(await checkNativeInbox?.() || await inboundClaimExists(nativeInboundClaimScope(businessId,channel,account),channel,eventId))return skipped('duplicate_or_stale');
     return handler(checkNativeInbox);
   }
   const order = nativeKnowledgeOrder(channel, event);
-  if (metaTarget && !order) return true;
+  if (metaTarget && !order) return skipped('provider_order_missing');
   const intake=await runtime.beginIntake({businessId,channel,account,recipient,eventId,order},text,metaTarget?.conversationId);
-  if (!intake && metaTarget) return true;
+  if (!intake && metaTarget) return skipped('durable_admission_refused');
   if(!intake)throw new Error('knowledge_intake_unavailable');
-  if(!intake.run)return true;
+  if(!intake.run)return skipped('duplicate_or_stale');
   return nativeIntakeScope.run({runtime,admission:intake.admission},async()=>{
     if (metaTarget) {
       const admission = intake.admission;
@@ -6256,7 +6333,7 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
         });
       if (!proof || !await proof.current()) {
         await runtime.finishIntake(admission, 'finish');
-        return true;
+        return skipped('owner_binding_refused');
       }
       if (!await withMetaOwnerCanarySpend(proof, handler)) throw new Error('knowledge_intake_foreground_claim_unavailable');
     } else if(!await handler())throw new Error('knowledge_intake_foreground_claim_unavailable');
@@ -6336,6 +6413,11 @@ function directConfiguredMixedPlan(question:string,businessConfig:any,referenceR
 // Semantic routing (default OFF). Applies only to the exact turn text it classified.
 type SemanticRouteState = { text: string; decision: RouteDecision | null; native?: boolean;
   currentLanguage?: string;
+  history?: KnowledgeInput['history'];
+  historyScope?: string;
+  historyUnavailable?: boolean;
+  clarificationConsumed?: boolean;
+  clarificationReply?: string;
   routingUnavailable?: boolean;
   /** The classifier's failure category when routingUnavailable (content-free; diagnostics and recovery only). */
   routingFailure?: string;
@@ -14782,7 +14864,7 @@ async function loadPendingBooking(
   chatId: string,
   platform: string,
   businessConfig: any,
-  options: { throwOnReadFailure?: boolean } = {},
+  options: { throwOnReadFailure?: boolean; readOnly?: boolean } = {},
 ) {
   if (pendingBookings[chatId]) {
     const inMemory = pendingBookings[chatId];
@@ -14801,10 +14883,11 @@ async function loadPendingBooking(
         ownershipMatch: false,
         staleStateReason: "owner_mismatch"
       });
-      delete pendingBookings[chatId];
+      if (!options.readOnly) delete pendingBookings[chatId];
       return null;
     }
     if (isPendingBookingExpired(pendingBookings[chatId])) {
+      if (options.readOnly) return null;
       console.log("[DeterministicBooking]", { event: "expired_memory_state_cleared", sessionKey: safeLogFingerprint(chatId) });
       await clearPendingBooking(chatId);
       clearConversationFlowLanguage(chatId);
@@ -14812,6 +14895,7 @@ async function loadPendingBooking(
     }
     const normalized = normalizePendingBookingState(inMemory);
     if (!normalized.state) {
+      if (options.readOnly) return null;
       console.warn("[BookingStateReset]", {
         channel: normalizePlatformName(platform),
         stateVersion: Number(inMemory.bookingStateVersion || 0),
@@ -14821,6 +14905,8 @@ async function loadPendingBooking(
       await clearPendingBooking(chatId);
       return null;
     }
+    if (options.readOnly) return { ...inMemory, ...normalized.state,
+      status: normalized.state.status === 'awaiting_slot_selection' ? 'awaiting_time_selection' : normalized.state.status };
     Object.assign(inMemory, normalized.state);
     if (normalized.migratedFromVersion !== null || normalized.repairs.length > 0) {
       console.log("[BookingStateNormalized]", {
@@ -14903,6 +14989,7 @@ async function loadPendingBooking(
     };
     const normalized = normalizePendingBookingState(pending);
     if (!normalized.state) {
+      if (options.readOnly) return null;
       console.warn("[BookingStateReset]", {
         channel: normalizePlatformName(platform),
         stateVersion: Number(pending.bookingStateVersion || 0),
@@ -14940,7 +15027,7 @@ async function loadPendingBooking(
         ownershipMatch: false,
         staleStateReason: "owner_mismatch"
       });
-      delete pendingBookings[chatId];
+      if (!options.readOnly) delete pendingBookings[chatId];
       return null;
     }
     if (
@@ -14952,11 +15039,13 @@ async function loadPendingBooking(
       pending.status !== "awaiting_date_or_time"
     ) return null;
     if (isPendingBookingExpired(pending)) {
+      if (options.readOnly) return null;
       console.log("[DeterministicBooking]", { event: "expired_database_state_cleared", sessionKey: safeLogFingerprint(chatId) });
       await clearPendingBooking(chatId, data);
       clearConversationFlowLanguage(chatId);
       return null;
     }
+    if (options.readOnly) return pending;
     pendingBookings[chatId] = pending;
     console.log("[DeterministicBooking]", { event: "database_state_restored", sessionKey: safeLogFingerprint(chatId) });
     return pending;
@@ -19646,6 +19735,7 @@ async function handleUnifiedBookingEngine(params: UnifiedBookingEngineParams): P
         }
 
         let finalReply = String(reply || "").trim();
+        if (semanticRouteScope.getStore()?.clarificationReply === finalReply) return params.send(finalReply);
         const isFirstIdentityReply = await isFirstAssistantReplyInConversationWindow(
           params.recipientUserId,
           params.postProcessPlatform,
@@ -19748,10 +19838,93 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
       : routed.decision?.lane === 'legacy') }, () => executeLiteralTurn(params));
 }
 
+function clarificationLanguage(sessionId: string, text: string, config: any, route: SemanticRouteState) {
+  return supportedLanguage(isExplicitLanguageSwitch(languageInstructionText(text)) ||
+    detectStrongLatestLanguage(text, config) || route.currentLanguage || getStoredFlowLanguage(sessionId) ||
+    normalizeSupportedConversationLanguage(config?.language));
+}
+
+async function executeSemanticClarification(params: UnifiedBookingEngineParams, route: SemanticRouteState): Promise<SharedTurnExecutionResult> {
+  const { sessionId, platformName: channel, text } = params;
+  const result = { kind: 'handled', preparation: { kind: 'single',
+    clauses: [{ kind: 'unclassified', text }], executionOrder: [0] } } as const;
+  if (route.clarificationConsumed) return result;
+  route.clarificationConsumed = true;
+
+  const state = knowledgeTurnScope.getStore(), event = state?.nativeEvent, intake = nativeIntakeScope.getStore();
+  const admission = intake?.admission, identity = admission?.result.acceptance?.identity;
+  const requiresNativeAuthority = ownerCanarySpendActive() || Boolean(intake);
+  const eventMatches = event && state.nativeChannel === channel && event.recipient === params.recipientUserId;
+  if ((route.sessionId && route.sessionId !== sessionId) || ((route.native || event || requiresNativeAuthority) && !eventMatches) ||
+      (requiresNativeAuthority && (!admission?.intakeOwner || !event || admission.eventId !== event.eventId ||
+        identity?.eventId !== event.eventId || !Number.isSafeInteger(identity?.expiresAt) ||
+        admission.scope.businessId !== Number(getBusinessIdFromConfig(params.businessConfig)) ||
+        admission.scope.channel !== channel || admission.scope.providerAccount !== event.account))) {
+    if (intake) intake.foregroundUnresolved = 'not_sent';
+    return result;
+  }
+  const history = route.history ?? (route.historyScope ? scopedNativeRoutingHistory(sessionId, route.historyScope) : params.history);
+  const previous = history.at(-1);
+  const language = state?.replyLanguage || clarificationLanguage(sessionId, text, params.businessConfig, route);
+  const reply = semanticClarificationReply(language, previous?.role === 'assistant' ? previous.content : '', route.decision?.clarificationCandidates);
+  const authority = event && intake ? nativeDeliveryAuthority(channel, event, intake) : undefined;
+  let delivery: ReturnType<typeof classifyNativeSendResponse>['kind'] | undefined;
+  const observed: ProviderDispatchObservation = {
+    posted: false,
+    authorize: async (input, init) => {
+      if (!event || !requestSecurity.current() || (requiresNativeAuthority && !authority)) return 'clarification_scope_unavailable';
+      const target = nativeDispatchTarget(channel, input, init);
+      if (!target || target.text !== reply || target.recipient !== event.recipient ||
+          target.account !== null && target.account !== event.account) return 'dispatch_target_mismatch';
+      if (authority) {
+        const final = await authority();
+        if ('refusal' in final) return final.refusal;
+        if (target.token !== final.live.connection.credential.accessToken) return 'dispatch_target_mismatch';
+      }
+      const at = event.order?.atMs;
+      const now = Date.now();
+      if (channel !== 'telegram' && (typeof at !== 'number' || at > now || now - at >= 86_400_000))
+        return 'reply_window_closed';
+      if (requiresNativeAuthority && now >= identity!.expiresAt) return 'intake_deadline';
+      return requestSecurity.current() ? null : 'request_superseded';
+    },
+    acknowledge: (response, data) => {
+      delivery = classifyNativeSendResponse(channel, event!.recipient, response, data).kind;
+      // Do not let an HTTP 200 without a matching provider message register as an adapter success.
+      if (response.ok && delivery !== 'API_ACCEPTED') throw new Error('clarification_acknowledgement_unconfirmed');
+    },
+  };
+  route.clarificationReply = reply;
+  let accepted = false;
+  try {
+    const sent = event ? await providerDispatchObservation.run(observed, () => params.send(reply)) : await params.send(reply);
+    accepted = sent === true && (!event || observed.posted && delivery === 'API_ACCEPTED');
+  } finally {
+    delete route.clarificationReply;
+    if (!accepted && intake) intake.foregroundUnresolved = !observed.posted ? 'not_sent'
+      : delivery === 'DEFINITIVELY_UNSENT' ? 'provider_rejected' : 'ambiguous';
+  }
+  if (accepted && (!event || requestSecurity.current())) {
+    if (route.historyScope) bindNativeRoutingHistory(sessionId, route.historyScope);
+    appendLocalHistory(sessionId, text, reply);
+    acknowledgedSemanticClarifications.set(chatSessions[sessionId].at(-1), {
+      question: normalizeConversationText(text).slice(0, 600), at: Date.now(),
+      sequence: intake?.admission.result.acceptance?.identity.sequence,
+    });
+    try {
+      // History recording must never send a Telegram diagnostic to a customer if persistence fails.
+      await postProcessMessage(params.recipientUserId, params.postProcessPlatform, text, reply,
+        undefined, undefined, getBusinessIdFromConfig(params.businessConfig));
+    } catch { runOptionalDiagnostic(() => console.warn('[SemanticClarification]', { channel, stage: 'history_unavailable' })); }
+  }
+  return result;
+}
+
 async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<SharedTurnExecutionResult> {
   const text = normalizeConversationText(params.text);
   const scope = semanticRouteScope.getStore();
   const routeState = scope?.text === text ? scope : undefined;
+  if (routeState?.decision?.lane === 'clarify') return executeSemanticClarification(params, routeState);
   const semanticParts = routeState?.decision?.lane === 'mixed' ? routeState.decision.parts : null;
   // A booking fragment can request preliminary guidance only on a fresh booking. When an appointment flow already exists,
   // answer the information clause without processing either a semantic or a legacy booking fragment as consent.
@@ -19769,14 +19942,20 @@ async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<S
     : routeState?.decision?.lane === 'knowledge'
       // The applied information decision covers the entire turn.
       ? { kind: 'single' as const, clauses: [{ kind: 'information' as const, text: params.text }], executionOrder: [0] }
-      : prepareLiteralTurn(text, clause =>
-        isExplicitBusinessActionRequest(clause) ||
-        (!isBusinessInformationQuestion(clause) && (isRescheduleIntent(clause) || isCancellationIntent(clause))));
+      : routeState?.decision?.knowledge === 'deny'
+        // A lexical split would lose the exact-text deny on its child clauses.
+        ? { kind: 'single' as const, clauses: [{ kind: 'unclassified' as const, text }], executionOrder: [0] }
+        : prepareLiteralTurn(text, clause =>
+          isExplicitBusinessActionRequest(clause) ||
+          (!isBusinessInformationQuestion(clause) && (isRescheduleIntent(clause) || isCancellationIntent(clause))));
   const knowledgeState=knowledgeTurnScope.getStore();
   if(knowledgeState && preparation.kind==='mixed')knowledgeState.mixedRequest=true;
-  let history = preparation.kind === 'mixed' ? immutable(params.history || []) : params.history;
+  const localHistory = routeState?.historyScope ? scopedNativeRoutingHistory(params.sessionId, routeState.historyScope) : params.history;
+  let history = preparation.kind === 'mixed' ? immutable(localHistory || []) : localHistory;
   const native = knowledgeTurnScope.getStore()?.nativeAsync;
-  if (native?.admission && native.runtime) {
+  if (routeState?.history) history = [...routeState.history];
+  else if (routeState?.historyUnavailable) { if (native) native.failed = true; }
+  else if (native?.admission && native.runtime) {
     try { history = immutable([...(await native.runtime.history(native.admission, history || []))]); }
     catch { native.failed=true; runOptionalDiagnostic(()=>console.error('[AsyncKnowledge]',{stage:'history_unavailable'})); }
   }
@@ -19831,7 +20010,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   const clarification = previousInformation?.referenceClarification &&
     String(getBusinessIdFromConfig(previousInformation.businessConfig)) === String(getBusinessIdFromConfig(businessConfig))
     ? previousInformation : null;
-  const clarifiesReference = Boolean(clarification && continuesReferenceClarification(text) && !isExplicitBusinessActionRequest(text) &&
+  const clarifiesReference = Boolean(semanticKnowledgeOverride(text) === null && clarification && continuesReferenceClarification(text) && !isExplicitBusinessActionRequest(text) &&
     !isBookingResumeRequest(text) && !isWholeDayAvailabilityRequest(text) &&
     operationFromCurrentIntent(detectNormalizedIntent(text)) === "none" && !isRescheduleIntent(text) && !isCancellationIntent(text));
   const informationQuestion = clarifiesReference && clarification
@@ -28322,7 +28501,8 @@ async function processTelegramUpdateClaimedInternal(
     // generateSecureConversationContent applies) may continue to the shared engine; every other turn keeps the fact-free fallback.
     if (ownerCanarySpendActive() && !await managedGeneralConversationSelection(telegramSessionId)) {
       await sendTelegramPreferredReply({ sessionId: telegramSessionId, chatId: chatId.toString(),
-        reply: knowledgeUnavailableReply(inboundUsageLanguage), inputMode: 'text', config,
+        reply: semanticRouteScope.getStore()?.routingUnavailable ? getErrorMessageByLanguage(inboundUsageLanguage)
+          : knowledgeUnavailableReply(inboundUsageLanguage), inputMode: 'text', config,
         source: 'owner_canary_unmanaged_fallback', turnSequence: telegramTurnSequence });
       return;
     }
@@ -29271,7 +29451,16 @@ function getConversationLanguage(chatId: string, latestText?: string, businessCo
 }
 
 async function prepareConversationLanguageForTurn(chatId: string, latestText: string, businessConfig?: any): Promise<string> {
-  const info = isBusinessInformationQuestion(latestText);
+  const route = semanticRouteScope.getStore();
+  if (route?.decision?.lane === 'clarify' && route.text === normalizeConversationText(latestText)) {
+    const language = clarificationLanguage(chatId, latestText, businessConfig, route);
+    clearBusinessInformationTiming(chatId);
+    const state = knowledgeTurnScope.getStore();
+    if (state) state.replyLanguage = language;
+    return language;
+  }
+  const semantic = semanticKnowledgeOverride(latestText);
+  const info = semantic === null ? isBusinessInformationQuestion(latestText) : semantic === 'admit';
   if (info) beginBusinessInformationTiming(chatId, latestText, getBusinessIdFromConfig(businessConfig));
   else clearBusinessInformationTiming(chatId);
   const started = Date.now();
@@ -31301,6 +31490,7 @@ function prepareMetaOutboundText(
   outboundContext: MetaOutboundContext,
 ): string {
   if (outboundContext === "proactive") return String(text || "").trim();
+  if (semanticRouteScope.getStore()?.clarificationReply === text && requestSecurity.current()) return text;
   return guardCustomerFacingReply(sessionId, text);
 }
 
@@ -32104,11 +32294,9 @@ async function processWhatsAppMessageClaimedInternal(
 
     // Stateful short replies only have meaning after durable booking state is
     // restored. Keep the old fast path for conversations with no active state.
-    const whatsappRoutingPlan = await planWhatsAppStateFirstRouting(
-      chatId,
-      textMessage,
-      businessConfig,
-    );
+    const clarify = semanticRouteScope.getStore()?.decision?.lane === 'clarify' && semanticDecisionApplies(textMessage);
+    const whatsappRoutingPlan = clarify ? { authoritativeStatePresent: true, intent: 'normal' as const }
+      : await planWhatsAppStateFirstRouting(chatId, textMessage, businessConfig);
     const whatsappHasAuthoritativeState = whatsappRoutingPlan.authoritativeStatePresent;
     let whatsappUnifiedAttempted = false;
     if (whatsappHasAuthoritativeState) {
@@ -33284,13 +33472,13 @@ Never mention internal tools, AI, databases, prompts, or webhooks.
 }
 
 async function processMessengerUpdate(webhookEvent: any, config: any, platform: string = "messenger-webhook") {
-  if (webhookEvent?.message?.is_echo) return;
+  if (webhookEvent?.message?.is_echo) return messengerIngressDiagnostic('echo');
   const messageId = String(webhookEvent?.message?.mid || webhookEvent?.postback?.mid || "").trim();
   const tenantScope = String(webhookEvent?.recipient?.id || "").trim();
   if (!messageId || !tenantScope) {
-    console.warn("[Idempotency] Messenger message refused: exact message id or tenant scope is missing.");
-    return;
+    return messengerIngressDiagnostic(messageId ? 'page_missing' : 'message_id_missing');
   }
+  if (!webhookEvent?.sender?.id) return messengerIngressDiagnostic('sender_missing');
   return runNativeIntake('messenger',webhookEvent,config,tenantScope,String(webhookEvent.sender?.id||''),messageId,String(webhookEvent.message?.text||''),checkNativeInbox=>runWithInboundMessageClaim({
     checkNativeInbox,
     tenantScope,
@@ -33434,7 +33622,7 @@ async function processMessengerUpdateClaimedInternal(
   const isVoiceMessage = Boolean(audioUrl && !textMessage);
 
   if (!senderId || !recipientId || (!textMessage && !audioUrl)) {
-    console.log("Messenger webhook ignored: no supported text/audio message payload.");
+    messengerIngressDiagnostic('unsupported_payload');
     return;
   }
 
@@ -35244,6 +35432,7 @@ async function startServer() {
       }
       } else if (body.object === "page") {
       intakeAck.acknowledge();
+      if (!(body.entry || []).some((entry: any) => entry?.messaging?.length)) messengerIngressDiagnostic('messaging_entries_absent');
 
       for (const entry of body.entry || []) {
         for (const webhookEvent of entry.messaging || []) {
@@ -35304,10 +35493,12 @@ async function startServer() {
     const intakeAck = new NativeIntakeAcknowledgement(nativeAsyncControls().admission,res);
 
     if (body.object !== "page") {
+      messengerIngressDiagnostic('page_object_required');
       return res.sendStatus(404);
     }
 
     intakeAck.acknowledge();
+    if (!(body.entry || []).some((entry: any) => entry?.messaging?.length)) messengerIngressDiagnostic('messaging_entries_absent');
 
     for (const entry of body.entry || []) {
       for (const webhookEvent of entry.messaging || []) {
@@ -35347,10 +35538,12 @@ async function startServer() {
     const intakeAck = new NativeIntakeAcknowledgement(nativeAsyncControls().admission,res);
 
     if (body.object !== "page") {
+      messengerIngressDiagnostic('page_object_required');
       return res.sendStatus(404);
     }
 
     intakeAck.acknowledge();
+    if (!(body.entry || []).some((entry: any) => entry?.messaging?.length)) messengerIngressDiagnostic('messaging_entries_absent');
 
     for (const entry of body.entry || []) {
       for (const change of entry.changes || []) {

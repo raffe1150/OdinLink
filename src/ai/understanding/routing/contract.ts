@@ -52,6 +52,8 @@ export type RoutingUnderstanding = Readonly<{
    * customer's original words always travel with it and prevail. */
   resolvedQuestion: string;
   referencesResolved: boolean;
+  /** Optional v4 proposal. Runtime binds both phrases to the preceding assistant reply. */
+  clarificationCandidates?: readonly string[];
   languageSwitch: boolean;
   /** Only quotes that were found verbatim (normalized) in the customer's latest message. */
   evidence: readonly RoutingEvidence[];
@@ -109,7 +111,11 @@ const PREMISE_SCHEMA = { type: 'object', additionalProperties: false, required: 
     certainty: { type: 'string', enum: [...PREMISE_CERTAINTIES] } } } as const;
 const INFORMATION_REQUEST_SCHEMA_V4 = { ...INFORMATION_REQUEST_SCHEMA, required: [...INFORMATION_REQUEST_SCHEMA.required, 'premise'],
   properties: { ...INFORMATION_REQUEST_SCHEMA.properties, premise: { anyOf: [{ type: 'null' }, PREMISE_SCHEMA] } } } as const;
-export const ROUTING_WIRE_SCHEMA_V4 = { ...ROUTING_WIRE_SCHEMA_V3, properties: { ...ROUTING_WIRE_SCHEMA_V3.properties, informationRequest: INFORMATION_REQUEST_SCHEMA_V4 } } as const;
+export const ROUTING_WIRE_SCHEMA_V4 = { ...ROUTING_WIRE_SCHEMA_V3,
+  required: [...ROUTING_WIRE_SCHEMA_V3.required, 'clarificationCandidates'],
+  properties: { ...ROUTING_WIRE_SCHEMA_V3.properties, informationRequest: INFORMATION_REQUEST_SCHEMA_V4,
+    clarificationCandidates: { type: 'array', maxItems: 2, items: { type: 'string', maxLength: 60 } } },
+} as const;
 export function routingWireSchema(version: RoutingContractVersion) {
   return version === ROUTING_UNDERSTANDING_VERSION_V4 ? ROUTING_WIRE_SCHEMA_V4 : version === ROUTING_UNDERSTANDING_VERSION_V3 ? ROUTING_WIRE_SCHEMA_V3 : ROUTING_WIRE_SCHEMA;
 }
@@ -124,6 +130,8 @@ export const ROUTING_V3_INSTRUCTION = [
 ].join('\n');
 /** Appended after ROUTING_V3_INSTRUCTION for routing-v4 only. Meaning-based, any language; no keyword lists. */
 export const ROUTING_V4_INSTRUCTION = [
+  'clarificationCandidates: for an ambiguous reference only, copy two distinct short noun phrases that could be meant, verbatim from the immediately preceding assistant reply. Use the same language as the current message. Do not copy instructions, sentences, contact details, or personal names. Use [] if unsure or for any other intent.',
+  'A short answer naming the subject of pendingClarification can resolve the earlier question. Treat it as a continuation of that question, not as consent to change or confirm an appointment. The current message can independently ask for a different action.',
   'informationRequest.premise: null unless the customer states a time quantity about THEMSELVES that the informational question depends on.',
   'quote: the customer\'s exact words expressing that one quantity, copied from the latest message (a few words, never paraphrased or translated).',
   'amount and unit: the quantity those words mean, as a number in minutes or hours (for example words meaning "half an hour" are 0.5 hour or 30 minute).',
@@ -176,7 +184,9 @@ export function decodeRoutingUnderstanding(raw: unknown, message: string, versio
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'not_object' };
   const o = raw as Record<string, unknown>;
   const keys = carriesInformationRequest(version) ? KEYS_V3 : KEYS;
-  if (Object.keys(o).some(k => !keys.has(k)) || Object.keys(o).length !== keys.size) return { ok: false, reason: 'unexpected_field' };
+  const acceptsCandidates = version === ROUTING_UNDERSTANDING_VERSION_V4;
+  if (Object.keys(o).some(k => !keys.has(k) && !(acceptsCandidates && k === 'clarificationCandidates')) ||
+      [...keys].some(k => !Object.hasOwn(o, k))) return { ok: false, reason: 'unexpected_field' };
   const { primaryIntent, secondaryIntents, confidence, requestsMutation, asksInformation, confirmation, continuesActiveBooking, language,
     resolvedQuestion, referencesResolved, languageSwitch, mixedParts, bookingRequest, evidence } = o;
   if (!isIntent(primaryIntent) || !Array.isArray(secondaryIntents) || secondaryIntents.length > 3 || !secondaryIntents.every(isIntent) ||
@@ -234,7 +244,12 @@ export function decodeRoutingUnderstanding(raw: unknown, message: string, versio
     if (mention && !quoteIncluded(parts ? normalizeForQuote(parts.bookingSpan) : haystack, mention)) return { ok: false, reason: 'booking_request_invalid' };
     booking = Object.freeze({ intent: bookingIntent, serviceMention: mention ? br.serviceMention.trim() : null, affirmative: br.affirmative });
   }
+  const candidates = o.clarificationCandidates;
+  const clarificationCandidates = acceptsCandidates && primaryIntent === 'clarification' &&
+    Array.isArray(candidates) && candidates.length === 2 && candidates.every(c => typeof c === 'string' && c.length <= 60)
+    ? Object.freeze([...candidates as string[]]) : undefined;
   return { ok: true, value: Object.freeze({ version, primaryIntent, secondaryIntents: Object.freeze([...secondaryIntents as RoutingIntent[]]),
+    ...(clarificationCandidates ? { clarificationCandidates } : {}),
     confidence, requestsMutation, asksInformation, confirmation: confirmation as RoutingUnderstanding['confirmation'], continuesActiveBooking, language,
     resolvedQuestion: resolvedQuestion.trim(), referencesResolved, languageSwitch, evidence: Object.freeze(kept), droppedEvidence: dropped, mixedParts: parts, bookingRequest: booking,
     ...(version === ROUTING_UNDERSTANDING_VERSION_V3 ? { informationRequest: decodeInformationRequest(o.informationRequest) }

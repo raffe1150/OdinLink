@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hasConversationReference, hasExternalConversationReference, referenceClarificationReply, splitMixedBusinessRequest, prepareLiteralTurn } from './conversation-intent-continuity';
+import { hasConversationReference, hasExternalConversationReference, referenceClarificationReply, semanticClarificationReply, splitMixedBusinessRequest, prepareLiteralTurn } from './conversation-intent-continuity';
 import { literalInformationFallback } from './knowledge-planning';
 import { parseRequestedFacets } from './business-information-answer-plan';
 import { firstVisitCases, firstVisitQuestion } from '../../tests/fixtures/first-visit-planning-recovery';
@@ -121,3 +121,21 @@ for (const text of [
  'Book me in tomorrow at 10, my number is 0701234567, and is parking free?',
 ]) test(`a genuine action plus information request still splits: ${text}`, () =>
  assert.equal(prepareLiteralTurn(text).kind, 'mixed'));
+
+for (const [language, previous, first, second] of [
+  ['en', 'Remember your booking confirmation and water bottle.', 'booking confirmation', 'water bottle'],
+  ['sv', 'Ta med bokningsbekräftelse och vattenflaska.', 'bokningsbekräftelse', 'vattenflaska'],
+  ['de', 'Bringen Sie die Buchungsbestätigung und Ihre Wasserflasche mit.', 'Buchungsbestätigung', 'Wasserflasche'],
+  ['es', 'Trae el comprobante y tu botella de agua.', 'comprobante', 'botella de agua'],
+  ['fa', 'تأییدیه رزرو و بطری آب شخصی را همراه بیاورید.', 'تأییدیه رزرو', 'بطری آب شخصی'],
+  ['ar', 'أحضر تأكيد الحجز وزجاجة الماء.', 'تأكيد الحجز', 'زجاجة الماء'],
+] as const) test(`semantic ambiguity uses only bounded references in ${language}`, () => {
+  const contextual = semanticClarificationReply(language, previous, [first, second]);
+  assert.ok(contextual.includes(first) && contextual.includes(second));
+  assert.match(contextual, /[?؟]$/u);
+  const generic = semanticClarificationReply(language, previous);
+  assert.match(generic, /[?؟]$/u);
+  assert.equal(semanticClarificationReply(language, previous, [first, 'Unseen name']), generic);
+  assert.equal(semanticClarificationReply(language, previous, [first, first]), generic);
+  assert.equal(semanticClarificationReply(language, previous, [first, '<script>']), generic);
+});

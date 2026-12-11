@@ -8,6 +8,8 @@ import { readFileSync } from 'node:fs';
 import { DisposableNativeKnowledgeDatabase } from '../../tests/helpers/disposable-native-knowledge-db';
 import { incidentConfig, incidentFlags } from '../../tests/helpers/p0-incident-knowledge';
 import { NativeKnowledgeRuntime } from '../p2/native-knowledge-runtime';
+import { captureVerified, type KnowledgeScope } from '../p2/knowledge-lifecycle';
+import { SupabaseOrderedKnowledgeRepository } from '../p2/supabase-ordered-knowledge-repository';
 import { configureCanonicalMessageSpend } from './knowledge-model-policy';
 import { CURRENT_BOOKING_STATE_VERSION } from './booking-operation-state';
 import { createAccountedRoutingClassifier, } from './understanding/routing/money';
@@ -24,7 +26,7 @@ const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../se
 type Channel = 'whatsapp' | 'messenger' | 'instagram' | 'telegram';
 // Telegram update ids are process-wide (the adapter's update deduplication outlives one harness): never reuse one across tests.
 let telegramUpdateId = 700000;
-type RoutingMode = 'timeout' | 'invalid' | 'provider_error' | 'budget' | 'general' | 'knowledge';
+type RoutingMode = 'timeout' | 'invalid' | 'provider_error' | 'budget' | 'general' | 'knowledge' | 'clarify';
 type DeliveryMode = 'ok' | 'reject' | 'revoked' | 'error500' | 'throw' | 'crash'
   // HTTP 200 without a provider acknowledgement: an error payload, no message id, a malformed body, Telegram ok=false.
   | 'error200' | 'noid' | 'malformed' | 'tg_notok';
@@ -43,13 +45,15 @@ const RECOVERY: Record<string, string> = {
   fa: 'متأسفم، در حال حاضر یک مشکل فنی پیش آمده است. لطفاً چند دقیقه دیگر دوباره تلاش کنید.',
   ar: 'عذرًا، حدثت مشكلة تقنية. يرجى المحاولة مرة أخرى بعد بضع دقائق.',
 };
-const understanding = (intent: 'general_conversation' | 'business_information', text: string, language = 'en') => JSON.stringify({
+const understanding = (intent: 'general_conversation' | 'business_information' | 'clarification', text: string,
+  language = 'en', candidates?: string[], interpretation?: string) => JSON.stringify({
   primaryIntent: intent, secondaryIntents: [], confidence: 0.99, requestsMutation: false, asksInformation: intent === 'business_information',
-  confirmation: 'none', continuesActiveBooking: false, language, resolvedQuestion: text, referencesResolved: false, languageSwitch: false,
+  confirmation: 'none', continuesActiveBooking: false, language, resolvedQuestion: interpretation ?? text, referencesResolved: Boolean(interpretation),
+  ...(candidates ? { clarificationCandidates: candidates } : {}), languageSwitch: false,
   informationRequest: null, mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' },
   bookingRequest: { serviceMention: '', affirmative: false }, evidence: [{ quote: text, intent }] });
 
-async function harness(t: TestContext, options: { executionMs?: number; timeoutMs?: number } = {}) {
+async function harness(t: TestContext, options: { executionMs?: number; timeoutMs?: number; admission?: boolean } = {}) {
   const pg = new DisposableNativeKnowledgeDatabase();
   t.after(() => pg.close());
   pg.sql('INSERT INTO public.businesses VALUES (3)');
@@ -66,6 +70,7 @@ async function harness(t: TestContext, options: { executionMs?: number; timeoutM
      * i.e. after the initial authorization and every adapter step, immediately before the reads that guard the provider POST. */
     beforeFinalAuthority: undefined as undefined | ((runtime: NativeKnowledgeRuntime) => Promise<void> | void),
     forgeOwner: false, failFinish: false, statusCalls: 0,
+    routingBodies: [] as any[], candidates: undefined as string[] | undefined, interpretation: undefined as string | undefined,
     ledger: [] as string[], sends: [] as Array<{ url: string; recipient: string; text: string; token: string }>,
     recovery: [] as any[], unmanaged: 0,
     // Managed conversation stage (scripted money authority + transport).
@@ -119,7 +124,7 @@ async function harness(t: TestContext, options: { executionMs?: number; timeoutM
   };
   const makeRuntime = () => {
     const created = new NativeKnowledgeRuntime({ db: pg.db, secret: 'offline-meta-signed-binding-0123456789',
-      controls: () => ({ admission: true, processing: false, delivery: false, publicationV2: true, executionMs: options.executionMs ?? 20000 }),
+      controls: () => ({ admission: options.admission ?? true, processing: false, delivery: false, publicationV2: true, executionMs: options.executionMs ?? 20000 }),
       connections: async (id: number, channel: string) => id === 3 ? connections.get(channel as Channel) ?? null : null,
       execute: async () => assert.fail('no background execution'), fetcher: async () => assert.fail('no live provider read') } as any);
     const status = created.intakeStatus.bind(created);
@@ -153,8 +158,9 @@ async function harness(t: TestContext, options: { executionMs?: number; timeoutM
           if (command === 'reserve') return state.routing === 'budget' ? { denied: 'budget_exhausted' } : { id: 'hold' };
           return { settled: true };
         } }),
-      transport: async (_body: any, signal: AbortSignal) => {
+      transport: async (body: any, signal: AbortSignal) => {
         state.ledger.push('dispatch');
+        state.routingBodies.push(JSON.parse(body.input));
         await state.duringDispatch?.();
         const json = (text: string) => ({ status: 200, json: { id: 'resp_scripted', status: 'completed', usage: { input_tokens: 10, output_tokens: 10 },
           output: [{ content: [{ type: 'output_text', text }] }] } });
@@ -162,7 +168,8 @@ async function harness(t: TestContext, options: { executionMs?: number; timeoutM
           state.ledger.push('aborted'); reject(new Error('aborted')); }));
         if (state.routing === 'provider_error') return { status: 500, json: { error: { type: 'server_error' } } };
         if (state.routing === 'invalid') return json('{}');
-        return json(understanding(state.routing === 'knowledge' ? 'business_information' : 'general_conversation', 'routed', state.language));
+        const intent = state.routing === 'clarify' ? 'clarification' : state.routing === 'knowledge' ? 'business_information' : 'general_conversation';
+        return json(understanding(intent, 'routed', state.language, state.candidates, state.interpretation));
       },
     } as any),
   });
@@ -182,7 +189,7 @@ async function harness(t: TestContext, options: { executionMs?: number; timeoutM
       // Telegram Bot API sendMessage acknowledgement: the sent Message, with its id and chat.
       return Response.json({ ok: true, result: { message_id: 1, chat: { id: Number(body.chat_id) }, text: body.text } });
     }
-    assert.equal(url.hostname, 'graph.facebook.com', 'only mocked Graph and Telegram sends; no model, calendar or other network');
+    assert.ok(['graph.facebook.com', 'graph.instagram.com'].includes(url.hostname), 'only mocked Graph and Telegram sends; no model, calendar or other network');
     assert.equal(init?.method, 'POST');
     const body = JSON.parse(String(init?.body));
     // A process crash at the POST: nothing leaves the process.
@@ -253,7 +260,8 @@ async function harness(t: TestContext, options: { executionMs?: number; timeoutM
   };
   const reset = (routingMode: RoutingMode, deliveryMode: DeliveryMode = 'ok') => {
     Object.assign(state, { routing: routingMode, delivery: deliveryMode, duringDispatch: undefined, beforeFinalAuthority: undefined,
-      forgeOwner: false, failFinish: false, statusCalls: 0, ledger: [], sends: [], recovery: [], unmanaged: 0, managed: [], channelErrors: [],
+      forgeOwner: false, failFinish: false, statusCalls: 0, ledger: [], routingBodies: [], candidates: undefined, interpretation: undefined,
+      sends: [], recovery: [], unmanaged: 0, managed: [], channelErrors: [],
       beforeManagedFinalAuthority: undefined });
     Object.assign(state.conv, { money: 'ok', transport: 'ok', unknownFails: false, ledger: [], bodies: [], quotes: [],
       reply: 'Good evening! Thank you, I hope yours is lovely too. How can I help you today?' });
@@ -851,11 +859,11 @@ for (const [language, customer, reply] of [
 const C4_CHANNELS = ['messenger', 'whatsapp', 'telegram'] as const;
 /** Enables C4 for exactly the given owner conversations (authenticated durable conversation ids) for the rest of the test. */
 /** The suite's Telegram owner canary runs with grounded reasoning on (as in the Telegram canary test above). */
-async function c4Harness(t: TestContext) {
+async function c4Harness(t: TestContext, options: { admission?: boolean } = {}) {
   const saved = process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING;
   process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING = 'true';
   t.after(() => { if (saved === undefined) delete process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING; else process.env.ODINLINK_KNOWLEDGE_GROUNDED_REASONING = saved; });
-  return harness(t, { executionMs: 6000 });
+  return harness(t, { executionMs: 6000, ...options });
 }
 async function enableConduct(t: TestContext, h: H, channels: readonly Channel[], sender = owner) {
   const scopes = [];
@@ -1020,3 +1028,216 @@ test('repetition guard: a repeated sentence next to new content is removed, the 
     assert.deepEqual(r.sent, ['That sounds lovely and relaxing.'], channel);
   }
 });
+
+// The prior Persian answer represents the independently verified and acknowledged control on December 10.
+const FIRST_VISIT_QUESTION = 'برای اولین مراجعه چه چیزی باید همراه داشته باشم؟';
+const FIRST_VISIT_ANSWER = 'توصیه می‌شود تأییدیه رزرو را به‌صورت دیجیتال یا چاپی همراه بیاورید. اگر دستور آماده‌سازی ویژه‌ای دریافت کردید، آن را رعایت کنید. آوردن بطری آب شخصی مجاز است.';
+const TEST_30 = 'اگه یادم بره همراهم بیارمش چی؟';
+
+function publicationFixture(h: H) {
+  // Script only the independent verification verdict. Use the existing Postgres lifecycle for persistence and acknowledgement.
+  return new SupabaseOrderedKnowledgeRepository(h.pg.db, scope => h.runtime.bindings.canonicalKey(scope), async () => true, true);
+}
+
+async function publishFixture(h: H, scope: KnowledgeScope, taskId: string, text: string, acknowledge = true) {
+  const repository = publicationFixture(h);
+  const task = await repository.claim(scope, taskId, 'history-worker', 3000);
+  assert.ok(task);
+  const token = { taskId, fence: task.fence, owner: 'history-worker' };
+  const result = captureVerified({ protocol: 'evidence-first-v2', independentlyVerified: true, completeRequiredFacts: true,
+    text, sources: [{ id: 'offline-visit-policy', revision: 'r1' }] });
+  assert.ok(await repository.verified(scope, token, result));
+  const reply = await repository.finalize(scope, token);
+  assert.ok(reply);
+  if (acknowledge) {
+    const delivery = await repository.claimDelivery(scope, reply.id, 'history-sender', 3000);
+    assert.ok(delivery);
+    assert.ok(await repository.settleDelivery(scope, { deliveryId: reply.id, fence: delivery.fence, owner: 'history-sender' },
+      { kind: 'API_ACCEPTED', providerMessageId: 'offline-receipt' }));
+  }
+  return reply;
+}
+
+async function priorPersianVisit(h: H, acknowledge = true, recipient = owner) {
+  const intake = await h.runtime.beginIntake({ businessId: 3, channel: 'telegram', account: accounts.telegram, recipient,
+    eventId: String(++telegramUpdateId), order: { atMs: Math.floor((Date.now() - 15000) / 1000) * 1000, sequence: telegramUpdateId } },
+  FIRST_VISIT_QUESTION);
+  assert.ok(intake?.run);
+  const attachment = await h.runtime.attach(intake.admission, { question: FIRST_VISIT_QUESTION, history: [], language: 'fa' });
+  assert.ok(attachment?.acceptance?.task);
+  const result = await publishFixture(h, intake.admission.scope, attachment.acceptance.task.id, FIRST_VISIT_ANSWER, acknowledge);
+  return { scope: intake.admission.scope, taskId: attachment.acceptance.task.id, deliveryId: result.id };
+}
+
+test('semantic clarify Test 30: persisted Test 29 reaches the router after restart, then the customer can resolve the question', async t => {
+  const h = await c4Harness(t);
+  const prior = await priorPersianVisit(h);
+  await h.restart();
+  h.reset('clarify');
+  h.state.language = 'fa';
+  h.state.candidates = ['تأییدیه رزرو', 'بطری آب شخصی'];
+  const first = await h.ingress('telegram', TEST_30);
+  assert.equal(first.error, null);
+  assert.deepEqual(h.state.sends.map(s => s.text), ['منظورتان «تأییدیه رزرو» است یا «بطری آب شخصی»؟']);
+  assert.deepEqual(h.state.routingBodies[0].history.map((item: any) => item.text),
+    [FIRST_VISIT_QUESTION, FIRST_VISIT_ANSWER]);
+  assert.deepEqual(h.state.ledger, ROUTING_OK);
+  assert.deepEqual(h.state.conv.ledger, []);
+  assert.equal(h.state.unmanaged, 0);
+  assert.deepEqual(h.intake(first.eventId), { state: 'TERMINAL', reason: 'FOREGROUND_HANDLED' });
+  assert.equal(h.tasks(), 1);
+  await h.ingress('telegram', TEST_30, { eventId: first.eventId });
+  assert.equal(h.state.sends.length, 1, 'duplicate delivers no second clarification');
+
+  h.reset('knowledge');
+  h.state.interpretation = 'اگر تأییدیه رزرو را همراه نیاورم چه کار کنم؟';
+  const next = await h.ingress('telegram', 'تأییدیه رزرو');
+  assert.equal(next.error, null);
+  assert.match(h.state.routingBodies[0].pendingClarification, /یادم بره/u);
+  assert.match(h.state.routingBodies[0].history.at(-1).text, /بطری آب شخصی/u);
+  assert.equal(h.intake(next.eventId)?.state, 'ATTACHED');
+  const taskId = h.pg.sql(`SELECT t.id FROM odin_tasks t JOIN odin_inbox i ON i.id=t.knowledge_inbox_id WHERE i.provider_event_id='${next.eventId}';`);
+  assert.ok(taskId);
+  const reply = await publishFixture(h, prior.scope, taskId, 'می‌توانید تأییدیه رزرو را به‌صورت دیجیتال نشان دهید.');
+  assert.match(reply.text, /دیجیتال/u);
+});
+
+test('semantic clarify excludes unacknowledged, mismatched and invalid previous artifacts', async t => {
+  const h = await c4Harness(t);
+  for (const [caseName, recipient] of [['unsent', owner], ['wrong-recipient', senders[1]], ['bad-digest', senders[2]],
+    ['forged-recipient-key', senders[3]], ['forged-tenant', senders[4]]] as const) {
+    const prior = await priorPersianVisit(h, caseName !== 'unsent', recipient);
+    if (caseName === 'bad-digest')
+      h.pg.sql(`SET session_replication_role=replica; UPDATE odin_tasks SET knowledge_result_digest=repeat('a',64) WHERE id='${prior.taskId}';`);
+    if (caseName === 'forged-recipient-key')
+      h.pg.sql(`SET session_replication_role=replica; UPDATE odin_outbox SET recipient_key='foreign-recipient' WHERE id='${prior.deliveryId}';`);
+    if (caseName === 'forged-tenant')
+      h.pg.sql(`SET session_replication_role=replica; UPDATE odin_tasks SET business_id=77, knowledge_publication_v2=false WHERE id='${prior.taskId}';`);
+    h.reset('clarify');
+    h.state.language = 'fa';
+    h.state.candidates = ['تأییدیه رزرو', 'بطری آب شخصی'];
+    const target = caseName === 'wrong-recipient' ? senders[5] : recipient;
+    await h.ingress('telegram', TEST_30, { sender: target });
+    assert.deepEqual(h.state.sends.map(s => s.text), ['منظورتان دقیقاً چیست؟'], caseName);
+    assert.deepEqual(h.state.routingBodies[0].history, [], caseName);
+  }
+});
+
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) test(`semantic clarify: ${channel} sends at most one acknowledged question`, async t => {
+  const h = await c4Harness(t);
+  if (channel === 'instagram') {
+    // Exercise the existing standard Instagram adapter. The protected Meta owner canary still excludes this channel.
+    process.env.ODINLINK_META_OWNER_CANARY_CONVERSATIONS = process.env.ODINLINK_META_OWNER_CANARY_CONVERSATIONS!
+      .split(',').filter(tuple => !tuple.includes(':instagram:')).join(',');
+  }
+  const sessionId = channel === 'messenger' ? seedAwaitingContact() : undefined;
+  const before = sessionId ? boundary.pendingStateSnapshot(sessionId) : undefined;
+  h.reset('clarify');
+  h.state.language = 'en';
+  const { eventId, error } = await h.ingress(channel, 'What if I forget it?');
+  assert.equal(error, null);
+  assert.deepEqual(h.state.sends.map(s => s.text), ['Could you tell me what you’re referring to?']);
+  assert.deepEqual(h.state.ledger, ROUTING_OK);
+  assert.equal(h.state.unmanaged, 0);
+  if (sessionId) assert.deepEqual(boundary.pendingStateSnapshot(sessionId), before);
+  await h.ingress(channel, 'What if I forget it?', { eventId });
+  assert.equal(h.state.sends.length, 1);
+});
+
+test('semantic clarify: a 200 without provider acknowledgement does not add assistant history or finalize', async t => {
+  const h = await c4Harness(t);
+  h.reset('clarify', 'noid');
+  const { eventId } = await h.ingress('messenger', 'Which one are you talking about?');
+  assert.equal(h.state.sends.length, 1);
+  assert.equal(h.intake(eventId)?.state, 'ROUTING');
+  h.reset('clarify');
+  await h.ingress('messenger', 'What if I skip it?');
+  assert.equal(h.state.routingBodies[0].pendingClarification, null);
+  assert.deepEqual(h.state.routingBodies[0].history, []);
+});
+
+test('semantic clarify: losing final intake authority suppresses the POST and leaves no clarification history', async t => {
+  const h = await c4Harness(t);
+  h.reset('clarify');
+  h.state.forgeOwner = true;
+  const { eventId } = await h.ingress('messenger', 'What if I skip it?');
+  assert.equal(h.state.sends.length, 0);
+  assert.equal(h.intake(eventId)?.state, 'ROUTING');
+});
+
+test('semantic clarify: an authoritative deny cannot split out a lexical action or Knowledge request', async t => {
+  const h = await c4Harness(t);
+  const sessionId = seedAwaitingContact();
+  const before = boundary.pendingStateSnapshot(sessionId);
+  h.reset('clarify');
+  await h.ingress('messenger', 'What if I forget it? Please book me for Monday.');
+  assert.deepEqual(h.state.sends.map(s => s.text), ['Could you tell me what you’re referring to?']);
+  assert.deepEqual(boundary.pendingStateSnapshot(sessionId), before);
+  assert.equal(h.tasks(), 0);
+});
+
+test('semantic clarify: a newer Messenger intake supersedes an earlier clarification before dispatch', async t => {
+  const h = await c4Harness(t);
+  h.reset('clarify');
+  h.state.duringDispatch = async () => {
+    const next = await h.runtime.beginIntake({ businessId: 3, channel: 'messenger', account: accounts.messenger,
+      recipient: owner, eventId: 'offline-newer-event', order: { atMs: Date.now(), sequence: null } }, 'A newer message');
+    assert.ok(next?.run);
+  };
+  const old = await h.ingress('messenger', 'What if I skip it?');
+  assert.equal(h.state.sends.length, 0);
+  assert.deepEqual(h.intake(old.eventId), { state: 'TERMINAL', reason: 'SUPERSEDED' });
+});
+
+test('Test 27 control behavior: Persian empathy and a relevant proactive offer survive the shared routing change', async t => {
+  const h = await c4Harness(t);
+  await enableConduct(t, h, ['telegram']);
+  h.state.language = 'fa';
+  const reply = 'متوجه‌ام، اولین مراجعه می‌تواند کمی نگران‌کننده باشد. اگر دوست دارید، می‌توانم برای آماده شدن راهنمایی‌تان کنم.';
+  const result = await turn(h, 'telegram', 'برای اولین مراجعه کمی نگرانم.', reply);
+  assert.deepEqual(result.sent, [reply]);
+  assert.deepEqual(h.state.conv.ledger, CONV_OK);
+});
+
+test('clarification release gate: protected Telegram with no intake cannot send after successful routing', async t => {
+  const h = await c4Harness(t, { admission: false });
+  h.reset('clarify');
+  const { eventId, error } = await h.ingress('telegram', 'What if I skip it?');
+  assert.equal(error, null);
+  assert.deepEqual(h.state.ledger, ROUTING_OK, 'the legacy pilot spend key allows routing without a durable intake');
+  assert.equal(h.intake(eventId), null);
+  assert.equal(h.state.sends.length, 0, 'protected delivery requires an owned native intake');
+  assert.deepEqual(h.state.conv.ledger, []);
+});
+
+for (const fault of ['different signed recipient', 'deadline reached during authority read'] as const) {
+  test(`clarification release gate: final Telegram authority refuses ${fault}`, async t => {
+    const h = await c4Harness(t);
+    h.reset('clarify');
+    h.state.duringDispatch = async () => {
+      if (fault === 'different signed recipient') {
+        const original = h.runtime.bindings.resolve.bind(h.runtime.bindings);
+        t.mock.method(h.runtime.bindings, 'resolve', async (scope: KnowledgeScope) => {
+          const bound = await original(scope);
+          assert.ok(bound);
+          return { ...bound, binding: { ...bound.binding, recipient: senders[1] } };
+        });
+      } else {
+        const original = h.runtime.intakeStatus.bind(h.runtime);
+        t.mock.method(h.runtime, 'intakeStatus', async (admission: Parameters<NativeKnowledgeRuntime['intakeStatus']>[0]) => {
+          const status = await original(admission);
+          assert.equal(status.state, 'ROUTING');
+          const deadline = admission.result.acceptance!.identity.expiresAt;
+          t.mock.method(Date, 'now', () => deadline);
+          return status;
+        });
+      }
+    };
+    const { eventId, error } = await h.ingress('telegram', 'What if I skip it?');
+    assert.equal(error, null);
+    assert.deepEqual(h.state.ledger, ROUTING_OK);
+    assert.equal(h.state.statusCalls, 1, 'checked through the final native delivery authority');
+    assert.equal(h.state.sends.length, 0);
+    assert.equal(h.intake(eventId)?.state, 'ROUTING');
+  });
+}
