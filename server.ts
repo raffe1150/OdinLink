@@ -95,7 +95,7 @@ import { ANSWER_LIMITS, InformationBudget, INFORMATION_PUBLICATION_RESERVE_MS, p
 import { KNOWLEDGE_SCHEMA_VERSION, verificationAdmissionDiagnostic, knowledgeDiagnosticFailure, knowledgeStructuredOutput, knowledgeSchemaOptionsFromWire, knowledgeFailureReason, safeModelIdentifier, selectKnowledgeVerificationProtocol, selectKnowledgeExtractionProtocol, type KnowledgeExtractionProtocol, type KnowledgeVerificationProtocol, type KnowledgeDecision, type DecisionReason, type KnowledgeStage } from './src/ai/knowledge-answer-protocol';
 import { captureKnowledgeModelProfile, durableManagedStageDeadline, knowledgeNaturalBinding, sentEvidenceCurrent, knowledgeStageOptions, solExtractionMode, solExtractionEligible, KNOWLEDGE_SOL_EXTRACTION_PROFILE, KNOWLEDGE_SOL_PRODUCTION_PROFILE, knowledgeManagedStages, type KnowledgeModelProfile, type KnowledgeExecutionPermit } from './src/ai/knowledge-model-policy';
 import { emitSolCanaryTelemetry, extractionReasonCounts, reExtractionAdmission, runSolExtractionShadow, type SolStageRecord } from './src/ai/sol-extraction-canary';
-import { generateWithOpenAi } from './src/ai/providers/openai';
+import { generateWithOpenAi, getOpenAiApiKey } from './src/ai/providers/openai';
 import { assertDefaultModelConfiguration, describeDefaultModel, modelStageFor, routeNaturalComposerModels } from './src/ai/model-routing';
 import { resolveOpenAiTextModel } from './src/ai/providers/openai';
 import { mapWebsiteInstallation, websiteInstallationRouter } from './src/knowledge/website-installations';
@@ -28329,7 +28329,6 @@ async function processTelegramUpdateClaimedInternal(
     }
     
     
-    const ai = new GoogleGenAI({ apiKey: apiKey || process.env.GEMINI_API_KEY });
     if (!chatSessions[telegramSessionId]) chatSessions[telegramSessionId] = [];
     const history = chatSessions[telegramSessionId];
     let userMessageContent: any = "";
@@ -38425,7 +38424,6 @@ app.post('/api/businesses', requireAuth, async (req, res) => {
 });
 
   // AI Prompt Builder: generates a business-specific receptionist system prompt.
-  // Uses the existing Gemini queue, retry, key rotation and Render environment keys.
   app.post('/api/ai/generate-system-prompt', requireAuth, async (req, res) => {
     try {
       const {
@@ -38460,10 +38458,14 @@ app.post('/api/businesses', requireAuth, async (req, res) => {
         });
       }
 
-      if (getApiKeys().length === 0) {
+      const provider = getConfiguredAiProvider();
+      const hasCredentials = provider === 'openai' ? Boolean(getOpenAiApiKey()) : getApiKeys().length > 0;
+      if (!hasCredentials) {
         return res.status(500).json({
           success: false,
-          message: 'Gemini API key is not configured.',
+          message: provider === 'openai'
+            ? 'OpenAI API key is not configured.'
+            : 'Gemini API key is not configured.',
         });
       }
 

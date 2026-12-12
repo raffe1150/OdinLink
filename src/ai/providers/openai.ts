@@ -168,6 +168,10 @@ function providerReceiptOf(response: any): { providerReceipt?: NonNullable<Unifi
     cachedTokens: cached, cacheWriteTokens: writes, reasoningTokens: reasoning }) };
 }
 
+export function getOpenAiApiKey(): string | undefined {
+  return process.env.OPENAI_API_KEY;
+}
+
 export async function generateWithOpenAi(
   request: UnifiedAiGenerationRequest,
 ): Promise<UnifiedAiGenerationResponse> {
@@ -180,7 +184,7 @@ export async function generateWithOpenAi(
   if(trialEnforced())assertTrialProvider('openai',request.knowledgeExecution ? (request.knowledgeExecution.stage==='extraction'?'knowledge_units_extraction':request.knowledgeExecution.stage==='verification'?'knowledge_units_verification':undefined) : request.controlledTrialStage==='language'?'semantic_language_resolution':undefined);
   const trialSignal=controlledTrialSignal();
   if(trialSignal)request={...request,signal:AbortSignal.any([trialSignal,...(request.signal?[request.signal]:[])])};
-  const apiKey = process.env.OPENAI_API_KEY;
+  const apiKey = getOpenAiApiKey();
 
   if (!apiKey) {
     throw new Error("OPENAI_API_KEY is not configured");
