@@ -35305,6 +35305,19 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
   const app = express();
   registerHealthEndpoint(app);
+  const legacyTranscriptionCompatibility = process.env.ODINLINK_LEGACY_TRANSCRIPTION_COMPATIBILITY === 'true';
+  let nextLegacyTranscriptionDiagnosticAt = 0;
+  // Match the legacy POST before the global JSON parser. Enabled requests still pass the trial gate.
+  app.post("/api/transcribe", (_req, res, next) => {
+    if (legacyTranscriptionCompatibility) return next();
+
+    const now = Date.now();
+    if (now >= nextLegacyTranscriptionDiagnosticAt) {
+      nextLegacyTranscriptionDiagnosticAt = now + 60_000;
+      runOptionalDiagnostic(() => console.info('[LegacyTranscriptionRetired]', { status: 410 }));
+    }
+    res.set('Cache-Control', 'no-store').status(410).json({ error: 'legacy_transcription_retired' });
+  });
   app.use((req,res,next)=>trialHttpAllowed(req.path)?next():res.sendStatus(403));
   app.use('/api/businesses/:businessId/knowledge/documents', documentRouter(documentService, createRequireAuth(), createRequireBusinessPermission('business.read'), createRequireBusinessPermission('settings.manage')));
   app.use('/api', createWebsiteKnowledgeRouter({
@@ -35660,7 +35673,6 @@ async function startServer() {
              });
              break;
          } catch (e: any) {
-             console.warn("API Error in transcribe:", String(e.message || e));
              const eStr = String(e.message || e);
              const isQuota = eStr.includes('429') || eStr.includes('quota') || eStr.includes('RESOURCE_EXHAUSTED');
              const isUnavailable = eStr.includes('503') || eStr.includes('UNAVAILABLE') || eStr.includes('high demand');
@@ -35686,7 +35698,7 @@ async function startServer() {
       }
       res.json({ text: transcriptionRes.text });
     } catch (error: any) {
-      console.error("Transcribe processing error:", error);
+      runOptionalDiagnostic(() => console.error("[LegacyTranscription] Request failed"));
       const eStr = String(error.message || error);
       if (eStr.includes("429") || eStr.includes("503") || eStr.includes("quota") || eStr.includes("RESOURCE_EXHAUSTED") || eStr.includes("high demand")) {
          res.status(200).json({ text: "Just nu är det hög belastning på linjen. Vänligen vänta några sekunder och pröva att skicka ditt meddelande igen! 😊" });
