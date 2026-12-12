@@ -326,7 +326,7 @@ import {
 import { createGoogleCalendarOAuthClient } from "./src/integrations/calendar-connections/google-oauth";
 import { googleCalendarCallbackUrl } from "./src/integrations/calendar-connections/security";
 import { createMetaComplianceRouter } from "./src/channels/connections/meta-compliance";
-import { validMetaWebhookSignature } from "./src/channels/connections/meta-webhook-security";
+import { hasMetaWebhookSignatureFormat, validMetaWebhookSignature } from "./src/channels/connections/meta-webhook-security";
 import { resolveConnectionByIdentity, resolveConnectionForBusiness } from "./src/channels/connections/repository";
 import type { ChannelProvider, ResolvedChannelConnection } from "./src/channels/connections/contracts";
 import { selectTelegramOutboundToken } from "./src/channels/connections/telegram-routing";
@@ -438,8 +438,9 @@ function verifyMetaWebhookSignature(req: express.Request, res: express.Response,
     .map((value) => String(value || '').trim())
     .filter(Boolean);
 
-  const messengerRoute = req.path === '/webhook/messenger' || req.path === '/webhook/facebook' ||
-    req.path === '/webhook' && req.body?.object === 'page';
+  const messengerRoute = req.path === '/webhook/messenger' ? '/webhook/messenger'
+    : req.path === '/webhook/facebook' ? '/webhook/facebook'
+    : req.path === '/webhook' && req.body?.object === 'page' ? '/webhook' : null;
   if (usableSecrets.length === 0) {
     if (messengerRoute) messengerIngressDiagnostic('secret_unavailable');
     return res.sendStatus(503);
@@ -453,7 +454,23 @@ function verifyMetaWebhookSignature(req: express.Request, res: express.Response,
   );
 
   if (!signatureValid) {
-    if (messengerRoute) messengerIngressDiagnostic(signature ? 'signature_invalid' : 'signature_missing');
+    if (messengerRoute) {
+      messengerIngressDiagnostic(signature ? 'signature_invalid' : 'signature_missing');
+      if (signature) {
+        runOptionalDiagnostic(() => {
+          const rawBodyPresent = Buffer.isBuffer(rawBody);
+          const signatureFormatValid = hasMetaWebhookSignatureFormat(signature);
+          const hmacMismatch = rawBodyPresent && signatureFormatValid;
+          const outcomes = [];
+          if (!rawBodyPresent) outcomes.push('RAW_BODY_MISSING');
+          if (!signatureFormatValid) outcomes.push('SIGNATURE_MALFORMED');
+          if (hmacMismatch) outcomes.push('HMAC_MISMATCH');
+          return console.info('[MessengerSignatureFailure]', JSON.stringify({
+            route: messengerRoute, rawBodyPresent, signatureFormatValid, hmacMismatch, outcomes,
+          }));
+        });
+      }
+    }
     res.sendStatus(401);
     return;
   }
