@@ -24,6 +24,7 @@ export type KnowledgeExecutor = (task: KnowledgeTask, context: Readonly<{
 export type RunnerEvent = Readonly<{ turnId: string; channel: KnowledgeScope['channel'];
   fence: number; attempt: number;
   stage: 'claimed' | 'execution_error' | 'lease_lost' | 'failed' | 'verified' | 'finalized' | 'stopped' | 'send_claimed' | 'transport_result' | 'settlement_failed' | 'settled';
+  artifact?: 'fallback' | 'factually_verified';
   outcome?: DeliveryOutcome['kind']; settled?:boolean; durationMs?:number; customerDelivery: 'UNCONFIRMED' }>;
 
 /** Inactive bounded executor, not a queue or a durable scheduler. A host must
@@ -38,8 +39,8 @@ export class KnowledgeRunner {
     private readonly telemetry?: (event: RunnerEvent) => unknown, private readonly leaseMs = 15000) {
     requireId(owner); boundedInteger(concurrency, 1, 8); boundedInteger(leaseMs, 30, 30000);
   }
-  private event(task: KnowledgeTask, stage: RunnerEvent['stage']) {
-    runOptionalDiagnostic(() => this.telemetry?.({ turnId: task.turnId, channel: task.scope.channel, fence: task.fence, attempt: task.runAttempts, stage, customerDelivery: 'UNCONFIRMED' }));
+  private event(task: KnowledgeTask, stage: RunnerEvent['stage'], artifact?: RunnerEvent['artifact']) {
+    runOptionalDiagnostic(() => this.telemetry?.({ turnId: task.turnId, channel: task.scope.channel, fence: task.fence, attempt: task.runAttempts, stage, ...(artifact ? { artifact } : {}), customerDelivery: 'UNCONFIRMED' }));
   }
   get capacity(): number { return this.concurrency; }
   stop(): void {
@@ -163,7 +164,7 @@ export class KnowledgeRunner {
             { independentlyVerified: result.independentlyVerified });
           if (!accepted && (!typed || !claimed.publicationV2 || !await knowledgeOperation(
             ()=>this.repository.verified(scope, token, safeUnavailableKnowledge(claimed.input.language)),{signal}))) return null;
-          this.event(claimed, 'verified');
+          this.event(claimed, 'verified', !accepted || result.protocol === 'safe-unavailable-v1' ? 'fallback' : 'factually_verified');
         }
         current();
         // Repository invokes its trusted live authority dependency anew here,

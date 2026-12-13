@@ -29,7 +29,7 @@ export type RouteDecision = Readonly<{
   /** Knowledge lane, routing-v3 only: Sol's configured-attribute proposal (untrusted; bound deterministically before any use). */
   information?: Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean;
     /** routing-v4 only: Sol's customer-premise proposal (untrusted; validated against the customer's words before it is sealed). */
-    premise?: import('../../grounded-premise').PremiseProposal }>;
+    premise?: import('../../grounded-premise').PremiseProposal; requirements?: readonly import('../../mixed-requirement-partition').RequirementSpan[] }>;
 }>;
 
 /** Necessary, never sufficient: structural and contextual checks must also pass. */

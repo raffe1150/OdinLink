@@ -409,7 +409,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   emit({ stage: 'preparation', phase: 'sources_started' });
   // Bracket independent catalog and document reads with the SAME monotonic
   // generation. A commit between them invalidates the snapshot, including ABA.
-  const reader = deps.mixedAuthority;
+  const reader = deps.mixedAuthority?.requirePartition && !task.input.semantic?.requirements ? undefined : deps.mixedAuthority;
   const epoch = reader ? await reader.generation(context.signal).catch(() => null) : null;
   const mixed = epoch && reader ? prepareMixedAuthority(task,
     await reader.services(context.signal).catch(() => null),epoch,reader) : null;
@@ -430,14 +430,17 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     ...(/^[0-9a-f]{64}$/u.test(revision) ? { revision } : {}),
   })) });
   const records = mixed ? [...a.records, ...mixed.sources] : a.records;
+  const mixedScope = mixed ? { configuredIdentities: mixed.configuredIdentities, documentaryRegions: mixed.regions,
+    ...(mixed.configuredRequirements ? { configuredRequirements: mixed.configuredRequirements } : {}) } : undefined;
   if (mixed) {
-    const added = bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify([mixed.configuredIdentities,mixed.regions]));
+    const added = bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify(mixedScope)) + (mixed.configuredRequirements ? 1024 : 0);
     const extra = worstNano(added) - worstNano(0);
     if (a.estimate!.answerNano + extra > owner.maximumRequestNanoUsd ||
         a.estimate!.verifierNano + extra > owner.maximumRequestNanoUsd ||
         a.estimate!.answerNano + a.estimate!.verifierNano + 2 * extra > owner.maximumTurnNanoUsd)
       return { admitted: false, refusal: 'COST_ABOVE_OWNER_LIMIT' };
-    emit({ stage: 'preparation', phase: 'mixed_sources', additionalBytes: added });
+    emit({ stage: 'admission', outcome: 'mixed_admitted', additionalBytes: added,
+      requirements: { configured: mixed.facts.length, documentary: mixed.regions.length } });
   }
   const revalidate = async (businessId: number, ids: readonly string[]) => {
     if (mixed) return businessId === task.scope.businessId && await mixedCurrent() ?
@@ -471,9 +474,12 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now, documentaryReliability: !mixed,
     ...(socialConduct ? { socialConduct: true } : {}),
     ...(numberFree ? { numberFreeRestatement: true } : {}),
-    ...(mixed ? {mixedAuthority: { instructions: MIXED_REFERENCE_INSTRUCTIONS, scope: { configuredIdentities:mixed.configuredIdentities, documentaryRegions:mixed.regions },
+    ...(mixed ? {mixedAuthority: { instructions: MIXED_REFERENCE_INSTRUCTIONS, scope: mixedScope!,
       review: (published, evidence) => {
-        typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value)=>numbersIn(text,[a.language!]).has(value));
+        typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value,exact) => {
+          const numbers = numbersIn(text, [a.language!]);
+          return numbers.has(value) && (!exact || numbers.size === 1);
+        });
       } }} : {}),
     timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: emit, stageDeadline: (role, startedAt) => {
       const remaining = deadlineAt - startedAt;
@@ -499,7 +505,8 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };   // lease/turn lost: never publish
   if (mixed) {
     const fresh = await mixedCurrent();
-    emit({ stage: 'publication', outcome: !fresh ? 'mixed_snapshot_stale' : typed ? 'mixed_verified' : 'mixed_coverage_refused' });
+    emit({ stage: 'publication', outcome: !fresh ? 'mixed_snapshot_stale' : typed ? 'mixed_verified' : 'mixed_coverage_refused',
+      ...(fresh && typed ? { coverage: (typed as ConfiguredResult).completeRequiredFacts ? 'complete' : 'partial' } : {}) });
     return { admitted: true, result: fresh ? typed : null };
   }
   const complete = result.publication === 'complete_draft' || result.publication === 'complete_units';

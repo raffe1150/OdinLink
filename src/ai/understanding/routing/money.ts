@@ -6,7 +6,7 @@
 import { metaOwnerCanarySpendActive, runMetaCanaryPaidStage } from '../../owner-canary-spend';
 import { runAccountedSolStage, solCostNanoUsd, solMaximumNanoUsd, solReservationKey, type SolMoneyAuthority, type SolStageFailure,
   type SolTransport } from '../accounted-sol-stage';
-import { ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
+import { MIXED_REQUIREMENT_ROUTING_INSTRUCTION, ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
   routingWireSchema, type RoutingContractVersion } from './contract';
 import { ROUTING_SYSTEM_INSTRUCTION, RoutingBudgetRefused, type AccountedRoutingClassifier, type RoutingClassifierInput, type RoutingDispatchIdentity } from './runtime';
 
@@ -30,13 +30,15 @@ export type RoutingTransport = SolTransport;
 
 export function routingRequestBody(input: RoutingClassifierInput, version: RoutingContractVersion = routingContractVersion()): Record<string, unknown> {
   const v3 = version === ROUTING_UNDERSTANDING_VERSION_V3, v4 = version === ROUTING_UNDERSTANDING_VERSION_V4;
+  const { mixedRequirements, ...wireInput } = input;
+  const mixed = v4 && mixedRequirements === true;
   // Model, reasoning effort, output limit and money stage are unchanged; routing-v3 only adds one schema field and its instruction;
   // routing-v4 adds the nested premise proposal and its instruction. v2 and v3 bodies are byte-identical to before.
-  return { model: ROUTING_MODEL.model, instructions: v4 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION + '\n' + ROUTING_V4_INSTRUCTION
+  return { model: ROUTING_MODEL.model, instructions: v4 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION + '\n' + ROUTING_V4_INSTRUCTION + (mixed ? '\n' + MIXED_REQUIREMENT_ROUTING_INSTRUCTION : '')
       : v3 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION : ROUTING_SYSTEM_INSTRUCTION,
-    input: JSON.stringify(input), store: false,
+    input: JSON.stringify(wireInput), store: false,
     reasoning: { effort: ROUTING_MODEL.reasoningEffort }, max_output_tokens: ROUTING_MODEL.maxOutputTokens,
-    text: { format: { type: 'json_schema', name: v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2', schema: routingWireSchema(version), strict: true } } };
+    text: { format: { type: 'json_schema', name: mixed ? 'odinlink_semantic_routing_v4_mixed' : v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2', schema: routingWireSchema(version, mixed), strict: true } } };
 }
 export const routingMaximumNanoUsd = (bodyBytes: number) => solMaximumNanoUsd(bodyBytes, ROUTING_MONEY.outputTokenLimit);
 export const routingCostNanoUsd = solCostNanoUsd;

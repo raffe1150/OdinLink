@@ -55,7 +55,7 @@ export type RoutingBookingSummary = Readonly<{ phase: string; operation: string 
 export type RoutingConversation = Readonly<{ history: readonly RoutingHistoryTurn[]; booking: RoutingBookingSummary | null;
   conversationLanguage: string | null; pendingClarification: string | null }>;
 export type RoutingClassifierInput = Readonly<{ message: string; history: readonly RoutingHistoryTurn[]; booking: RoutingBookingSummary | null;
-  conversationLanguage: string | null; pendingClarification: string | null }>;
+  conversationLanguage: string | null; pendingClarification: string | null; mixedRequirements?: true }>;
 
 /** Initial bounded window (configurable): last N customer/assistant exchanges, each turn capped. Published turns only (caller's duty). */
 export const ROUTING_HISTORY_DEFAULTS = Object.freeze({ turns: 12, charsPerTurn: 600 });
@@ -87,7 +87,7 @@ export type RoutingTurn = Readonly<{
   spendKey?: string;
   signal?: AbortSignal;
   diagnosticTurnId?: string;
-  message: string; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
+  message: string; mixedRequirements?: true; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
   legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number;
@@ -175,7 +175,8 @@ export class SemanticRoutingRuntime {
     const input: RoutingClassifierInput = Object.freeze({ message: turn.message, history: c?.history ?? [],
       booking: c?.booking ?? (turn.context.activeBooking ? { phase: turn.context.activeBooking.phase, operation: null, knownFields: [],
         awaitingConfirmation: turn.context.activeBooking.awaitingConfirmation } : null),
-      conversationLanguage: c?.conversationLanguage ?? null, pendingClarification: c?.pendingClarification ?? null });
+      conversationLanguage: c?.conversationLanguage ?? null, pendingClarification: c?.pendingClarification ?? null,
+      ...(turn.mixedRequirements ? { mixedRequirements: true } : {}) });
     if (!turn.spendKey || !/^[a-f0-9]{64}$/u.test(turn.spendKey)) return { kind: 'unavailable', reason: 'not_accounted' };
     const requestKey = turn.spendKey;
     const identity = Object.freeze({ businessId: turn.businessId, requestKey, turnId: `routing:${requestKey.slice(0, 32)}` });
@@ -207,7 +208,7 @@ export class SemanticRoutingRuntime {
         },
       }), completion.signal);
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
-      const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion());
+      const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion(), turn.mixedRequirements);
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
       return decoded.ok ? { kind: 'ok', value: decoded.value } : { kind: 'unavailable', reason: 'invalid' };
     } catch (error) {

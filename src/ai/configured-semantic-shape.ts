@@ -3,6 +3,7 @@
 export const CONFIGURED_SEMANTIC_VERSION = 1 as const;
 export const CONFIGURED_ATTRIBUTES = ['price', 'duration'] as const;
 export type ConfiguredAttribute = typeof CONFIGURED_ATTRIBUTES[number];
+import { requirementSpansShape, type RequirementSpan } from './mixed-requirement-partition';
 import { decodePremiseProposal, type PremiseProposal } from './grounded-premise';
 /** The durable, sealed contract stored next to the customer's words in the task input.
  * `premise` (grounded-reasoning-v1, optional): the customer-premise proposal validated against the latest customer message at binding and
@@ -10,10 +11,9 @@ import { decodePremiseProposal, type PremiseProposal } from './grounded-premise'
  * migration is required. Contracts without it are byte-identical to before and keep their existing seals. */
 export type ConfiguredSemanticContract = Readonly<{
   v: typeof CONFIGURED_SEMANTIC_VERSION; serviceId: string; anchor: string; anchorSource: 'question' | 'history';
-  attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean; catalogRevision: string; seal: string; premise?: PremiseProposal;
+  attributes: readonly ConfiguredAttribute[]; otherNeeds: boolean; catalogRevision: string; seal: string; premise?: PremiseProposal; requirements?: readonly RequirementSpan[];
 }>;
 const KEYS = ['anchor', 'anchorSource', 'attributes', 'catalogRevision', 'otherNeeds', 'seal', 'serviceId', 'v'];
-const KEYS_WITH_PREMISE = [...KEYS, 'premise'].sort().join();
 /** Mirrors the durable allowlist bound (octet_length of the semantic object). */
 export const CONFIGURED_SEMANTIC_MAX_BYTES = 2048;
 const ID = /^[A-Za-z0-9:_-]{1,160}$/u;
@@ -21,9 +21,11 @@ const ID = /^[A-Za-z0-9:_-]{1,160}$/u;
 export function configuredSemanticShapeValid(value: unknown): value is ConfiguredSemanticContract {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const c = value as Record<string, unknown>;
-  const keys = Object.keys(c).sort().join();
-  if (keys === KEYS_WITH_PREMISE && (!decodePremiseProposal(c.premise) || Buffer.byteLength(JSON.stringify(c)) > CONFIGURED_SEMANTIC_MAX_BYTES)) return false;
-  return (keys === KEYS.join() || keys === KEYS_WITH_PREMISE) && c.v === CONFIGURED_SEMANTIC_VERSION &&
+  const { premise, requirements, ...base } = c;
+  if (Object.hasOwn(c, 'premise') && !decodePremiseProposal(premise) ||
+      Object.hasOwn(c, 'requirements') && (c.otherNeeds !== true || !requirementSpansShape(requirements)) ||
+      (premise || requirements) && Buffer.byteLength(JSON.stringify(c)) > CONFIGURED_SEMANTIC_MAX_BYTES) return false;
+  return Object.keys(base).sort().join() === KEYS.join() && c.v === CONFIGURED_SEMANTIC_VERSION &&
     typeof c.serviceId === 'string' && ID.test(c.serviceId) && typeof c.anchor === 'string' && !!c.anchor.trim() && c.anchor.length <= 128 &&
     (c.anchorSource === 'question' || c.anchorSource === 'history') && typeof c.otherNeeds === 'boolean' &&
     Array.isArray(c.attributes) && c.attributes.length >= 1 && c.attributes.length <= 2 &&

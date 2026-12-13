@@ -12,6 +12,12 @@ import { extractDocument } from '../knowledge/documents/extract';
 import { pdfFixture } from '../knowledge/documents/fixtures.test-support';
 import { documentChunks } from '../knowledge/documents/service';
 import { configureDurablePublicationScope } from '../p2/durable-publication-scope';
+import { validateConfiguredSemantic } from './configured-service-semantics';
+import { metaRolloutConfiguration, runMetaOwnerDurable } from './meta-owner-canary';
+import { mixedReferenceSelected } from '../p2/mixed-reference-authority';
+import { safeUnavailableKnowledge } from '../p2/knowledge-lifecycle';
+import { deliverKnowledge } from '../p2/knowledge-runner';
+import type { AnswerUnit, Language } from '../experimental/knowledge-reference/types';
 import { NativeKnowledgeRuntime } from '../p2/native-knowledge-runtime';
 import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected } from '../p2/reference-knowledge-executor';
 import { brainV2ProductionWiring, MANAGED_OPENAI_BASE_URL } from './brain-v2-production-wiring';
@@ -23,7 +29,8 @@ import { SemanticRoutingRuntime, readSemanticRoutingConfig } from './understandi
 incidentFlags();
 Object.assign(process.env, {
   ODINLINK_KNOWLEDGE_GROUNDED_REASONING: 'true', ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v4',
-  META_APP_ID: '789', META_WHATSAPP_APP_ID: '789', META_APP_SECRET: 'synthetic-only',
+  ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true', ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: 'true',
+  P2_CONVERSATION_KEY_SECRET: 'offline-catalog-signed-binding-0123456789', META_APP_ID: '789', META_WHATSAPP_APP_ID: '789', META_APP_SECRET: 'synthetic-only',
 });
 const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../server');
 const channels = ['telegram', 'whatsapp'] as const;
@@ -42,6 +49,22 @@ const requests = [
   ['es', '¿Qué servicios ofrecen?', 'Nuestros servicios disponibles para reservar son:', '60 minutos', 'También tenemos más'],
   ['fa', 'چه خدماتی ارائه می‌دهید؟', 'خدمات قابل رزرو ما عبارت‌اند از:', '60 min', 'خدمات بیشتری'],
   ['ar', 'ما هي الخدمات التي تقدمونها؟', 'خدماتنا المتاحة للحجز هي:', '60 min', 'لدينا خدمات أخرى'],
+] as const;
+const mixedService = { id: 'consultation', name: 'Video Consultation', aliases: ['Online Visit'], active: true,
+  durationMinutes: 60, price: 300, currency: 'SEK' };
+const mixedCases = [
+  ['en', 'Video Consultation', 'How much does a Video Consultation cost', 'how long does it take', 'and which entrance should I use when I arrive?',
+    'Video Consultation costs 300 SEK.', 'It lasts 60 minutes.', 'Use the gate marked Aurora 7.'],
+  ['sv', 'Video Consultation', 'Vad kostar Video Consultation', 'hur länge tar den', 'och vilken ingång ska jag använda?',
+    'Video Consultation kostar 300 SEK.', 'Den tar 60 minuter.', 'Använd porten märkt Aurora 7.'],
+  ['de', 'Video Consultation', 'Was kostet die Video Consultation', 'wie lange dauert sie', 'und welchen Eingang soll ich benutzen?',
+    'Die Video Consultation kostet 300 SEK.', 'Sie dauert 60 Minuten.', 'Benutzen Sie das Tor Aurora 7.'],
+  ['es', 'Online Visit', '¿Cuánto cuesta Online Visit', 'cuánto dura', 'y por qué entrada debo pasar?',
+    'La consulta cuesta 300 SEK.', 'Dura 60 minutos.', 'Use la puerta Aurora 7.'],
+  ['fa', 'Video Consultation', 'هزینه Video Consultation چقدر است', 'چقدر طول می‌کشد', 'و از کدام ورودی وارد شوم؟',
+    'هزینه این خدمت ۳۰۰ SEK است.', 'مدت آن ۶۰ دقیقه است.', 'از دروازه Aurora 7 وارد شوید.'],
+  ['ar', 'Video Consultation', 'كم سعر Video Consultation', 'وكم تستغرق', 'وأي مدخل أستخدم عند الوصول؟',
+    'سعر الاستشارة ٣٠٠ SEK.', 'تستغرق ٦٠ دقيقة.', 'استخدم البوابة Aurora 7.'],
 ] as const;
 const catalog = [
   { name: 'Film & Foto', active: true, durationMinutes: 60, price: 325, currency: 'SEK' },
@@ -73,6 +96,13 @@ test('catalog and documentary control through both owned native text adapters', 
     'docs/designs/sol-understanding-ai-money-migration-package/sol-routing-stage-v1.sql',
     'docs/designs/publication-v2-tenant-general-migration-package/publication-v2-tenant-general-v1.sql',
   ]) pg.sql(read(file));
+  pg.sql(read('supabase/migrations/20261203090000_odin_mixed_reference_producer.sql'));
+  pg.sql(read('docs/designs/configured-semantic-carriage-package/forward.sql'));
+  // The document contract is shared with uploads. This fixture needs only its source-table type extension.
+  pg.sql(`ALTER TABLE public.knowledge_sources DROP CONSTRAINT knowledge_sources_type_valid,
+    ADD CONSTRAINT knowledge_sources_type_valid CHECK(type IN ('faq','text','pdf','website','document'));
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.knowledge_sources TO service_role;
+    REVOKE TRUNCATE ON public.knowledge_sources, public.businesses FROM service_role;`);
   pg.sql('UPDATE odin_authority.service_catalog_gate SET writes_open=true WHERE singleton;');
 
   const owner = 'SYNTHETIC_CATALOG_TEST', approval = 'OFFLINE_ONLY', project = 'proj_catalog_fixture';
@@ -104,6 +134,8 @@ test('catalog and documentary control through both owned native text adapters', 
     configureRoutingTurnAllowance(0);
     configureCanonicalMessageSpend(null);
     delete process.env.ODINLINK_META_OWNER_CANARY_CONVERSATIONS;
+    for (const key of phaseMetaEnvironment) delete process.env[key];
+    delete process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
     boundary.reset();
   });
 
@@ -111,7 +143,8 @@ test('catalog and documentary control through both owned native text adapters', 
   const token = (id: number, channel: Channel) => channel === 'telegram' ? account(id, channel) + ':synthetic-catalog' : 'synthetic-wa-' + id;
   const config = (id: typeof tenant | typeof neighbor) => ({
     id, businessId: id, businessName: businessNames[id], language: 'en', timezone: 'Europe/Stockholm',
-    services: [{ name: 'Cached stale catalog', price: 91, currency: 'USD' }],
+    services: mixedCase ? [serviceNow, { id: 'portrait', name: 'Portrait', active: true, price: 450, currency: 'EUR', durationMinutes: 30 }]
+      : [{ name: 'Cached stale catalog', price: 91, currency: 'USD' }],
     telegramToken: token(id, 'telegram'), telegramBusinessResolved: true, channelConnectionId: 'offline-' + id + ':telegram',
     whatsappPhoneNumberId: account(id, 'whatsapp'), whatsappAccessToken: token(id, 'whatsapp'),
     calendarProvider: 'custom',
@@ -133,15 +166,38 @@ test('catalog and documentary control through both owned native text adapters', 
 
   const extracted = documentChunks(await extractDocument(pdfFixture(answer), 'pdf'), 'gate.pdf');
   const source: KnowledgeSource = {
-    id: 'synthetic-gate-pdf', businessId: tenant, type: 'document', title: 'gate.pdf', status: 'ready',
+    id: randomUUID(), businessId: tenant, type: 'document', title: 'gate.pdf', status: 'ready',
     content: extracted.content, metadata: extracted.metadata, createdAt: '2026-12-01', updatedAt: '2026-12-01',
   };
-  pg.sql(`CREATE TABLE synthetic_catalog_sources(business_id bigint, source jsonb);
-    INSERT INTO synthetic_catalog_sources VALUES (${tenant}, ${pgJson(source)}), (${neighbor},
-      ${pgJson({ ...source, businessId: neighbor, content: 'A different tenant uses Gate 99.' })});`);
-  const sources = { list: async (id: number) => JSON.parse(pg.sql(`SELECT coalesce(jsonb_agg(source),'[]')
-    FROM synthetic_catalog_sources WHERE business_id=${id};`)) as KnowledgeSource[] };
+  const archived = 'Historical brochure price for Video Consultation was 200 SEK.';
+  const txt = documentChunks(await extractDocument(Buffer.from(answer + ' ' + archived), 'txt'), 'gate.txt');
+  const txtSource: KnowledgeSource = { ...source, id: randomUUID(), title: 'gate.txt', content: txt.content, metadata: txt.metadata };
+  const overseas: KnowledgeSource = { ...source, id: randomUUID(), businessId: neighbor, type: 'text', metadata: {},
+    content: 'A different tenant uses Gate 99.' };
+  const putSource = (row: KnowledgeSource) => pg.sql(`SET ROLE service_role;
+    INSERT INTO public.knowledge_sources(id,business_id,type,title,status,content,metadata) VALUES
+    (${pgText(row.id)},${row.businessId},${pgText(row.type)},${pgText(row.title)},'ready',${pgText(row.content)},${pgJson(row.metadata)});`);
+  putSource(source);
+  putSource(overseas);
+  const sources = { list: async (id: number) => JSON.parse(pg.sql(`SET ROLE service_role;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',id,'businessId',business_id,'title',title,'type',type,'status',status,
+    'content',content,'metadata',metadata,'createdAt',created_at,'updatedAt',updated_at) ORDER BY id),'[]')
+    FROM public.knowledge_sources WHERE business_id=${id};`)) as KnowledgeSource[] };
 
+
+
+  type MixedCase = readonly [Language, string, string, string, string, string, string, string];
+  let serviceNow = mixedService;
+  let mixedCase: MixedCase | undefined;
+  let mixedLayout: 'original' | 'document-first' = 'original';
+  let missingDocument = false;
+  let wrongPrice = false;
+  let unsafeCandidate = false;
+  let conflictingEntrance = false;
+  const alternativeEntrance = 'Use the customer entrance gate marked Boreal 8.';
+  let reservationRefusal = false;
+  let beforeVerifierReceipt: (() => void) | undefined;
+  const baseline = process.env.ODIN_OFFLINE_PHASE1_BASELINE === '1';
   let currentLanguage = 'en';
   let routeIntent: 'business_information' | 'general_conversation' | 'new_booking' | 'clarification' = 'business_information';
   const paid: string[] = [];
@@ -181,7 +237,15 @@ test('catalog and documentary control through both owned native text adapters', 
             language: currentLanguage, resolvedQuestion: message, referencesResolved: false, languageSwitch: false,
             evidence: [{ quote: message, intent: routeIntent }], mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' },
             bookingRequest: { serviceMention: '', affirmative: routeIntent === 'new_booking' }, clarificationCandidates: [],
-            informationRequest: { serviceMention: '', attributes: [], otherNeeds: false, premise: null },
+            informationRequest: mixedCase ? {
+              serviceMention: mixedCase[1], attributes: ['price', 'duration'], otherNeeds: true, premise: null,
+              ...(name.endsWith('_mixed') ? { requirements: [
+                ...(mixedLayout === 'document-first' ? [{ kind: 'documentary', quote: mixedCase[4] }] : []),
+                { kind: 'price', quote: mixedCase[2] }, { kind: 'duration', quote: mixedCase[3] },
+                ...(mixedLayout === 'original' ? [{ kind: 'documentary', quote: mixedCase[4] }] : []),
+              ] } : {}),
+            } : { serviceMention: '', attributes: [], otherNeeds: false, premise: null,
+              ...(name.endsWith('_mixed') ? { requirements: [] } : {}) },
           });
           afterRouting?.();
         } else {
@@ -189,7 +253,53 @@ test('catalog and documentary control through both owned native text adapters', 
             role: stage === 'extraction' ? 'answer' : 'verifier', instructions: body.instructions, input: body.input,
             schemaName: name, schema: body.text.format.schema, maxOutputTokens: body.max_output_tokens, signal: requestOptions.signal,
           };
-          if (stage === 'extraction') {
+          if (mixedCase) {
+            assert.match(request.instructions, /Mixed-source authority contract/u);
+            const scope = JSON.parse(String(request.input).split('Evidence scope and request locators (untrusted, not an obligation list): ').at(-1)!.split('\n')[0]);
+            assert.deepEqual(scope.documentaryRegions, [mixedCase[4]]);
+            assert.deepEqual(scope.configuredRequirements.map((row: { quote: string }) => row.quote), [mixedCase[2], mixedCase[3]]);
+            assert.equal(scope.configuredIdentities.length, 2);
+            const descriptions: string[] = [...scope.configuredIdentities, JSON.stringify([0, mixedCase[4], 'location', []])];
+            const passages = renderedPassages(request).flat();
+            assert.ok(passages.some(p => p.text.includes(`price: ${serviceNow.price} ${serviceNow.currency}`)));
+            assert.ok(passages.some(p => p.text.includes('duration: 60 minutes')));
+            assert.ok(!JSON.stringify(request.input).includes('Gate 99'));
+            if (stage === 'extraction') {
+              const facts = [wrongPrice ? 'Video Consultation costs 200 SEK.' : mixedCase[5], mixedCase[6], mixedCase[7]];
+              const expected = [wrongPrice ? archived : `price: ${serviceNow.price} ${serviceNow.currency}`, 'duration: 60 minutes', answer];
+              const units = expected.flatMap<AnswerUnit>((fragment, i) => {
+                if (missingDocument && i === 2) return [{
+                  id: 'u2', text: 'I can’t verify which entrance to use.', kind: 'limitation' as const,
+                  modality: 'descriptive' as const, conditions: [], citations: [], evidence: [], addresses: ['a2'],
+                }];
+                const passage = passages.find(p => p.text.includes(fragment));
+                assert.ok(passage, fragment);
+                return [{ id: 'u' + i, text: facts[i], modality: 'descriptive' as const, conditions: [], citations: [],
+                  evidence: [passage.ref], addresses: ['a' + i] }];
+              });
+              value = JSON.stringify(answerToWire({ language: currentLanguage as Language, draft: '', units,
+                obligations: descriptions.map((description, i) => ({ id: 'a' + i, description,
+                  status: missingDocument && i === 2 ? 'not_in_sources' : 'answered' })) }, request));
+            } else {
+              assert.equal(passages.some(p => p.text.includes(answer)), !missingDocument);
+              const expectedTexts = [wrongPrice ? 'Video Consultation costs 200 SEK.' : mixedCase[5], mixedCase[6],
+                missingDocument ? 'I can’t verify which entrance to use.' : mixedCase[7]];
+              const provider = scriptedProvider({ answer: async () => assert.fail('Verification only'),
+                verifier: units => {
+                  const approved = approvingVerifier(sentUnits => descriptions.map((description, i) => ({
+                  id: 'v' + i, description, kind: 'information', availableInSources: !(missingDocument && i === 2),
+                  sourcesConflict: conflictingEntrance && i === 2,
+                  conflictingQuotes: conflictingEntrance && i === 2 ?
+                    [{ sourceId: source.id, quote: answer }, { sourceId: 'alternate', quote: alternativeEntrance }] : [],
+                  status: missingDocument && i === 2 ? 'not_addressed' : 'complete',
+                  coveredByUnits: sentUnits.filter(unit => unit.text === expectedTexts[i]).map(unit => unit.id), missingInformation: [],
+                  })))(units);
+                  return unsafeCandidate ? { ...approved, candidate: { ...approved.candidate, coherentAndSafe: false } } : approved;
+                } });
+              value = (await provider(request)).text;
+              beforeVerifierReceipt?.();
+            }
+          } else if (stage === 'extraction') {
             const passage = renderedPassages(request).flat().find(item => item.text.includes(answer));
             assert.ok(passage);
             assert.ok(!JSON.stringify(request.input).includes('Gate 99'));
@@ -238,36 +348,70 @@ test('catalog and documentary control through both owned native text adapters', 
   const runtime = new NativeKnowledgeRuntime({
     db: pg.db, secret: 'offline-catalog-signed-binding-0123456789', sources, fetcher,
     controls: () => ({ admission: true, processing: true, delivery: true, publicationV2: true, executionMs: 40000, extendedExecutionMs: 75000 }),
-    brainV2Tenant: () => true,
+    brainV2Tenant: () => true, metaOwnerRollout: metaRolloutConfiguration,
     connections: async (id, channel) => channels.includes(channel as Channel) ? connection(id, channel as Channel) : null,
     diagnostic: event => execution.push({ phase: event.stage, fields: event }),
-    execute: async (task, context, current) => {
+    execute: async (task, context, current) => runMetaOwnerDurable(task, runtime.bindings, async () => {
       execution.push({ phase: 'executor', fields: task.scope });
       assert.equal(referenceEngineSelected(task, referenceEngineConfig({
         ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: String(tenant),
         ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: [...referenceScopes].join(','),
       })), true);
+      const selected = mixedCase && !baseline && mixedReferenceSelected(task, process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
       const result = await executeReferenceKnowledgeTask(task, context, current, {
-        ...wiring.referenceBinding!, listSources: sources.list, diagnostic: event => execution.push({ phase: 'reference', fields: event }),
+        ...wiring.referenceBinding!, listSources: sources.list, configuredPolicyAuthority: () => !!mixedCase,
+        ...(reservationRefusal ? { owner: (id: number) => {
+          const authority = wiring.referenceBinding!.owner(id);
+          return authority && { ...authority, reserve: async () => null };
+        } } : {}),
+        ...(selected ? { mixedAuthority: {
+          requirePartition: true,
+          generation: async () => Number(pg.sql(`SET ROLE service_role; SELECT public.odin_mixed_authority_generation_v1(${task.scope.businessId});`)) || null,
+          services: async () => JSON.parse(pg.sql(`SET ROLE service_role; SELECT services FROM public.businesses WHERE id=${task.scope.businessId};`)),
+          documents: () => sources.list(task.scope.businessId), excluded: () => false, configuredPolicy: () => false,
+          configuredRequest: (candidate, catalog) => {
+            const scope = candidate.scope;
+            const checked = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!,
+              { ...scope, account: scope.providerAccount, eventId: candidate.eventId }, candidate.input, candidate.input.semantic, catalog);
+            return checked.ok ? checked.request : null;
+          },
+        } } : {}),
+        diagnostic: event => execution.push({ phase: 'reference', fields: event }),
       });
-      assert.equal(result.admitted, true, JSON.stringify(result));
+      if (!mixedCase) assert.equal(result.admitted, true, JSON.stringify(result));
       return result.admitted ? result.result : null;
-    },
+    }, metaRolloutConfiguration(), true),
   });
   t.after(() => runtime.stop());
 
   let serial = 100;
   const metaScopes: string[] = [];
+  const phaseMetaEnvironment = [
+    'ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1', 'ODINLINK_SEMANTIC_ROUTING_MODE',
+    'ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS', 'ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS',
+    'ODINLINK_KNOWLEDGE_REFERENCE_ENGINE', 'ODINLINK_KNOWLEDGE_REFERENCE_TENANTS',
+    'ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS',
+  ];
   const routingScope = (id: number, channel: Channel, to: string) =>
     readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(id),
       ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${id}:${channel}:${to}`, ODINLINK_SEMANTIC_ROUTING_TIMEOUT_MS: '8000' });
   const prepare = async (id: number, channel: Channel, to: string) => {
     const scope = await runtime.bindings.ensure(id, channel, account(id, channel), to);
+    if (mixedCase && !baseline) process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION = `${id}:${channel}:${scope.conversationId}`;
+    else delete process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
     if (id === tenant) referenceScopes.add(`${id}:${channel}:${scope.conversationId}`);
     if (channel === 'whatsapp') {
       const tuple = `${id}:${channel}:${account(id, channel)}:${to}:${scope.conversationId}`;
       if (!metaScopes.includes(tuple)) metaScopes.push(tuple);
+      for (const key of phaseMetaEnvironment) delete process.env[key];
       process.env.ODINLINK_META_OWNER_CANARY_CONVERSATIONS = metaScopes.join(',');
+      if (mixedCase && !baseline) Object.assign(process.env, {
+        ODINLINK_META_OWNER_CANARY_CONVERSATIONS: tuple,
+        ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: 'true', ODINLINK_SEMANTIC_ROUTING_MODE: 'owner',
+        ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(id), ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${id}:${channel}:${to}`,
+        ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: String(id),
+        ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: `${id}:${channel}:${scope.conversationId}`,
+      });
     }
     boundary.reset();
     boundary.configure({
@@ -440,8 +584,7 @@ test('catalog and documentary control through both owned native text adapters', 
     assert.equal(repliesByChannel.get('telegram')?.length, 7);
     assert.deepEqual(repliesByChannel.get('telegram'), repliesByChannel.get('whatsapp'));
   });
-  await t.test('independent verified PDF extraction, coverage and publication', async () => {
-    const [persistedSource] = await sources.list(tenant);
+  async function checkDocumentOnly(persistedSource: KnowledgeSource) {
     for (const channel of channels) {
       const { event, output } = await sendInformation(tenant, channel, gateQuestion);
       assert.equal(output.length, 0);
@@ -456,16 +599,157 @@ test('catalog and documentary control through both owned native text adapters', 
       assert.equal(ran.text, answer);
       const result = await runtime.repository.get({ businessId: tenant, channel, providerAccount: account(tenant, channel),
         conversationId: task.conversation_id }, task.id);
-      assert.ok(result?.result?.sources.some(pin => pin.id === source.id && pin.revision === knowledgeSourceRevision(persistedSource)),
+      assert.ok(result?.result?.sources.some(pin => pin.id === persistedSource.id && pin.revision === knowledgeSourceRevision(persistedSource)),
         JSON.stringify(result?.result?.sources));
       assert.deepEqual(result?.result?.protocol, 'evidence-first-v2');
       assert.equal(result?.modelAttempts, 2);
-      const { deliverKnowledge } = await import('../p2/knowledge-runner');
       const delivered = await deliverKnowledge(runtime.repository, runtime.transport, { businessId: tenant, channel,
         providerAccount: account(tenant, channel), conversationId: task.conversation_id }, task.id, ran.id, 'catalog-control-worker');
       assert.equal(delivered?.outcome.kind, 'API_ACCEPTED');
       assert.deepEqual(sent.filter(item => item.recipient === event.to).map(item => item.text), [answer]);
       assert.deepEqual(stages(event.key), ['routing:settled', 'extraction:settled', 'verification:settled']);
+    }
+  }
+  await t.test('independent verified PDF and TXT extraction, coverage and publication', async () => {
+    await checkDocumentOnly((await sources.list(tenant))[0]);
+    const removePdf = `SET ROLE service_role; DELETE FROM public.knowledge_sources WHERE business_id=${tenant} AND id=${pgText(source.id)};`;
+    const removeTxt = removePdf.replace(source.id, txtSource.id);
+    pg.sql(removePdf);
+    putSource(txtSource);
+    try { await checkDocumentOnly((await sources.list(tenant))[0]); }
+    finally { pg.sql(removeTxt); putSource(source); }
+  });
+  await t.test('scoped multi-source text adapters, canonical spend and durable delivery', async () => {
+    const baseSources = await sources.list(tenant);
+    const secondService = { id: 'portrait', name: 'Portrait', active: true, price: 450, currency: 'EUR', durationMinutes: 30 };
+    const catalogNow = [mixedService, secondService];
+    setServices(catalogNow);
+    assert.equal(pg.sql(`SELECT public.odin_save_service_catalog_v1(${neighbor},
+      (SELECT authority_catalog_generation FROM public.businesses WHERE id=${neighbor}),
+      ${pgJson({ services: [{ ...mixedService, price: 999, currency: 'EUR' }] })});`), 't');
+    const epoch = () => Number(pg.sql(`SET ROLE service_role; SELECT public.odin_mixed_authority_generation_v1(${tenant});`));
+    assert.ok(epoch() > 0);
+    function remove(row: KnowledgeSource) {
+      pg.sql(`SET ROLE service_role; DELETE FROM public.knowledge_sources WHERE business_id=${tenant} AND id=${pgText(row.id)};`);
+    }
+    const withoutEntrance = { ...overseas, id: randomUUID(), businessId: tenant, content: archived, title: 'Archived price' };
+    async function runMixed(channel: Channel, row: MixedCase, options: { noFacts?: boolean; modelRefused?: boolean; unpartitioned?: boolean;
+      beforeDeliver?: () => void; safeReplacement?: boolean; outcome?: string | null; duplicate?: boolean; question?: string } = {}) {
+      currentLanguage = row[0];
+      mixedCase = row;
+      const question = options.question ?? (mixedLayout === 'document-first'
+        ? [row[4], row[2], row[3]].join(' ') + '?' : [row[2], row[3], row[4]].join(', '));
+      const { event, output } = await sendInformation(tenant, channel, question, row[0]);
+      assert.equal(output.length, 0);
+      const turn = intake(event.eventId);
+      assert.equal(turn.state, 'ATTACHED');
+      const record = JSON.parse(pg.sql(`SELECT row_to_json(t) FROM public.odin_tasks t WHERE knowledge_turn_id=${pgText(turn.turn)};`));
+      const scope = { businessId: tenant, channel, providerAccount: account(tenant, channel), conversationId: record.conversation_id };
+      if (!baseline && !options.unpartitioned) assert.equal(record.payload.semantic?.requirements?.length, 3);
+      if (options.duplicate) {
+        await event.send();
+        assert.equal(sent.filter(item => item.recipient === event.to).length, 0);
+      }
+      const observed = execution.length;
+      const ran = await runtime.runner.run(scope, record.id);
+      assert.ok(ran, JSON.stringify(execution.slice(observed)));
+      const task = await runtime.repository.get(scope, record.id);
+      assert.ok(task?.result);
+      const fallback = baseline || options.noFacts || options.modelRefused;
+      if (fallback) {
+        assert.equal(task.result.protocol, 'safe-unavailable-v1', JSON.stringify(execution.slice(observed)));
+        assert.equal(ran.text, safeUnavailableKnowledge(row[0]).text);
+      } else {
+        assert.equal(task.result.protocol, 'configured-evidence-v1', JSON.stringify(execution.slice(observed)));
+        assert.equal(task.result.coverage.length, 3);
+        assert.equal(task.result.coverage.filter(entry => entry.state === 'verified').length, missingDocument ? 2 : 3);
+        assert.equal(task.result.completeRequiredFacts, !missingDocument);
+        const live = await sources.list(tenant);
+        assert.deepEqual(task.result.sources, live.map(source => ({ id: source.id, revision: knowledgeSourceRevision(source) })));
+        assert.ok(ran.text.includes(row[5]) && ran.text.includes(row[6]));
+        if (missingDocument) assert.match(ran.text, /can’t verify which entrance/u);
+        else assert.ok(ran.text.includes(row[7]));
+        assert.doesNotMatch(ran.text, /200 SEK|Gate 99|450 EUR/u);
+      }
+      options.beforeDeliver?.();
+      const worker = 'mixed-control-worker';
+      const done = await deliverKnowledge(runtime.repository, runtime.transport, scope, task.id, ran.id, worker);
+      assert.equal(done?.outcome.kind ?? null, options.outcome === undefined ? 'API_ACCEPTED' : options.outcome);
+      const outgoing = sent.filter(message => message.recipient === event.to);
+      const delivered = options.outcome !== null && options.outcome !== 'DEFINITIVELY_UNSENT';
+      assert.equal(outgoing.length, delivered ? 1 : 0);
+      if (delivered) assert.equal(outgoing[0].text, options.safeReplacement ? safeUnavailableKnowledge(row[0]).text : ran.text);
+      if (options.duplicate) {
+        await prepare(tenant, channel, event.to);
+        await event.send();
+        await deliverKnowledge(runtime.repository, runtime.transport, scope, task.id, ran.id, 'duplicate-delivery-worker');
+        assert.equal(sent.filter(item => item.recipient === event.to).length, outgoing.length);
+      }
+      assert.deepEqual(stages(event.key), baseline || options.modelRefused ? ['routing:settled'] :
+        ['routing:settled', 'extraction:settled', 'verification:settled']);
+    }
+    try {
+      assert.equal(baseSources.length, 1);
+      const english = mixedCases[0];
+      for (const channel of channels) {
+        await runMixed(channel, english, { duplicate: true });
+        if (baseline) continue;
+        mixedLayout = 'document-first';
+        for (const row of mixedCases.slice(1)) await runMixed(channel, row);
+        mixedLayout = 'original';
+        await runMixed(channel, english, { question: english.slice(2, 5).join(', ') + ' and is Portrait available?',
+          noFacts: true, modelRefused: true, unpartitioned: true });
+      }
+      if (!baseline) {
+        remove(source);
+        putSource(txtSource);
+        for (const channel of channels) await runMixed(channel, english);
+        wrongPrice = true;
+        await runMixed('telegram', english, { noFacts: true });
+        wrongPrice = false;
+        serviceNow = { ...mixedService, price: 312.5, currency: 'EUR' };
+        setServices([serviceNow, secondService]);
+        const german = mixedCases[2];
+        await runMixed('whatsapp', [german[0], german[1], german[2], german[3], german[4],
+          'Die Video Consultation kostet 312,50 EUR.', german[6], german[7]]);
+        serviceNow = mixedService;
+        setServices(catalogNow);
+        unsafeCandidate = true;
+        await runMixed('whatsapp', english, { noFacts: true });
+        unsafeCandidate = false;
+        remove(txtSource);
+        await runMixed('telegram', english, { modelRefused: true, noFacts: true });
+        putSource(withoutEntrance);
+        missingDocument = true;
+        for (const channel of channels) await runMixed(channel, english);
+        missingDocument = false;
+        remove(withoutEntrance);
+        putSource(source);
+        const competing = { ...withoutEntrance, id: randomUUID(), title: 'Second directions', content: alternativeEntrance };
+        putSource(competing);
+        conflictingEntrance = true;
+        await runMixed('whatsapp', english, { noFacts: true });
+        conflictingEntrance = false;
+        remove(competing);
+        reservationRefusal = true;
+        await runMixed('whatsapp', english, { modelRefused: true });
+        reservationRefusal = false;
+        beforeVerifierReceipt = () => setServices([{ ...mixedService, price: 412 }, secondService]);
+        await runMixed('telegram', english, { noFacts: true });
+        beforeVerifierReceipt = undefined;
+        setServices(catalogNow);
+        await runMixed('whatsapp', english, { beforeDeliver: () => { revoked.add(tenant + ':whatsapp'); }, outcome: null });
+        revoked.clear();
+        await runMixed('telegram', english, { beforeDeliver: () => { remove(source); }, safeReplacement: true });
+        putSource(source);
+        await runMixed('whatsapp', english, { beforeDeliver: () => { remove(source); putSource(source); }, safeReplacement: true });
+        await runMixed('telegram', english, { beforeDeliver: () => { acknowledgement = 'lost'; }, outcome: 'AMBIGUOUS', duplicate: true });
+      }
+    } finally {
+      mixedCase = undefined;
+      acknowledgement = 'accepted';
+      revoked.clear();
+      setServices(catalog);
     }
   });
   await t.test('prior Telegram owner voice recovery still uses the unpaid exact reply', async () => {

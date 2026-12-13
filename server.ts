@@ -1,6 +1,7 @@
 import { metaCanaryDeliveryCurrent, metaOwnerCanaryPaidStageFailed, metaOwnerCanarySpendActive, ownerCanarySpendActive, requireManagedOwnerCanarySpend, withMetaOwnerCanarySpend, withOwnerCanarySpend } from './src/ai/owner-canary-spend';
 import { isStandaloneServiceCatalogQuestion, standaloneCatalogGap } from './src/ai/standalone-service-catalog';
 import { authorizeMetaOwner, metaOwnerBindingMatches, metaOwnerSpendEvidence, metaRolloutConfiguration, runMetaOwnerDurable } from './src/ai/meta-owner-canary';
+import { durablePublicationAdmissible } from './src/p2/durable-publication-scope';
 import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
 import { evidenceIntegrityEnabled, isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
@@ -6225,9 +6226,17 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
         turnId: admitted.result.acceptance?.identity.turnId }));
     }
   }
+  const identity = admitted?.result.acceptance?.identity;
+  const mixedRequirements = identity && admitted?.eventId === event.eventId && admitted.scope.businessId === businessId &&
+    admitted.scope.channel === channel && admitted.scope.providerAccount === event.account &&
+    routing.mode !== 'shadow' && routingContractVersion() === 'routing-v4' && configuredSemanticCarriageEnabled() &&
+    mixedReferenceSelected({ scope: admitted.scope, acceptedAt: identity.acceptedAt,
+      publicationV2: nativeAsyncControls().publicationV2 === true && durablePublicationAdmissible(businessId) },
+    process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
     diagnosticTurnId: admitted?.result.acceptance?.identity.turnId,
-    message: routedText, context: { activeBooking: active },
+    message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: true } : {}),
+    context: { activeBooking: active },
     conversation: semanticRoutingConversation(sessionId, pending, history ?? foreground, admitted?.result.acceptance?.identity.sequence),
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
@@ -6284,16 +6293,20 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
         referenceEngineSelected(task,referenceConfig,businessId=>!!referenceKnowledgeBinding!.owner(businessId));
       const engineSelected=(admitted?:boolean,refusal?:string)=>runOptionalDiagnostic(()=>durableTiming('engine_selected',knowledgeEngineSelection({
         referenceBound:!!referenceKnowledgeBinding,referenceSelected,admitted,refusal,semanticCarried:task.input.semantic!==undefined})));
+      runOptionalDiagnostic(() => durableTiming('executor_proposed', { engine: referenceSelected ? 'reference' : 'evidence_first_v2' }));
       if(referenceKnowledgeBinding && referenceSelected){
         const tenantConfig=normalizeBusinessConfig(data);
+        const mixedSelected = mixedReferenceSelected(task, process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
+        runOptionalDiagnostic(() => durableTiming('executor_invoked', { engine: 'reference' }));
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
           configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
           // C4 receptionist conduct: exact owner conversation only (ODINLINK_RECEPTIONIST_CONDUCT_OWNER_CONVERSATIONS); default OFF.
           receptionistConduct:t=>receptionistConductSelected(t.scope),
           numberFreeRestatement:t=>numberFreeRestatementSelected(t.scope),
-          ...(mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION) ? {
+          ...(mixedSelected ? {
             mixedAuthority: {
+              requirePartition: true,
               generation: async signal => {
                 if (!mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION)) return null;
                 const { data, error } = await knowledgeDatabaseRead(supabase!.rpc('odin_mixed_authority_generation_v1',
@@ -6319,8 +6332,11 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           diagnostic:event=>runOptionalDiagnostic(()=>console.info('[ReferenceKnowledge]',JSON.stringify(event)))});
         engineSelected(reference.admitted,'refusal' in reference?reference.refusal:undefined);
         if(reference.admitted) return reference.result;
-        if (metaOwnerCanarySpendActive()) return null;
+        if (metaOwnerCanarySpendActive() || mixedSelected && task.input.semantic?.otherNeeds) return null;
       } else engineSelected();
+      // A sealed mixed partition cannot be handled by the legacy single-source executor.
+      if (task.input.semantic?.requirements) return null;
+      runOptionalDiagnostic(() => durableTiming('executor_invoked', { engine: 'evidence_first_v2' }));
       return executeDurableKnowledgeTask(task,context,normalizeBusinessConfig(data),current);
       };
       if (task.scope.channel !== 'telegram') return runMetaOwnerDurable(task, hostedNativeKnowledge!.bindings, execute, metaRolloutConfiguration(), true);
@@ -6612,8 +6628,9 @@ function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, in
   if (!bound.ok || Number(getBusinessIdFromConfig(businessConfig)) !== admission.scope.businessId) return undefined;
   const key = process.env.P2_CONVERSATION_KEY_SECRET || '';
   if (!key) return undefined;
-  return sealConfiguredSemantic(key, { businessId: admission.scope.businessId, channel: admission.scope.channel, account: admission.scope.providerAccount,
+  const semantic = sealConfiguredSemantic(key, { businessId: admission.scope.businessId, channel: admission.scope.channel, account: admission.scope.providerAccount,
     conversationId: admission.scope.conversationId, eventId: admission.eventId }, input, (bound as Extract<typeof bound,{ok:true}>).contract);
+  return configuredSemanticShapeValid(semantic) ? semantic : undefined;
 }
 /** Sol's structured booking intent for exactly this booking text (the whole turn on the booking lane, or the booking span of a semantic
  * mixed split). Null otherwise: existing deterministic understanding applies unchanged. Never authority over state, availability or

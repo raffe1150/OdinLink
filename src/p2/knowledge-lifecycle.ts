@@ -153,6 +153,7 @@ export function captureInput(input: KnowledgeInput): KnowledgeInput {
     ...(input.semantic !== undefined ? { semantic: { v: input.semantic.v, serviceId: input.semantic.serviceId, anchor: input.semantic.anchor,
       anchorSource: input.semantic.anchorSource, attributes: [...input.semantic.attributes], otherNeeds: input.semantic.otherNeeds,
       catalogRevision: input.semantic.catalogRevision, seal: input.semantic.seal,
+      ...(input.semantic.requirements ? { requirements: input.semantic.requirements.map(({ kind, start, end }) => ({ kind, start, end })) } : {}),
       ...(input.semantic.premise ? { premise: { quote: input.semantic.premise.quote, role: input.semantic.premise.role, amount: input.semantic.premise.amount,
         unit: input.semantic.premise.unit, comparison: input.semantic.premise.comparison, certainty: input.semantic.premise.certainty } } : {}) } } : {}) });
 }

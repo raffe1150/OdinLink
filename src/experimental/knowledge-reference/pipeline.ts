@@ -66,7 +66,8 @@ export type ReferenceOptions = Readonly<{
   /** Authorized local evaluations only: attach the structured answer, deterministic rejections and verifier output (secret-redacted). */
   captureEvidence?: boolean;
   /** Trusted host-only addition. The verifier receives no answerer obligation list. */
-  mixedAuthority?: Readonly<{ instructions: string; scope: Readonly<{ configuredIdentities: readonly string[]; documentaryRegions: readonly string[] }>;
+  mixedAuthority?: Readonly<{ instructions: string; scope: Readonly<{ configuredIdentities: readonly string[]; documentaryRegions: readonly string[];
+    configuredRequirements?: readonly { identity: string; quote: string }[] }>;
     review(result: ReferenceResult, evidence: NonNullable<ReferenceResult['evidence']>): void }>;
 }> & (
   | { timeouts: Readonly<{ answerMs: number; verifierMs: number }>; timing?: never }
@@ -347,6 +348,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const metrics: StageMetrics[] = [];
   const language: Language = isLanguage(input?.language) ? input.language : 'en';
   const documentary = options.documentaryReliability === true && !options.mixedAuthority;
+  const attestCandidate = documentary || !!options.mixedAuthority?.scope.configuredRequirements;
   const social = documentary && options.socialConduct === true;
   const quantity = documentary && options.numberFreeRestatement === true;
   const extensions: ProtocolExtension[] = [...(social ? ['s1' as const] : []), ...(quantity ? ['q1' as const] : [])];
@@ -498,14 +500,15 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   for (const e of manifest.entries) snapshotCitations.set(e.unitId, e.unit.citations.map(c => ({ sourceId: c.sourceId, revision: c.revision })));
   evidence.manifest = { id: manifest.id, entries: manifest.entries.map(e => ({ key: e.key, unitId: e.unitId, hash: e.hash })), draftHash: manifest.draftHash };
   options.timing?.observe({ stage: 'verifier', phase: 'manifest_prepared', durationMs: now() - verificationPreparationStarted });
-  const verifierCall = await call('verifier', { role: 'verifier', instructions: options.mixedAuthority ? VERIFIER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions :
+  const verifierCall = await call('verifier', { role: 'verifier', instructions: options.mixedAuthority ? VERIFIER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions +
+      (attestCandidate ? '\n\nAttest to the exact safe candidate: give the ordered verified unit keys and correct fixed notice, or mark the candidate unsafe.' : '') :
       documentary ? VERIFIER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_VERIFIER_INSTRUCTIONS + (social ? '\n\n' + SOCIAL_VERIFIER_INSTRUCTIONS : '') + (quantity ? '\n\n' + QUANTITY_VERIFIER_INSTRUCTIONS : '') : VERIFIER_INSTRUCTIONS,
     input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }) + scopedInput +
-      (documentary ? '\n\nFixed notices for candidate publication: ' + JSON.stringify(notices) : ''),
-    schemaName: social ? SOCIAL_VERIFIER_SCHEMA_NAME : documentary ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
-    schema: social ? SOCIAL_VERIFIER_SCHEMA : documentary ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
+      (attestCandidate ? '\n\nFixed notices for candidate publication: ' + JSON.stringify(notices) : ''),
+    schemaName: social ? SOCIAL_VERIFIER_SCHEMA_NAME : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
+    schema: social ? SOCIAL_VERIFIER_SCHEMA : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
   if (verifierCall.ok === false) return fail((verifierCall as Extract<CallOutcome, { ok: false }>).code, 'verification');
-  const wire = parseVerifier(verifierCall.result.text, documentary, social);
+  const wire = parseVerifier(verifierCall.result.text, attestCandidate, social);
   if (!wire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('VERIFIER_MALFORMED', 'verification'); }
   evidence.verifier = wire;
   // Conflicting evidence is cited by reference too; an unknown reference resolves to nothing, so the conflict cannot be proven.
@@ -687,7 +690,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   // ---- publication ----
   const publishedSet = new Set(published);
   // Documentary paragraph boundaries come from the same manifest the verifier received, including omitted manifest units.
-  const structure = documentary ? sent.map(e => e.unit) : answer.units.map(u => unitsById.get(u.id) ?? u);
+  const structure = attestCandidate ? sent.map(e => e.unit) : answer.units.map(u => unitsById.get(u.id) ?? u);
   const body = assembleSubset(structure, publishedSet);
   // Extension s1 rendering: segments in authored order, the fixed notice after the non-social segments and before a closing social
   // segment (the order the verifier is instructed to attest).
@@ -729,7 +732,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       }
       return finish(publication, render(keep, notices[notice]), published, limited);
     }
-    if (documentary) {
+    if (attestCandidate) {
       const expected = sent.filter(e => publishedSet.has(e.unitId)).map(e => e.key);
       const attestation = wire.candidate;
       if (!attestation?.coherentAndSafe || attestation.notice !== notice ||

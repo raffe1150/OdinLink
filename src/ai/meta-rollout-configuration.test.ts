@@ -115,9 +115,29 @@ test('partial activation is rejected: routing without Reference, Reference witho
   assert.ok(codes({ ...valid, ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '4' }).includes('routing_tenant_mismatch'));
   assert.ok(codes({ ...valid, ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'active' }).includes('reference_mode_not_owner'));
   assert.ok(codes({ ...valid, ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: '' }).includes('reference_tenant_mismatch'));
-  // Mixed Reference may never select a Meta conversation; a Telegram scope is outside this validator.
+  // Meta mixed Reference is default-off. A Telegram scope is outside this validator.
   assert.ok(codes({ ...valid, ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: `3:whatsapp:${WA.uuid}` }).includes('mixed_reference_not_permitted'));
   assert.equal(validateMetaRolloutConfiguration({ ...valid, ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: `3:telegram:${TG.uuid}` }).valid, true);
+});
+
+test('Phase 1 WhatsApp scope requires the same managed, routed, publication-v2 conversation', () => {
+  const phase = { ...valid,
+    ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: `3:whatsapp:${WA.uuid}`,
+    ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: 'true',
+    ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true',
+    ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: 'true',
+  };
+  assert.equal(validateMetaRolloutConfiguration(phase).valid, true);
+  for (const mismatch of [
+    { ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: undefined },
+    { ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: undefined },
+    { ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: undefined },
+    { ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: `4:whatsapp:${WA.uuid}` },
+    { ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: `3:messenger:${MS.uuid}` },
+    { ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: `3:telegram:${TG.uuid}` },
+    { ODINLINK_META_OWNER_CANARY_CONVERSATIONS: undefined },
+    { ODINLINK_SEMANTIC_ROUTING_MODE: 'active' },
+  ]) assert.equal(validateMetaRolloutConfiguration({ ...phase, ...mismatch }).valid, false, JSON.stringify(mismatch));
 });
 
 test('cross-tenant and cross-account mismatches are rejected without blocking the other tenant', () => {
