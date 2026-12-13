@@ -42,7 +42,7 @@ import { NativeKnowledgeRuntime, nativeAsyncControls, type NativeKnowledgeAdmiss
 import { nativeKnowledgeOrder, type NativeKnowledgeOrder } from './src/p2/native-knowledge-order';
 import { bindBusinessInformationTurnId } from './src/ai/business-information-timing';
 import { DurableKnowledgeBudget } from './src/p2/durable-knowledge-budget';
-import { knowledgeDatabaseRead, knowledgeOperation } from './src/p2/knowledge-operation';
+import { KNOWLEDGE_OPERATION_LIMITS, knowledgeDatabaseRead, knowledgeOperation } from './src/p2/knowledge-operation';
 import { durableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace';
 import { knowledgeEngineSelection, semanticAuthorityWiring } from './src/p2/knowledge-diagnostics';
 import { routingContractVersion } from './src/ai/understanding/routing/contract';
@@ -5958,25 +5958,35 @@ const MANAGED_RECOVERY_TEXTS: ReadonlySet<string> = new Set(SUPPORTED_LANGUAGES.
  * Final dispatch authority of a managed general-conversation turn: at most ONE customer POST, at the R1/R2 boundary
  * (observeProviderDispatch), after every adapter transformation and immediately before `fetch`.
  *  - mode reply: the final text must pass the output-safety boundary again (adapter transformations included);
- *  - mode recovery (paid stage failed before any POST): only an existing localized technical-failure text;
+ *  - mode recovery: only a localized technical-failure text or the exact authorized unpaid recovery text;
  *  - mode closed (delivery not authorized): every POST is refused — nothing is sent.
  * The channel authority is re-read and the target bound to the live binding captured before any spend.
  */
 type ManagedReplyGate = ProviderDispatchObservation & { mode: 'reply' | 'recovery' | 'closed'; closedReason?: string;
   record: (fields: Record<string, unknown>) => void;
+  recoverySignal?: AbortSignal;
   /** The provider acknowledgement of the single POST, by the shared native acknowledgement contract. */
   delivery?: 'API_ACCEPTED' | 'DEFINITIVELY_UNSENT' | 'AMBIGUOUS';
   /** The session history as it stood before this turn's reply; entries added after it are this turn's. */
   history?: { entries: unknown[]; before: ReadonlySet<unknown> } };
 function managedReplyGate(channel: 'telegram' | 'whatsapp' | 'messenger' | 'instagram', intake: NativeIntakeStore, language: ReturnType<typeof supportedLanguage>,
-  bound: LiveNativeBinding | null, authority: NativeAuthority | null, record: (fields: Record<string, unknown>) => void): ManagedReplyGate {
+  bound: LiveNativeBinding | null, authority: NativeAuthority | null, record: (fields: Record<string, unknown>) => void,
+  exactRecoveryText?: string): ManagedReplyGate {
   const expiresAt = intake.admission.result.acceptance?.identity.expiresAt;
-  const gate: ManagedReplyGate = { posted: false, mode: bound && authority ? 'reply' : 'closed', record, authorize: async (input, init) => {
+  const recoverySignal = exactRecoveryText === undefined ? undefined : AbortSignal.timeout(
+    Math.max(0, Math.min(KNOWLEDGE_OPERATION_LIMITS.sendMs, (expiresAt ?? 0) - Date.now())));
+  const gate: ManagedReplyGate = { posted: false, mode: bound && authority ? 'reply' : 'closed', record, recoverySignal, authorize: async (input, init) => {
     if (gate.mode === 'closed' || !bound || !authority) return gate.closedReason || 'managed_turn_closed';
     const target = nativeDispatchTarget(channel, input, init);
     if (!target || target.text === null) return 'dispatch_target_invalid';
-    gate.acknowledge = (response, data) => { gate.delivery = classifyNativeSendResponse(channel, target.recipient, response, data).kind; };
-    if (gate.mode === 'reply' ? !assessGeneralReply(target.text, language).ok || containsUnverifiedBookingSuccessClaim(target.text)
+    gate.acknowledge = (response, data) => {
+      gate.delivery = classifyNativeSendResponse(channel, target.recipient, response, data).kind;
+      if (exactRecoveryText !== undefined && response.ok && gate.delivery !== 'API_ACCEPTED')
+        throw new Error('managed_recovery_acknowledgement_unconfirmed');
+    };
+    if (exactRecoveryText !== undefined) {
+      if (gate.mode !== 'recovery' || target.text !== exactRecoveryText) return 'unsafe_final_text';
+    } else if (gate.mode === 'reply' ? !assessGeneralReply(target.text, language).ok || containsUnverifiedBookingSuccessClaim(target.text)
         : !MANAGED_RECOVERY_TEXTS.has(target.text)) return 'unsafe_final_text';
     await priority1hTestDependencies?.managedConversationBeforeFinalAuthority?.();
     const final = await authority();
@@ -5986,7 +5996,7 @@ function managedReplyGate(channel: 'telegram' | 'whatsapp' | 'messenger' | 'inst
         target.account !== null && target.account !== intake.admission.scope.providerAccount) return 'dispatch_target_mismatch';
     if (!requestSecurity.current()) return 'request_superseded';
     // Last synchronous check; nothing awaits between here and the POST.
-    return Number.isSafeInteger(expiresAt) && Date.now() < expiresAt! ? null : 'intake_deadline';
+    return !recoverySignal?.aborted && Number.isSafeInteger(expiresAt) && Date.now() < expiresAt! ? null : 'intake_deadline';
   } };
   return gate;
 }
@@ -15160,7 +15170,9 @@ type MessengerReminderAuthorization = {
 
 /** Bound text dispatch and response-body consumption; abort is ambiguous, never retried. */
 async function fetchNativeKnowledgeText(input: string, init: RequestInit): Promise<Response> {
-  if(trialEnforced())init={...init,redirect:'error'};
+  const recoverySignal = nativeIntakeScope.getStore()?.managedReply?.recoverySignal;
+  if (recoverySignal) init = { ...init, redirect: 'error', signal: recoverySignal };
+  else if (trialEnforced()) init = { ...init, redirect: 'error' };
   const timing=nativeKnowledgeTiming();
   if (!timing) {
     if(!await trialSendAllowed(input,init))throw Error('controlled_trial_delivery_denied');
@@ -15200,7 +15212,7 @@ async function fetchNativeKnowledgeText(input: string, init: RequestInit): Promi
       }
     }
     signal.throwIfAborted();
-    const response=await observeProviderDispatch(input, init, () => fetch(input,{...init,signal}));
+    const response=await observeProviderDispatch(input, init, () => fetch(input,{...init,signal: recoverySignal ? AbortSignal.any([signal, recoverySignal]) : signal}));
     const body=await response.arrayBuffer();
     signal.throwIfAborted();
     return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
@@ -28189,6 +28201,54 @@ async function processTelegramUpdate(
   }));
 }
 
+const TELEGRAM_OWNER_VOICE_RECOVERY = {
+  en: 'I received your voice message. Could you please type your question so I can help you?',
+  sv: 'Jag har tagit emot ditt röstmeddelande. Kan du skriva din fråga så att jag kan hjälpa dig?',
+  fa: 'پیام صوتی شما را دریافت کردم. لطفاً سؤالتان را بنویسید تا بتوانم کمکتان کنم.',
+  ar: 'تلقيت رسالتك الصوتية. هل يمكنك كتابة سؤالك لكي أساعدك؟',
+  de: 'Ich habe Ihre Sprachnachricht erhalten. Können Sie mir Ihre Frage bitte schreiben, damit ich Ihnen helfen kann?',
+  es: 'He recibido tu mensaje de voz. ¿Puedes escribir tu pregunta para que pueda ayudarte?',
+} satisfies Record<ReturnType<typeof supportedLanguage>, string>;
+
+async function recoverTelegramOwnerVoice(event: NativeKnowledgeEvent, config: any): Promise<void> {
+  const intake = nativeIntakeScope.getStore();
+  const admission = intake?.admission;
+  const identity = admission?.result.acceptance?.identity;
+  const record = (fields: Record<string, unknown>) => runOptionalDiagnostic(() => console.info('[TelegramOwnerVoiceRecovery]', {
+    reason: 'managed_transcription_unavailable',
+    stage: fields.stage,
+    ...(fields.delivery ? { delivery: fields.delivery } : {}),
+    ...(fields.authorization ? { authorization: fields.authorization === 'authorized' ? 'authorized' : 'refused' } : {}),
+  }));
+  const refuse = () => {
+    if (intake && admission?.eventId === event.eventId) intake.foregroundUnresolved ??= 'not_sent';
+    record({ stage: 'authorization', authorization: 'refused', delivery: 'not_sent' });
+  };
+  record({ stage: 'voice_processing_blocked' });
+  const businessId = Number(getBusinessIdFromConfig(config));
+  if (!intake || !admission?.intakeOwner || admission.eventId !== event.eventId || identity?.eventId !== event.eventId ||
+      admission.scope.businessId !== businessId || admission.scope.channel !== 'telegram' ||
+      admission.scope.providerAccount !== event.account) return refuse();
+
+  await requestSecurity.run(async () => {
+    const sessionId = `tg:${businessId}:${telegramTokenFingerprint(String(config.telegramToken || ''))}:${event.recipient}`;
+    requestSecurity.bind(sessionId);
+    const authority = nativeDeliveryAuthority('telegram', event, intake);
+    let initial: Awaited<ReturnType<typeof authority>>;
+    try { initial = await authority(); } catch { return refuse(); }
+    if ('refusal' in initial || !requestSecurity.current()) return refuse();
+
+    const language = supportedLanguage(getStoredFlowLanguage(sessionId) ||
+      normalizeSupportedConversationLanguage(chatLanguages[sessionId]) || getConversationLanguage(sessionId, '', config));
+    const reply = TELEGRAM_OWNER_VOICE_RECOVERY[language];
+    const gate = managedReplyGate('telegram', intake, language, initial.live, authority, record, reply);
+    gate.mode = 'recovery';
+    intake.managedReply = gate;
+    // The usual foreground finalizer records acknowledgement or leaves an unresolved send for deadline reconciliation.
+    await sendCustomerMessage('telegram', event.recipient, reply, applyChannelConnectionToConfig(config, initial.live.connection), 'conversation');
+  });
+}
+
 async function processTelegramUpdateClaimed(update: any, config: any, platform: string = "telegram-polling") {
   const event = { eventId: String(update.update_id), account: String(config?.telegramToken || '').split(':')[0],
     recipient: String(update.message?.chat?.id || ''), order: nativeKnowledgeOrder('telegram', update) };
@@ -28196,7 +28256,10 @@ async function processTelegramUpdateClaimed(update: any, config: any, platform: 
     ? { text: update.message.text, config } : undefined;
   if (!written && ownerTelegramCanaryEnabled() && semanticRoutingRuntime().eligible({
     businessId: Number(getBusinessIdFromConfig(config)), channel: 'telegram', conversationId: event.recipient,
-  })) return;
+  })) {
+    if (update.message?.voice || update.message?.audio) await recoverTelegramOwnerVoice(event, config);
+    return;
+  }
   return runUnifiedConversationRequest(() => processTelegramUpdateClaimedInternal(update, config, platform), 'telegram', event, written);
 }
 
