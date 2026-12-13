@@ -1,4 +1,5 @@
 import { metaCanaryDeliveryCurrent, metaOwnerCanaryPaidStageFailed, metaOwnerCanarySpendActive, ownerCanarySpendActive, requireManagedOwnerCanarySpend, withMetaOwnerCanarySpend, withOwnerCanarySpend } from './src/ai/owner-canary-spend';
+import { isStandaloneServiceCatalogQuestion, standaloneCatalogGap } from './src/ai/standalone-service-catalog';
 import { authorizeMetaOwner, metaOwnerBindingMatches, metaOwnerSpendEvidence, metaRolloutConfiguration, runMetaOwnerDurable } from './src/ai/meta-owner-canary';
 import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
@@ -5690,6 +5691,7 @@ function runUnifiedConversationRequest<T>(work: () => Promise<T>, nativeChannel:
   // Booking Engine's reply could not be delivered (and acknowledged) on its own. It takes the untimed path, like OFF mixed turns.
   const scoped = accuracyFirstEnabled(Number(timingBusinessId)) && !!written?.text &&
     semanticRouteScope.getStore()?.decision?.lane !== 'mixed' &&
+    !standaloneServiceCatalogSelected(normalizeConversationText(written.text), timingConfig) &&
     verifiedKnowledgeInformationRequest(written.text, timingConfig,nativeChannel);
   return withBusinessInformationTiming(() => requestSecurity.run(() => knowledgeTurnScope.run({nativeChannel,nativeEvent,naturalEnabled,...(naturalBypassed?{naturalBypassed:true}:{}),...(naturalEnabled?{
     naturalSinglePartial:process.env.ODINLINK_GROUNDED_NATURAL_SINGLE_PARTIAL==='true',naturalTurnId:crypto.randomUUID()}: {})}, () => scoped
@@ -5958,12 +5960,13 @@ const MANAGED_RECOVERY_TEXTS: ReadonlySet<string> = new Set(SUPPORTED_LANGUAGES.
  * Final dispatch authority of a managed general-conversation turn: at most ONE customer POST, at the R1/R2 boundary
  * (observeProviderDispatch), after every adapter transformation and immediately before `fetch`.
  *  - mode reply: the final text must pass the output-safety boundary again (adapter transformations included);
- *  - mode recovery: only a localized technical-failure text or the exact authorized unpaid recovery text;
+ *  - modes catalog and recovery: only their exact authorized text (or the existing localized technical-failure texts in recovery);
  *  - mode closed (delivery not authorized): every POST is refused — nothing is sent.
  * The channel authority is re-read and the target bound to the live binding captured before any spend.
  */
-type ManagedReplyGate = ProviderDispatchObservation & { mode: 'reply' | 'recovery' | 'closed'; closedReason?: string;
+type ManagedReplyGate = ProviderDispatchObservation & { mode: 'reply' | 'catalog' | 'recovery' | 'closed'; closedReason?: string;
   record: (fields: Record<string, unknown>) => void;
+  catalogText?: string;
   recoverySignal?: AbortSignal;
   /** The provider acknowledgement of the single POST, by the shared native acknowledgement contract. */
   delivery?: 'API_ACCEPTED' | 'DEFINITIVELY_UNSENT' | 'AMBIGUOUS';
@@ -5971,26 +5974,28 @@ type ManagedReplyGate = ProviderDispatchObservation & { mode: 'reply' | 'recover
   history?: { entries: unknown[]; before: ReadonlySet<unknown> } };
 function managedReplyGate(channel: 'telegram' | 'whatsapp' | 'messenger' | 'instagram', intake: NativeIntakeStore, language: ReturnType<typeof supportedLanguage>,
   bound: LiveNativeBinding | null, authority: NativeAuthority | null, record: (fields: Record<string, unknown>) => void,
-  exactRecoveryText?: string): ManagedReplyGate {
+  exactReply?: { kind: 'recovery'; text: string } | { kind: 'catalog'; text: string; current: () => Promise<boolean> }): ManagedReplyGate {
   const expiresAt = intake.admission.result.acceptance?.identity.expiresAt;
-  const recoverySignal = exactRecoveryText === undefined ? undefined : AbortSignal.timeout(
+  const recoverySignal = exactReply === undefined ? undefined : AbortSignal.timeout(
     Math.max(0, Math.min(KNOWLEDGE_OPERATION_LIMITS.sendMs, (expiresAt ?? 0) - Date.now())));
-  const gate: ManagedReplyGate = { posted: false, mode: bound && authority ? 'reply' : 'closed', record, recoverySignal, authorize: async (input, init) => {
+  const gate: ManagedReplyGate = { posted: false, mode: bound && authority ? exactReply?.kind ?? 'reply' : 'closed', record, recoverySignal,
+    catalogText: exactReply?.kind === 'catalog' ? exactReply.text : undefined, authorize: async (input, init) => {
     if (gate.mode === 'closed' || !bound || !authority) return gate.closedReason || 'managed_turn_closed';
     const target = nativeDispatchTarget(channel, input, init);
     if (!target || target.text === null) return 'dispatch_target_invalid';
     gate.acknowledge = (response, data) => {
       gate.delivery = classifyNativeSendResponse(channel, target.recipient, response, data).kind;
-      if (exactRecoveryText !== undefined && response.ok && gate.delivery !== 'API_ACCEPTED')
+      if (exactReply !== undefined && response.ok && gate.delivery !== 'API_ACCEPTED')
         throw new Error('managed_recovery_acknowledgement_unconfirmed');
     };
-    if (exactRecoveryText !== undefined) {
-      if (gate.mode !== 'recovery' || target.text !== exactRecoveryText) return 'unsafe_final_text';
+    if (exactReply !== undefined) {
+      if (gate.mode !== exactReply.kind || target.text !== exactReply.text) return 'unsafe_final_text';
     } else if (gate.mode === 'reply' ? !assessGeneralReply(target.text, language).ok || containsUnverifiedBookingSuccessClaim(target.text)
         : !MANAGED_RECOVERY_TEXTS.has(target.text)) return 'unsafe_final_text';
     await priority1hTestDependencies?.managedConversationBeforeFinalAuthority?.();
-    const final = await authority();
+    const [final, factsCurrent] = await Promise.all([authority(), exactReply?.kind === 'catalog' ? exactReply.current() : true]);
     if ('refusal' in final) return final.refusal;
+    if (!factsCurrent) return 'catalog_changed';
     if (target.recipient !== final.live.binding.recipient || target.token !== final.live.connection.credential.accessToken ||
         final.live.binding.mac !== bound.binding.mac || final.live.connection.id !== bound.connection.id ||
         target.account !== null && target.account !== intake.admission.scope.providerAccount) return 'dispatch_target_mismatch';
@@ -6007,7 +6012,8 @@ function settleManagedReplyOutcome(intake: { foregroundUnresolved?: string; reco
   const gate = intake.managedReply;
   if (!gate || intake.foregroundUnresolved) return;
   intake.managedReply = undefined;
-  const decision = gate.mode === 'reply' ? 'managed_reply' : gate.mode === 'recovery' ? 'recovery_reply' : 'none';
+  const decision = gate.mode === 'reply' ? 'managed_reply' : gate.mode === 'catalog' ? 'configured_catalog'
+    : gate.mode === 'recovery' ? 'recovery_reply' : 'none';
   // Only the provider's acknowledgement (its message id for this recipient) establishes delivery; a 2xx status alone does not.
   const accepted = gate.posted && gate.delivery === 'API_ACCEPTED';
   if (!accepted && gate.history) {
@@ -6025,6 +6031,58 @@ function settleManagedReplyOutcome(intake: { foregroundUnresolved?: string; reco
   gate.record({ stage: 'dispatch', decision, authorization: gate.refused || (gate.mode === 'closed' ? gate.closedReason || 'closed' : 'authorized'),
     delivery, ...(delivery === 'ambiguous' ? { category: 'AMBIGUOUS_DELIVERY' } : delivery === 'not_sent' && gate.refused ? { category: 'DELIVERY_REFUSED' } : {}),
     intake: 'ROUTING_UNTIL_DEADLINE' });
+}
+function standaloneServiceCatalogSelected(question: string, businessConfig: any): boolean {
+  const route = semanticRouteScope.getStore();
+  return ownerCanarySpendActive() && route?.native === true && route.decision?.lane === 'knowledge' &&
+    !route.decision.information && !route.fragmentClause && !route.clauses && route.text === question &&
+    isStandaloneServiceCatalogQuestion(question, String(businessConfig?.businessName || businessConfig?.business_name || ''));
+}
+/** A whole service-list request uses the configured catalog before either legacy
+ * retrieval or generation. Ownership and the provider target are checked at POST. */
+async function sendStandaloneServiceCatalog(sessionId: string, question: string, language: ReturnType<typeof supportedLanguage>,
+  businessConfig: any, postProcessPlatform: string): Promise<boolean> {
+  const route = semanticRouteScope.getStore();
+  if (!standaloneServiceCatalogSelected(question, businessConfig) || route?.sessionId !== sessionId) return false;
+  const { nativeChannel: channel, nativeEvent: event } = knowledgeTurnScope.getStore() ?? {};
+  const intake = nativeIntakeScope.getStore();
+  const admission = intake?.admission;
+  const businessId = Number(getBusinessIdFromConfig(businessConfig));
+  if (!intake || !admission?.intakeOwner || !event || (channel !== 'telegram' && channel !== 'whatsapp' && channel !== 'messenger') ||
+      route.businessId !== businessId || admission.scope.businessId !== businessId || admission.scope.channel !== channel ||
+      admission.eventId !== event.eventId || admission.result.acceptance?.identity.eventId !== event.eventId ||
+      admission.scope.providerAccount !== event.account || !requestSecurity.current()) {
+    if (intake) intake.foregroundUnresolved ??= 'not_sent';
+    return true;
+  }
+  const authority = nativeDeliveryAuthority(channel, event, intake);
+  const initial = await authority().catch(() => ({ refusal: 'authority_unavailable' } as const));
+  if ('refusal' in initial || !requestSecurity.current()) {
+    intake.foregroundUnresolved ??= 'not_sent';
+    return true;
+  }
+  const readReply = async () => {
+    const services = await intake.runtime.currentConfiguredServices(admission).catch(() => null);
+    if (!services) return standaloneCatalogGap(language, false);
+    const text = formatConfiguredServiceCatalogPlan(buildConfiguredServiceCatalogPlan(services), language);
+    return text || standaloneCatalogGap(language, true);
+  };
+  const reply = await readReply();
+  const record = (fields: Record<string, unknown>) => runOptionalDiagnostic(() => console.info('[ConfiguredServiceCatalog]', {
+    channel, businessId, turnId: admission.result.acceptance?.identity.turnId, ...fields,
+  }));
+  const gate = managedReplyGate(channel, intake, language, initial.live, authority, record, {
+    kind: 'catalog', text: reply, current: async () => await readReply() === reply,
+  });
+  intake.managedReply = gate;
+  await sendCustomerMessage(channel, event.recipient, reply, applyChannelConnectionToConfig(businessConfig, initial.live.connection), 'conversation');
+  if (gate.delivery === 'API_ACCEPTED') {
+    appendLocalHistory(sessionId, question, reply);
+    recordDeliveredAssistantResponse({ businessId, channel, sessionId, source: 'configured_service_catalog',
+      sourceEventId: event.eventId, deliveryType: 'text', language });
+    await postProcessMessage(event.recipient, postProcessPlatform, question, reply, undefined, undefined, String(businessId));
+  }
+  return true;
 }
 /** Process-local published session history behind the shared ConversationContextSource interface (replaceable by durable memory). */
 const sessionConversationContext: ConversationContextSource = {
@@ -17314,6 +17372,7 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
   // booking-integrity vetoes above and publication freshness remain mandatory.
   const information = knowledgeTurnScope.getStore();
   if (information?.sessionId === sessionId && information.manifest?.text === raw && !containsWebOperationSuccess(raw)) return raw;
+  if (nativeIntakeScope.getStore()?.managedReply?.catalogText === raw && !containsWebOperationSuccess(raw)) return raw;
 
   // Only exact server-rendered cancellation prose gets this preservation path.
   // Model prose cannot register a confirmation or a verified completion.
@@ -20336,6 +20395,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       beginBusinessInformationTiming(sessionId, text, getBusinessIdFromConfig(businessConfig));
     }
     markBusinessInformationTiming(sessionId, 'intent_and_state_ready', Date.now() - bookingStartedAt, { language: informationLanguage });
+    if (!clarifiesReference && !retainedServiceGoal && await sendStandaloneServiceCatalog(
+      sessionId, informationQuestion, supportedLanguage(isExplicitLanguageSwitch(text) || informationLanguage), businessConfig, postProcessPlatform,
+    )) return true;
     const simpleCatalogLocation = isSimpleCatalogLocationQuestion(informationQuestion);
     const configuredAddress = typeof businessConfig?.address === 'string' && businessConfig.address.trim();
     const catalog = simpleCatalogLocation
@@ -28241,8 +28303,7 @@ async function recoverTelegramOwnerVoice(event: NativeKnowledgeEvent, config: an
     const language = supportedLanguage(getStoredFlowLanguage(sessionId) ||
       normalizeSupportedConversationLanguage(chatLanguages[sessionId]) || getConversationLanguage(sessionId, '', config));
     const reply = TELEGRAM_OWNER_VOICE_RECOVERY[language];
-    const gate = managedReplyGate('telegram', intake, language, initial.live, authority, record, reply);
-    gate.mode = 'recovery';
+    const gate = managedReplyGate('telegram', intake, language, initial.live, authority, record, { kind: 'recovery', text: reply });
     intake.managedReply = gate;
     // The usual foreground finalizer records acknowledgement or leaves an unresolved send for deadline reconciliation.
     await sendCustomerMessage('telegram', event.recipient, reply, applyChannelConnectionToConfig(config, initial.live.connection), 'conversation');

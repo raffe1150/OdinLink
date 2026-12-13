@@ -204,6 +204,16 @@ export class NativeKnowledgeRuntime {
     return !this.stopped && controls.admission && (!controls.admissionTenants || controls.admissionTenants.has(businessId) || this.brainV2Tenant(businessId));
   }
   get admissionEnabled():boolean { return !this.stopped && this.options.controls().admission; }
+  async currentConfiguredServices(admission: NativeKnowledgeAdmission): Promise<unknown[] | null> {
+    const identity = admission.result.acceptance?.identity;
+    if (this.stopped || !admission.intakeOwner || !this.historyBindings.has(admission) || !identity) return null;
+    const businessId = admission.scope.businessId;
+    const { data, error } = await knowledgeOperation(async signal => {
+      const lookup = this.options.db.from('businesses').select('id,services').eq('id', businessId).maybeSingle();
+      return typeof lookup.abortSignal === 'function' ? lookup.abortSignal(signal) : lookup;
+    }, { deadlineAt: identity.expiresAt });
+    return !error && Number(data?.id) === businessId && Array.isArray(data?.services) ? data.services : null;
+  }
   private brainV2Tenant(businessId:number):boolean {
     try { return Number.isSafeInteger(businessId) && businessId>0 && this.options.brainV2Tenant?.(businessId)===true; } catch { return false; }
   }
