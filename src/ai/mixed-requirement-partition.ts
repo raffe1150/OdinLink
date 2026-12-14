@@ -15,13 +15,18 @@ export function requirementSpansShape(value: unknown): value is readonly Require
     row.start >= 0 && row.end > row.start && row.end <= 4000 && row.end - row.start <= maxSpanLength);
 }
 
+export type ShapeDetail = 'REQUEST_OBJECT' | 'PREMISE_MISSING' | 'BASE_FIELDS' | 'EMPTY_SERVICE' | 'EMPTY_ATTRIBUTES' |
+  'DUPLICATE_ATTRIBUTES' | 'NOT_ARRAY' | 'TOO_FEW' | 'ROW_KEYS' | 'QUOTE_TYPE' | 'INVALID_KIND' | 'EMPTY_QUOTE' |
+  'SPAN_RANGE' | 'NO_WORD' | 'EDGE_WHITESPACE';
+
 export type PartitionOutcome = 'FIELD_MISSING' | 'EMPTY_PARTITION' | 'INVALID_SHAPE' | 'LIMIT_EXCEEDED' |
   'QUOTE_NOT_FOUND' | 'ORDER_OR_OVERLAP' | 'WORD_BOUNDARY' | 'UNCOVERED_TEXT' | 'AUTHORITY_MISMATCH' | 'VALID_PARTITION';
 
 /** One sentinel above the accepted limit distinguishes an oversized field without logging its actual size. */
 export const boundedRequirementCount = (value: unknown) => Array.isArray(value) ? Math.min(value.length, maxRequirements + 1) : 0;
 
-function requirementSpanOutcome(question: string, spans: readonly RequirementSpan[], attributes: readonly ConfiguredAttribute[]): PartitionOutcome {
+function requirementSpanOutcome(question: string, spans: readonly RequirementSpan[], attributes: readonly ConfiguredAttribute[],
+  invalid: (detail: ShapeDetail) => 'INVALID_SHAPE' = () => 'INVALID_SHAPE'): PartitionOutcome {
   const configured = spans.filter(span => span.kind !== 'documentary');
   if (configured.length !== attributes.length || !attributes.length ||
       attributes.some(attribute => configured.filter(span => span.kind === attribute).length !== 1) ||
@@ -30,7 +35,9 @@ function requirementSpanOutcome(question: string, spans: readonly RequirementSpa
   for (const span of spans) {
     const text = question.slice(span.start, span.end);
     if (span.start < end) return 'ORDER_OR_OVERLAP';
-    if (span.end > question.length || !word.test(text) || text !== text.trim()) return 'INVALID_SHAPE';
+    if (span.end > question.length) return invalid('SPAN_RANGE');
+    if (!word.test(text)) return invalid('NO_WORD');
+    if (text !== text.trim()) return invalid('EDGE_WHITESPACE');
     if (!gap.test(question.slice(end, span.start))) return 'UNCOVERED_TEXT';
     if (word.test(question[span.start - 1] ?? '') && word.test(text[0]) ||
         word.test(text.at(-1)!) && word.test(question[span.end] ?? '')) return 'WORD_BOUNDARY';
@@ -43,23 +50,29 @@ export function requirementSpansMatch(question: string, spans: readonly Requirem
   return requirementSpanOutcome(question, spans, attributes) === 'VALID_PARTITION';
 }
 
+function invalidSpanDetail(spans: readonly RequirementSpan[]): ShapeDetail {
+  if (spans.some(span => !REQUIREMENT_AUTHORITIES.includes(span.kind))) return 'INVALID_KIND';
+  return spans.some(span => span.start === span.end) ? 'EMPTY_QUOTE' : 'SPAN_RANGE';
+}
+
 /** Resolve strictly ordered, verbatim model quotes to offsets. Connectives,
  * qualifiers and conditions must travel with an obligation. */
 export function bindRequirementQuotes(question: string, value: unknown, attributes: readonly ConfiguredAttribute[],
-  observe?: (outcome: PartitionOutcome) => void) {
-  const report = (outcome: PartitionOutcome): undefined => {
-    try { observe?.(outcome); } catch { /* Diagnostics cannot change the outcome. */ }
+  observe?: (outcome: PartitionOutcome, detail?: ShapeDetail) => void) {
+  const report = (outcome: PartitionOutcome, detail?: ShapeDetail): undefined => {
+    try { observe?.(outcome, detail); } catch { /* Diagnostics cannot change the outcome. */ }
   };
   if (value === undefined) return report('FIELD_MISSING');
-  if (!Array.isArray(value)) return report('INVALID_SHAPE');
+  if (!Array.isArray(value)) return report('INVALID_SHAPE', 'NOT_ARRAY');
   if (value.length === 0) return report('EMPTY_PARTITION');
   if (value.length > maxRequirements) return report('LIMIT_EXCEEDED');
-  if (value.length < 2) return report('INVALID_SHAPE');
+  if (value.length < 2) return report('INVALID_SHAPE', 'TOO_FEW');
   const spans: RequirementSpan[] = [];
   let previousEnd = 0;
   for (const row of value) {
-    if (!row || typeof row !== 'object' || Object.keys(row).sort().join() !== 'kind,quote' ||
-        typeof row.quote !== 'string') return report('INVALID_SHAPE');
+    if (!row || typeof row !== 'object' || Object.keys(row).sort().join() !== 'kind,quote')
+      return report('INVALID_SHAPE', 'ROW_KEYS');
+    if (typeof row.quote !== 'string') return report('INVALID_SHAPE', 'QUOTE_TYPE');
     if (row.quote.length > maxSpanLength) return report('LIMIT_EXCEEDED');
     const start = question.indexOf(row.quote, previousEnd);
     if (start < 0) return report(observe && question.includes(row.quote) ? 'ORDER_OR_OVERLAP' : 'QUOTE_NOT_FOUND');
@@ -67,8 +80,9 @@ export function bindRequirementQuotes(question: string, value: unknown, attribut
     spans.push(Object.freeze({ kind: row.kind, start, end: previousEnd }));
   }
   if (previousEnd > 4000) return report('LIMIT_EXCEEDED');
-  if (!requirementSpansShape(spans)) return report('INVALID_SHAPE');
-  const outcome = requirementSpanOutcome(question, spans, attributes);
-  report(outcome);
+  if (!requirementSpansShape(spans)) return report('INVALID_SHAPE', invalidSpanDetail(spans));
+  let detail: ShapeDetail | undefined;
+  const outcome = requirementSpanOutcome(question, spans, attributes, reason => { detail = reason; return 'INVALID_SHAPE'; });
+  report(outcome, detail);
   return outcome === 'VALID_PARTITION' ? Object.freeze(spans) : undefined;
 }

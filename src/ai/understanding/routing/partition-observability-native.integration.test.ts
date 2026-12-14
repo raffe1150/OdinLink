@@ -41,14 +41,42 @@ const arabicQuestion = arabic.map(r => r.quote).join('، ');
 const conditional = english.replace('?', ' if I arrive after dark?');
 
 type Case = {
-  label: string; wire?: unknown; question?: string; language?: string; count?: number; expected?: string;
+  label: string; detail?: string; wire?: unknown; question?: string; language?: string; count?: number; expected?: string;
   worker?: 'PARTITION_MISSING' | 'INACTIVE_SCOPE' | 'AUTHORITY_SNAPSHOT_FAILED' | 'CONFIGURED_POLICY_REFUSED' | 'ADMITTED';
 };
+const greeted = { ...price, quote: 'hi,' + price.quote };
+const incident = 'hi,' + english;
+const greetings = [
+  ['en', greeted.quote, duration.quote, entrance.quote],
+  ['sv', 'Hej! Vad kostar Video Consultation', 'hur lång tid tar det', 'och vilken ingång ska jag använda?'],
+  ['de', 'Hallo! Was kostet Video Consultation', 'wie lange dauert es', 'und welchen Eingang nehme ich?'],
+  ['es', '¡Hola! ¿Cuánto cuesta Video Consultation', 'cuánto dura', 'y qué entrada debo usar?'],
+  ['fa', 'سلام، هزینه Video Consultation چقدر است', 'چقدر طول می‌کشد', 'و از کدام ورودی وارد شوم؟'],
+  ['ar', 'مرحبًا، كم سعر Video Consultation', 'وكم تستغرق', 'وأي مدخل أستخدم؟'],
+];
 const cases: Case[] = [
+  ...greetings.flatMap(([language, first, second, third]): Case[] => {
+    const question = [first, second, third].join(['ar', 'fa'].includes(language) ? '، ' : ', ');
+    const wire = [{ ...price, quote: first }, { ...duration, quote: second }, { ...entrance, quote: third }];
+    return [
+      { label: language + ' greeting', language, question, wire, count: 3, expected: 'VALID_PARTITION', worker: 'ADMITTED' },
+      { label: language + ' leading space', language, question, wire: [wire[0], { ...duration, quote: ' ' + second }, wire[2]],
+        count: 3, expected: 'INVALID_SHAPE', detail: 'EDGE_WHITESPACE' },
+    ];
+  }),
+  { label: 'omitted greeting', question: incident, wire: valid, count: 3, expected: 'UNCOVERED_TEXT' },
+  ...([
+    ['EMPTY_QUOTE', { ...duration, quote: '' }],
+    ['NO_WORD', { ...duration, quote: ',' }],
+    ['EDGE_WHITESPACE', { ...duration, quote: duration.quote + ', ' }],
+    ['INVALID_KIND', { ...duration, kind: 'time' }],
+    ['ROW_KEYS', { ...duration, extra: true }],
+  ] as const).map(([detail, row]) => ({ label: detail, question: incident, wire: [greeted, row, entrance],
+    count: 3, expected: 'INVALID_SHAPE', detail })),
   { label: 'missing', count: 0, expected: 'FIELD_MISSING' },
   { label: 'empty', wire: [], count: 0, expected: 'EMPTY_PARTITION' },
-  { label: 'malformed', wire: [price, { kind: 'documentary', quote: 42 }], count: 2, expected: 'INVALID_SHAPE' },
-  { label: 'nonarray with private text', wire: 'synthetic-private-output', count: 0, expected: 'INVALID_SHAPE' },
+  { label: 'malformed', detail: 'QUOTE_TYPE', wire: [price, { kind: 'documentary', quote: 42 }], count: 2, expected: 'INVALID_SHAPE' },
+  { label: 'nonarray with private text', detail: 'NOT_ARRAY', wire: 'synthetic-private-output', count: 0, expected: 'INVALID_SHAPE' },
   { label: 'count limited', wire: Array(12).fill(price), count: 9, expected: 'LIMIT_EXCEEDED' },
   { label: 'quote limited', wire: [price, duration, { ...entrance, quote: 'x'.repeat(146) }], count: 3, expected: 'LIMIT_EXCEEDED' },
   { label: 'paraphrase', wire: [price, { ...duration, quote: 'how long is it' }, entrance], count: 3, expected: 'QUOTE_NOT_FOUND' },
@@ -154,6 +182,8 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
           assert.equal(body.model, 'gpt-6.1-sol');
           assert.equal(body.store, false);
           const format = (body.text as any).format;
+          assert.equal(format.strict, true);
+          assert.equal(String(body.instructions).includes('no leading or trailing whitespace'), !inactive);
           assert.equal(format.name, inactive ? 'odinlink_semantic_routing_v4' : 'odinlink_semantic_routing_v4_mixed');
           assert.equal(format.schema.properties.informationRequest.required.includes('requirements'), !inactive);
           const message = JSON.parse(String(body.input)).message;
@@ -194,6 +224,7 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
     assert.equal(routing[0].mixedOwnerScope, inactive ? 'inactive' : 'selected');
     assert.deepEqual(routing[0].partition, inactive ? undefined : {
       fieldPresent: sample.wire !== undefined, fieldCount: sample.count, outcome: sample.expected, decodedCount: expectedCount,
+      ...(sample.detail ? { shapeDetail: sample.detail } : {}),
     });
     const binding = diagnostics.find(event => event.stage === 'bind');
     assert.equal(binding?.turnId, task.turnId);
