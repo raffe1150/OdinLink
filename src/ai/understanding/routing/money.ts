@@ -9,6 +9,7 @@ import { runAccountedSolStage, solCostNanoUsd, solMaximumNanoUsd, solReservation
 import { questionSegments } from '../../mixed-requirement-partition';
 import { INDEXED_REQUIREMENT_INSTRUCTION, MIXED_REQUIREMENT_ROUTING_INSTRUCTION, ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
   routingWireSchema, type RoutingContractVersion } from './contract';
+import { SERVICE_SELECTION_INSTRUCTION } from '../../service-selection';
 import { ROUTING_SYSTEM_INSTRUCTION, RoutingBudgetRefused, type AccountedRoutingClassifier, type RoutingClassifierInput, type RoutingDispatchIdentity, type RoutingSchemaVariant } from './runtime';
 
 /** Owner decision (Sol-first, Architecture A): semantic understanding runs on gpt-6.1-sol with EXPLICIT low reasoning effort. */
@@ -31,21 +32,26 @@ export type RoutingTransport = SolTransport;
 
 export function routingRequestBody(input: RoutingClassifierInput, version: RoutingContractVersion = routingContractVersion()): Record<string, unknown> {
   const v3 = version === ROUTING_UNDERSTANDING_VERSION_V3, v4 = version === ROUTING_UNDERSTANDING_VERSION_V4;
-  const { mixedRequirements, ...wireInput } = input;
+  const { mixedRequirements, serviceInventory, ...wireInput } = input;
   const indexed = v4 && mixedRequirements === 'indexed-v1';
   const mixed = v4 && mixedRequirements === true;
   if (indexed && input.message.length > 4000) throw new RoutingBudgetRefused('routing_indexed_message_limit');
-  const extra = indexed ? INDEXED_REQUIREMENT_INSTRUCTION : mixed ? MIXED_REQUIREMENT_ROUTING_INSTRUCTION : '';
-  const name = indexed ? 'odinlink_semantic_routing_v4_mixed_indexed_v1' : mixed ? 'odinlink_semantic_routing_v4_mixed'
-    : v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2';
-  const payload = indexed ? { ...wireInput, segments: questionSegments(input.message).map(({ text }, i) => [i, text]) } : wireInput;
+  // Closed-set service selection v1: routing-v4 only, and only when the host offered a non-empty inventory (default off).
+  const offered = v4 && serviceInventory?.services.length ? serviceInventory : undefined;
+  const refs = offered?.services.map(service => service.ref);
+  const extra = [indexed ? INDEXED_REQUIREMENT_INSTRUCTION : mixed ? MIXED_REQUIREMENT_ROUTING_INSTRUCTION : '',
+    offered ? SERVICE_SELECTION_INSTRUCTION : ''].filter(Boolean).join('\n');
+  const name = (indexed ? 'odinlink_semantic_routing_v4_mixed_indexed_v1' : mixed ? 'odinlink_semantic_routing_v4_mixed'
+    : v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2') + (offered ? '_service_selection_v1' : '');
+  const base = indexed ? { ...wireInput, segments: questionSegments(input.message).map(({ text }, i) => [i, text]) } : wireInput;
+  const payload = offered ? { ...base, services: offered.services, servicesComplete: offered.complete } : base;
   // Model, reasoning effort, output limit and money stage are unchanged; routing-v3 only adds one schema field and its instruction;
   // routing-v4 adds the nested premise proposal and its instruction. v2 and v3 bodies are byte-identical to before.
   return { model: ROUTING_MODEL.model, instructions: v4 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION + '\n' + ROUTING_V4_INSTRUCTION + (extra ? '\n' + extra : '')
       : v3 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION : ROUTING_SYSTEM_INSTRUCTION,
     input: JSON.stringify(payload), store: false,
     reasoning: { effort: ROUTING_MODEL.reasoningEffort }, max_output_tokens: ROUTING_MODEL.maxOutputTokens,
-    text: { format: { type: 'json_schema', name, schema: routingWireSchema(version, mixedRequirements), strict: true } } };
+    text: { format: { type: 'json_schema', name, schema: routingWireSchema(version, mixedRequirements, refs), strict: true } } };
 }
 export const routingMaximumNanoUsd = (bodyBytes: number) => solMaximumNanoUsd(bodyBytes, ROUTING_MONEY.outputTokenLimit);
 export const routingCostNanoUsd = solCostNanoUsd;
@@ -75,6 +81,9 @@ const schemaVariants = new Map<string, RoutingSchemaVariant>([
   ['odinlink_semantic_routing_v2', 'routing-v2'], ['odinlink_semantic_routing_v3', 'routing-v3'],
   ['odinlink_semantic_routing_v4_mixed_indexed_v1', 'routing-v4-mixed-indexed-v1'],
   ['odinlink_semantic_routing_v4', 'routing-v4'], ['odinlink_semantic_routing_v4_mixed', 'routing-v4-mixed'],
+  ['odinlink_semantic_routing_v4_service_selection_v1', 'routing-v4-service-selection-v1'],
+  ['odinlink_semantic_routing_v4_mixed_service_selection_v1', 'routing-v4-mixed-service-selection-v1'],
+  ['odinlink_semantic_routing_v4_mixed_indexed_v1_service_selection_v1', 'routing-v4-mixed-indexed-v1-service-selection-v1'],
 ]);
 
 export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (businessId: number) => RoutingMoneyAuthority | undefined; transport: RoutingTransport;

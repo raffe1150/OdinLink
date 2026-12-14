@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { abortKnowledgeWork } from '../../knowledge-timing-policy';
 import { decodeRoutingUnderstanding, routingContractVersion, ROUTING_UNDERSTANDING_VERSION_V4, type RoutingPartitionObservation } from './contract';
 import { decideRoute, type ClassifierOutcome, type LegacySignals, type RouteDecision, type RoutingContext } from './policy';
+import { serviceInventoryWire, type ServiceInventory, type ServiceInventoryWire } from '../../service-selection';
 
 export type SemanticRoutingMode = 'off' | 'shadow' | 'owner' | 'active';
 /** The only server-side tenant authority ACTIVE mode accepts: the installed durable money owner's entitled businesses
@@ -72,7 +73,9 @@ export type RoutingBookingSummary = Readonly<{ phase: string; operation: string 
 export type RoutingConversation = Readonly<{ history: readonly RoutingHistoryTurn[]; booking: RoutingBookingSummary | null;
   conversationLanguage: string | null; pendingClarification: string | null }>;
 export type RoutingClassifierInput = Readonly<{ message: string; history: readonly RoutingHistoryTurn[]; booking: RoutingBookingSummary | null;
-  conversationLanguage: string | null; pendingClarification: string | null; mixedRequirements?: true | 'indexed-v1' }>;
+  conversationLanguage: string | null; pendingClarification: string | null; mixedRequirements?: true | 'indexed-v1';
+  /** Closed-set service selection v1 (default off): references, labels and short descriptions only; never ids, prices or durations. */
+  serviceInventory?: ServiceInventoryWire }>;
 
 /** Initial bounded window (configurable): last N customer/assistant exchanges, each turn capped. Published turns only (caller's duty). */
 export const ROUTING_HISTORY_DEFAULTS = Object.freeze({ turns: 12, charsPerTurn: 600 });
@@ -87,7 +90,8 @@ export type RoutingDispatchIdentity = Readonly<{ businessId: number; requestKey:
 export class RoutingBudgetRefused extends Error { constructor(reason = 'routing_budget_refused') { super(reason); } }
 /** Every dispatch must be financially accounted INSIDE classify: reserve before dispatch, settle on a provider receipt, retain unknown
  * exposure after any uncertain outcome (money.ts). A runtime without an accounted classifier never dispatches. */
-export type RoutingSchemaVariant = 'routing-v2' | 'routing-v3' | 'routing-v4' | 'routing-v4-mixed' | 'routing-v4-mixed-indexed-v1' | 'other';
+export type RoutingSchemaVariant = 'routing-v2' | 'routing-v3' | 'routing-v4' | 'routing-v4-mixed' | 'routing-v4-mixed-indexed-v1' |
+  'routing-v4-service-selection-v1' | 'routing-v4-mixed-service-selection-v1' | 'routing-v4-mixed-indexed-v1-service-selection-v1' | 'other';
 export type RoutingCompletionWindow = Readonly<{
   transportDeadlineAt: number;
   mixedCurrent?: () => Promise<boolean>;
@@ -110,11 +114,15 @@ export type RoutingTurn = Readonly<{
   /** Host-only, from the selected durable intake. Never part of the classifier body. */
   mixedTiming?: MixedTiming;
   message: string; mixedRequirements?: true | 'indexed-v1'; mixedOwnerScope?: 'selected' | 'inactive'; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
+  /** Host-only closed-set service inventory (owner scope only, routing-v4). Only its wire projection reaches the provider. */
+  serviceInventory?: ServiceInventory;
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
   legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number;
   routingSchema?: RoutingSchemaVariant; mixedOwnerScope?: RoutingTurn['mixedOwnerScope'];
   partition?: RoutingPartitionObservation; mixedTransportMs?: number;
+  /** Content-free: offered count, completeness and Sol's proposed status (never names or references). */
+  serviceSelection?: Readonly<{ offered: number; complete: boolean; status: string }>;
   channel?: string; turnId?: string; milestonesMs?: Partial<Record<SolRoutingMilestone, number>>;
   abortSource?: 'parent' | 'transport_deadline' | 'completion_deadline' | 'sdk_timeout' }>;
 export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string;
@@ -193,13 +201,22 @@ export class SemanticRoutingRuntime {
         ...(timing ? { mixedTransportMs: windowMs } : {}),
         ...(routingSchema ? { routingSchema } : {}),
         ...(turn.mixedOwnerScope ? { mixedOwnerScope: turn.mixedOwnerScope } : {}),
-        ...(partition ? { partition } : {}) }));
+        ...(partition ? { partition } : {}),
+        ...(this.offersServices(turn) ? { serviceSelection: Object.freeze({ offered: turn.serviceInventory!.entries.length,
+          complete: turn.serviceInventory!.complete,
+          status: outcome.kind === 'ok' ? outcome.value.informationRequest?.serviceSelection?.status ?? 'absent' : 'unavailable' }) } : {}) }));
     } catch { /* observation never changes routing */ }
     const currentLanguage = this.mode === 'owner' && applied && outcome.kind === 'ok' &&
       outcome.value.version === ROUTING_UNDERSTANDING_VERSION_V4 && outcome.value.confidence >= 0.85
       ? outcome.value.language : undefined;
     return Object.freeze({ applied, decision, outcome: outcome.kind, ...(currentLanguage ? { currentLanguage } : {}),
       ...(outcome.kind === 'unavailable' ? { failure: outcome.reason } : {}) });
+  }
+
+  /** The inventory is offered only on owner routing-v4 for the exact tenant it was built for. */
+  private offersServices(turn: RoutingTurn): boolean {
+    return !!turn.serviceInventory && this.mode === 'owner' && routingContractVersion() === ROUTING_UNDERSTANDING_VERSION_V4 &&
+      turn.serviceInventory.businessId === turn.businessId && turn.serviceInventory.entries.length > 0;
   }
 
   private async classify(turn: RoutingTurn, transportDeadlineAt: number, completionDeadlineAt: number,
@@ -218,7 +235,9 @@ export class SemanticRoutingRuntime {
       booking: c?.booking ?? (turn.context.activeBooking ? { phase: turn.context.activeBooking.phase, operation: null, knownFields: [],
         awaitingConfirmation: turn.context.activeBooking.awaitingConfirmation } : null),
       conversationLanguage: c?.conversationLanguage ?? null, pendingClarification: c?.pendingClarification ?? null,
-      ...(turn.mixedRequirements ? { mixedRequirements: turn.mixedRequirements } : {}) });
+      ...(turn.mixedRequirements ? { mixedRequirements: turn.mixedRequirements } : {}),
+      ...(this.offersServices(turn) ? { serviceInventory: serviceInventoryWire(turn.serviceInventory!) } : {}) });
+    const serviceRefs = input.serviceInventory ? input.serviceInventory.services.map(service => service.ref) : undefined;
     if (!turn.spendKey || !/^[a-f0-9]{64}$/u.test(turn.spendKey)) return { kind: 'unavailable', reason: 'not_accounted' };
     const requestKey = turn.spendKey;
     const identity = Object.freeze({ businessId: turn.businessId, requestKey, turnId: `routing:${requestKey.slice(0, 32)}` });
@@ -257,7 +276,7 @@ export class SemanticRoutingRuntime {
         if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
         if (!current) return { kind: 'unavailable', reason: 'provider_error' };
       }
-      const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion(), turn.mixedRequirements, diagnostic.partition);
+      const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion(), turn.mixedRequirements, diagnostic.partition, serviceRefs);
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
       return decoded.ok ? { kind: 'ok', value: decoded.value } : { kind: 'unavailable', reason: 'invalid' };
     } catch (error) {

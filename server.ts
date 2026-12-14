@@ -22,6 +22,8 @@ import { directServiceInformationPlan, hasConfiguredServiceAttributeAuthority, m
 import { groundedReasoningEnabled, premiseDerivable } from './src/ai/grounded-reasoning';
 import { bindConfiguredSemantic, boundConfiguredServicePlan, configuredSemanticCarriageEnabled, configuredSemanticShapeValid, sealConfiguredSemantic,
   validateConfiguredSemantic, type BoundConfiguredRequest } from './src/ai/configured-service-semantics';
+import { buildServiceInventory, serviceClarificationReply, serviceSelectionDecision, serviceSelectionOwnerScoped,
+  type ServiceInventory } from './src/ai/service-selection';
 import { observeAuthorityShadow, type AuthorityShadowDiagnostic } from './src/ai/obligation-authority-shadow';
 import { selectCandidateRetrievalPolicy, type CandidateFallback, type RetrievalObservation } from './src/knowledge/candidate-retrieval';
 import { directMixedSourceInformationPlan, mixedSourceInformationQuestion } from './src/ai/mixed-source-planning';
@@ -6249,23 +6251,42 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
         intake.runtime.admissionEnabledFor(businessId, channel) && Date.now() < identity.expiresAt;
     },
   } : undefined;
+  // Closed-set service selection v1 (default off): one exact owner conversation (durable UUID), owner routing-v4 with carriage, the
+  // admitted durable intake of exactly this event and tenant. Channel-independent: every native adapter reaches this same path.
+  const serviceInventory: ServiceInventory | undefined = routing.mode === 'owner' && routingContractVersion() === 'routing-v4' &&
+    configuredSemanticCarriageEnabled() && identity && admitted?.intakeOwner && identity.eventId === event.eventId &&
+    admitted.eventId === event.eventId && admitted.scope.businessId === businessId && admitted.scope.channel === channel &&
+    admitted.scope.providerAccount === event.account && Number(getBusinessIdFromConfig(config)) === businessId &&
+    serviceSelectionOwnerScoped({ businessId, channel, conversationId: admitted.scope.conversationId })
+    ? buildServiceInventory(businessId, config?.services, text.trim()) ?? undefined : undefined;
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
     diagnosticTurnId: admitted?.result.acceptance?.identity.turnId,
     mixedOwnerScope: mixedRequirements ? 'selected' : 'inactive',
     ...(mixedTiming ? { mixedTiming } : {}),
+    ...(serviceInventory ? { serviceInventory } : {}),
     message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: indexed ? 'indexed-v1' : true } : {}),
     context: { activeBooking: active },
     conversation: semanticRoutingConversation(sessionId, pending, history ?? foreground, admitted?.result.acceptance?.identity.sequence),
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   if (routed?.outcome === 'skipped') return null;
-  if (routed?.applied) bindNativeRoutingHistory(sessionId, historyScope);
-  return { text: routedText, decision: routed?.applied ?? null, currentLanguage: routed?.currentLanguage, sessionId, businessId, config,
-    history, historyUnavailable, ...(routed?.applied ? { historyScope } : {}),
+  const applied = observedServiceSelectionDecision(routed?.applied ?? null, serviceInventory, admitted?.result.acceptance?.identity.turnId, channel);
+  if (applied) bindNativeRoutingHistory(sessionId, historyScope);
+  return { text: routedText, decision: applied, currentLanguage: routed?.currentLanguage, sessionId, businessId, config,
+    history, historyUnavailable, ...(applied ? { historyScope } : {}), ...(serviceInventory ? { serviceInventory } : {}),
     ...(spendKey ? { spendKey } : {}),
     routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
     ...(routing.mode !== 'shadow' && routed?.outcome === 'unavailable' && routed.failure ? { routingFailure: routed.failure } : {}),
     legacyBookingFallback: routing.mode !== 'shadow' && (!routed || routed.decision?.lane === 'legacy') };
+}
+
+/** Closed-set selection v1 diagnostics around the shared clarification decision (content-free). */
+function observedServiceSelectionDecision(decision: RouteDecision | null, inventory: ServiceInventory | undefined, turnId: unknown, channel: string): RouteDecision | null {
+  const next = serviceSelectionDecision(decision, inventory);
+  if (inventory && decision?.lane === 'knowledge') runOptionalDiagnostic(() => console.info('[ServiceSelection]', JSON.stringify({ stage: 'route',
+    channel, ...(typeof turnId === 'string' && /^[a-f0-9-]{36}$/u.test(turnId) ? { turnId } : {}), offered: inventory.entries.length,
+    complete: inventory.complete, status: decision.information?.serviceSelection?.status ?? 'absent', outcome: next?.lane === 'clarify' ? 'clarify' : 'route' })));
+  return next;
 }
 
 const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;admission:NativeKnowledgeAdmission;handoffAttempted?:boolean;
@@ -6536,6 +6557,8 @@ function directConfiguredMixedPlan(question:string,businessConfig:any,referenceR
 }
 // Semantic routing (default OFF). Applies only to the exact turn text it classified.
 type SemanticRouteState = { text: string; decision: RouteDecision | null; native?: boolean;
+  /** Closed-set selection v1: the exact inventory offered to Sol for this turn (host-only; binding re-proves it). */
+  serviceInventory?: ServiceInventory;
   currentLanguage?: string;
   history?: KnowledgeInput['history'];
   historyScope?: string;
@@ -6649,11 +6672,18 @@ function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, in
       channel: admission.scope.channel, outcome: 'NO_PROPOSAL', decodedRequirementCount: 0, boundRequirementCount: 0 })));
     return undefined;
   }
-  const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services, { premises: groundedReasoningEnabled() });
+  const route = semanticRouteScope.getStore();
+  const selection = route?.serviceInventory && route.text === normalizeConversationText(input.question) ? route.serviceInventory : undefined;
+  const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services,
+    { premises: groundedReasoningEnabled(), ...(selection ? { selection } : {}) });
   runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'bind', businessId: admission.scope.businessId,
     channel: admission.scope.channel, turnId,
     decodedRequirementCount: 'requirements' in proposal ? proposal.requirements?.length ?? 0 : 0,
-    boundRequirementCount: bound.ok ? bound.contract.requirements?.length ?? 0 : 0, outcome: bound.ok ? 'bound' : (bound as { reason: string }).reason, ...(bound.ok ? { attributes: bound.contract.attributes,
+    boundRequirementCount: bound.ok ? bound.contract.requirements?.length ?? 0 : 0, outcome: bound.ok ? 'bound' : (bound as { reason: string }).reason,
+    ...(selection ? { selection: bound.ok && bound.contract.selection ? 'closed-set-v1'
+      : (proposal as { serviceSelection?: { status: string } }).serviceSelection?.status ?? 'absent',
+      offered: selection.entries.length, complete: selection.complete } : {}),
+    ...(bound.ok ? { attributes: bound.contract.attributes,
       otherNeeds: bound.contract.otherNeeds, anchorSource: bound.contract.anchorSource, ...(bound.premise ? { premise: bound.premise } : {}) } : {}) })));
   if (!bound.ok || Number(getBusinessIdFromConfig(businessConfig)) !== admission.scope.businessId) return undefined;
   const key = process.env.P2_CONVERSATION_KEY_SECRET || '';
@@ -20001,7 +20031,8 @@ async function executeSemanticClarification(params: UnifiedBookingEngineParams, 
   const history = route.history ?? (route.historyScope ? scopedNativeRoutingHistory(sessionId, route.historyScope) : params.history);
   const previous = history.at(-1);
   const language = state?.replyLanguage || clarificationLanguage(sessionId, text, params.businessConfig, route);
-  const reply = semanticClarificationReply(language, previous?.role === 'assistant' ? previous.content : '', route.decision?.clarificationCandidates);
+  const reply = route.decision?.serviceClarification ? serviceClarificationReply(language, route.decision.serviceClarification)
+    : semanticClarificationReply(language, previous?.role === 'assistant' ? previous.content : '', route.decision?.clarificationCandidates);
   const authority = event && intake ? nativeDeliveryAuthority(channel, event, intake) : undefined;
   let delivery: ReturnType<typeof classifyNativeSendResponse>['kind'] | undefined;
   const observed: ProviderDispatchObservation = {

@@ -29,7 +29,11 @@ export type RouteDecision = Readonly<{
   /** Knowledge lane, routing-v3 only: Sol's configured-attribute proposal (untrusted; bound deterministically before any use). */
   information?: Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean;
     /** routing-v4 only: Sol's customer-premise proposal (untrusted; validated against the customer's words before it is sealed). */
-    premise?: import('../../grounded-premise').PremiseProposal; requirements?: readonly import('../../mixed-requirement-partition').RequirementSpan[] }>;
+    premise?: import('../../grounded-premise').PremiseProposal; requirements?: readonly import('../../mixed-requirement-partition').RequirementSpan[];
+    /** Closed-set service selection v1 (offered inventory only): untrusted, validated against the inventory before any use. */
+    serviceSelection?: import('../../service-selection').ServiceSelectionProposal }>;
+  /** Clarify lane from service selection only: catalog names (authoritative tenant data, never model text) to ask about. */
+  serviceClarification?: readonly string[];
 }>;
 
 /** Necessary, never sufficient: structural and contextual checks must also pass. */
@@ -89,7 +93,17 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   if (BOOKING_INTENTS.has(u.primaryIntent)) {
     // A booking-labelled question that requests nothing is a policy question mislabelled: contradictory.
     if (MUTATION_INTENTS.has(u.primaryIntent) && !u.requestsMutation) return decision('clarify', 'deny', true, [], 'action_label_without_request');
-    if (hasInfo) return decision('clarify', 'deny', true, [], 'booking_with_information_conflict');
+    if (hasInfo) {
+      // Booking-goal continuity (Phase 6C): an explicit, affirmative, fresh new-booking request that names no service, with no
+      // booking in progress, is a booking goal whose information half is service guidance. The Booking Engine's own service-choice
+      // step retains that goal (awaiting_service: no service, date or slot selected; nothing reserved or confirmed) and presents the
+      // configured catalog; a neutral clarification would discard the goal. Every other combination stays a clarification.
+      const b = u.bookingRequest;
+      if (!active && u.primaryIntent === 'new_booking' && u.requestsMutation && u.confirmation === 'none' && !u.continuesActiveBooking &&
+          b?.intent === 'new_booking' && b.affirmative && !b.serviceMention)
+        return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'booking_goal_with_service_guidance'), booking: b });
+      return decision('clarify', 'deny', true, [], 'booking_with_information_conflict');
+    }
     return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'booking_engine'), ...(u.bookingRequest ? { booking: u.bookingRequest } : {}) });
   }
   if (u.primaryIntent === 'general_conversation') {

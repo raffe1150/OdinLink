@@ -204,7 +204,11 @@ test('ambiguous intent, provider timeout and failure fall back without new route
   for (const script of [(() => 'throw') as Script, (() => 'hang') as Script, (m => ({ ...(info()(m) as object), confidence: 0.5 })) as Script]) {
     configure(runtime('owner', 'owner-conversation', script).rt);
     const r = await turn(`fb-${Math.random()}`, text);
-    assert.equal(route(r.kind), route(off.kind)); assert.equal(Boolean(r.pending), Boolean(off.pending));
+    // Since 81c70d8 (prevent unintended booking drafts after semantic routing failure) a failed or low-confidence routing turn
+    // never opens a fresh booking draft from a non-explicit message, as OFF legacy classification still may: it stays on the
+    // booking engine's own path (no new route), creates no booking state and asks one neutral intent clarification.
+    assert.equal(route(r.kind), route(off.kind)); assert.equal(r.pending ?? null, null);
+    assert.deepEqual(r.replies, ['Are you asking about the service, checking available times, or asking me to book?']);
   }
   const clarify: Script = m => ({ primaryIntent: 'clarification', secondaryIntents: [], confidence: 0.9, requestsMutation: false, asksInformation: false,
     confirmation: 'none', continuesActiveBooking: false, language: 'en', resolvedQuestion: 'q', referencesResolved: false, languageSwitch: false, bookingRequest: { serviceMention: '', affirmative: false }, mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, evidence: span(m, 'clarification') });

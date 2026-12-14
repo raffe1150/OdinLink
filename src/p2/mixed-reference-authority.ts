@@ -187,7 +187,9 @@ export function prepareMixedAuthority(task: KnowledgeTask, raw: unknown, generat
     quote: question.slice(span.start, span.end),
   }));
   return { generation, catalogRevision, facts, sources, configuredIdentities, regions, configuredRequirements, serviceName: row.name,
-    ...(indexedInventory && requirements ? { indexedInventory:true as const } : {}) };
+    ...(indexedInventory && requirements ? { indexedInventory:true as const } : {}),
+    // Closed-set selection v1: the verifier must independently confirm the model-selected identity against the original request.
+    ...(requirements && (bound as { selection?: string } | null)?.selection ? { serviceSelected:true as const } : {}) };
 }
 
 export type MixedAuthority = NonNullable<ReturnType<typeof prepareMixedAuthority>>;

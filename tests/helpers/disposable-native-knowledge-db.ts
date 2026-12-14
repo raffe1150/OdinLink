@@ -12,7 +12,9 @@ const identifier=(v:string)=>{assert.match(v,/^[a-z_][a-z_0-9]*$/u);return '"'+v
  */
 export class DisposableNativeKnowledgeDatabase {
   private root=mkdtempSync(join(tmpdir(),'odin-native-'));private socket=join(this.root,'socket');private started=false;
-  private env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('PG')));
+  // A deterministic C locale, as in disposable-source-index-db: without LC_ALL the macOS postmaster refuses to start
+  // ("postmaster became multithreaded during startup"), which depended on the invoking shell's locale.
+  private env={...Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('PG')&&k!=='LANG'&&!k.startsWith('LC_'))),LANG:'C',LC_ALL:'C'};
   calls:string[]=[];
   private run(name:string,args:string[],input?:string){const p=spawnSync(bin+name,args,{env:this.env,input,encoding:'utf8',timeout:25000});
     if(p.status!==0)throw new Error(name+': '+p.stderr);return p.stdout.trim();}

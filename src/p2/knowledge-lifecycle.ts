@@ -155,7 +155,9 @@ export function captureInput(input: KnowledgeInput): KnowledgeInput {
       catalogRevision: input.semantic.catalogRevision, seal: input.semantic.seal,
       ...(input.semantic.requirements ? { requirements: input.semantic.requirements.map(({ kind, start, end }) => ({ kind, start, end })) } : {}),
       ...(input.semantic.premise ? { premise: { quote: input.semantic.premise.quote, role: input.semantic.premise.role, amount: input.semantic.premise.amount,
-        unit: input.semantic.premise.unit, comparison: input.semantic.premise.comparison, certainty: input.semantic.premise.certainty } } : {}) } } : {}) });
+        unit: input.semantic.premise.unit, comparison: input.semantic.premise.comparison, certainty: input.semantic.premise.certainty } } : {}),
+      // Closed-set service selection v1 (optional; covered by the seal, so it must be carried exactly).
+      ...(input.semantic.selection ? { selection: { v: input.semantic.selection.v, inventory: input.semantic.selection.inventory } } : {}) } } : {}) });
 }
 export function captureVerified(result: VerifiedKnowledge): VerifiedKnowledge {
   if (result.protocol === 'safe-unavailable-v1') {

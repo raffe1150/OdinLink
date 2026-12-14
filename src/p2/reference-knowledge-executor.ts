@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { MIXED_REFERENCE_INSTRUCTIONS, mixedReferenceResult, prepareMixedAuthority, type MixedAuthorityReader, type MixedCoverageRejection } from './mixed-reference-authority';
 import { buildRequirementInventory, INVENTORY_PROTOCOL, referencesMatchInventory } from './mixed-requirement-inventory';
 import { inventoryContract, inventoryInstructions, type HostInventory } from '../experimental/knowledge-reference/inventory-contract';
+import { SERVICE_SELECTION_VERIFIER_INSTRUCTION } from '../ai/service-selection';
 import { envelopeDigest, inventoryRevision, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './knowledge-lifecycle';
@@ -477,10 +478,12 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const records = mixed ? [...a.records, ...mixed.sources] : a.records;
   const mixedScope = mixed ? { configuredIdentities: mixed.configuredIdentities, documentaryRegions: mixed.regions,
     ...(mixed.configuredRequirements ? { configuredRequirements: mixed.configuredRequirements } : {}) } : undefined;
+  // Closed-set selection only; absent → instructions and the conservative cost estimate are exactly as before.
+  const selectionNote = mixed?.serviceSelected ? '\n' + SERVICE_SELECTION_VERIFIER_INSTRUCTION : '';
   if (mixed) {
-    const added = contract ? bytes(JSON.stringify(mixed.sources)) + bytes(inventoryInstructions) +
+    const added = bytes(selectionNote) + (contract ? bytes(JSON.stringify(mixed.sources)) + bytes(inventoryInstructions) +
       bytes(JSON.stringify(contract.projection)) + Math.max(bytes(JSON.stringify(contract.answer)),bytes(JSON.stringify(contract.verifier))) + 1024 :
-      bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify(mixedScope)) + (mixed.configuredRequirements ? 1024 : 0);
+      bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify(mixedScope)) + (mixed.configuredRequirements ? 1024 : 0));
     const extra = worstNano(added) - worstNano(0);
     if (a.estimate!.answerNano + extra > owner.maximumRequestNanoUsd ||
         a.estimate!.verifierNano + extra > owner.maximumRequestNanoUsd ||
@@ -528,7 +531,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now, documentaryReliability: !mixed,
     ...(socialConduct ? { socialConduct: true } : {}),
     ...(numberFree ? { numberFreeRestatement: true } : {}),
-    ...(mixed ? {mixedAuthority: { inventory:host, instructions: host ? inventoryInstructions : MIXED_REFERENCE_INSTRUCTIONS, scope: mixedScope!,
+    ...(mixed ? {mixedAuthority: { inventory:host, instructions: (host ? inventoryInstructions : MIXED_REFERENCE_INSTRUCTIONS) + selectionNote, scope: mixedScope!,
       review: (published, evidence) => {
         typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value,exact) => {
           const numbers = numbersIn(text, [a.language!]);
