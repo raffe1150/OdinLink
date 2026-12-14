@@ -8,7 +8,7 @@ import { runAccountedSolStage, solCostNanoUsd, solMaximumNanoUsd, solReservation
   type SolTransport } from '../accounted-sol-stage';
 import { MIXED_REQUIREMENT_ROUTING_INSTRUCTION, ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
   routingWireSchema, type RoutingContractVersion } from './contract';
-import { ROUTING_SYSTEM_INSTRUCTION, RoutingBudgetRefused, type AccountedRoutingClassifier, type RoutingClassifierInput, type RoutingDispatchIdentity } from './runtime';
+import { ROUTING_SYSTEM_INSTRUCTION, RoutingBudgetRefused, type AccountedRoutingClassifier, type RoutingClassifierInput, type RoutingDispatchIdentity, type RoutingSchemaVariant } from './runtime';
 
 /** Owner decision (Sol-first, Architecture A): semantic understanding runs on gpt-6.1-sol with EXPLICIT low reasoning effort. */
 export const ROUTING_MODEL = Object.freeze({ model: 'gpt-6.1-sol' as const, reasoningEffort: 'low' as const, maxOutputTokens: 2048 as const });
@@ -64,6 +64,11 @@ const ROUTING_FAILURES: Readonly<Record<SolStageFailure, () => Error>> = Object.
 const ROUTING_STAGE = Object.freeze({ stage: ROUTING_MONEY.stage, outputTokenLimit: ROUTING_MONEY.outputTokenLimit,
   stageCapNanoUsd: ROUTING_MONEY.routingAllowanceNanoUsd, fail: (kind: SolStageFailure) => ROUTING_FAILURES[kind]() });
 
+const schemaVariants = new Map<string, RoutingSchemaVariant>([
+  ['odinlink_semantic_routing_v2', 'routing-v2'], ['odinlink_semantic_routing_v3', 'routing-v3'],
+  ['odinlink_semantic_routing_v4', 'routing-v4'], ['odinlink_semantic_routing_v4_mixed', 'routing-v4-mixed'],
+]);
+
 export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (businessId: number) => RoutingMoneyAuthority | undefined; transport: RoutingTransport;
   /** Request body builder (default: the Sol understanding body). The money stage must match the body's model exactly. */
   body?: (input: RoutingClassifierInput) => Record<string, unknown> }>):
@@ -71,6 +76,10 @@ export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (bu
   const classifier: AccountedRoutingClassifier = {
     async classify(input, identity: RoutingDispatchIdentity, signal, completion) {
       const body = (deps.body ?? routingRequestBody)(input);
+      try {
+        const name = (body.text as { format?: { name?: unknown } } | undefined)?.format?.name;
+        completion?.observeSchema?.(typeof name === 'string' ? schemaVariants.get(name) ?? 'other' : 'other');
+      } catch { /* Diagnostics cannot change the outcome. */ }
       const { output } = await runAccountedSolStage({ stage: ROUTING_STAGE, body, identity, owner: body.model === ROUTING_MONEY.model
         ? deps.authority(identity.businessId) : undefined, transport: deps.transport, signal, completion });
       return { output };

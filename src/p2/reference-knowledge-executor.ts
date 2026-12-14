@@ -396,13 +396,16 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   // engine never calls a provider again; the task ends with the fixed safe-unavailable reply (no repeated spend, no old engine).
   if (task.finalOnly || task.modelAttempts > 0) { emit({ stage: 'recovery', outcome: 'final_only' }); return { admitted: true, result: null }; }
   const veto = deps.configuredPolicyAuthority?.(task) === true;
-  const refused = () => {
-    emit({ stage: 'admission', refusal: 'CONFIGURED_POLICY_AUTHORITY' });
+  const refused = (mixedAdmission: 'INACTIVE_SCOPE' | 'PARTITION_MISSING' | 'AUTHORITY_SNAPSHOT_FAILED' | 'CONFIGURED_POLICY_REFUSED') => {
+    emit({ stage: 'admission', refusal: 'CONFIGURED_POLICY_AUTHORITY', mixedAdmission });
     return { admitted: false, refusal: 'CONFIGURED_POLICY_AUTHORITY' } as const;
   };
-  if (veto && !deps.mixedAuthority) return refused();
+  if (veto && !deps.mixedAuthority) return refused('INACTIVE_SCOPE');
   const owner = deps.owner(task.scope.businessId);
-  if (!owner || !owner.businessIds.includes(task.scope.businessId)) { emit({ stage: 'admission', refusal: 'NO_MONEY_OWNER' }); return { admitted: false, refusal: 'NO_MONEY_OWNER' }; }
+  if (!owner || !owner.businessIds.includes(task.scope.businessId)) {
+    emit({ stage: 'admission', refusal: 'NO_MONEY_OWNER', ...(veto ? { mixedAdmission: 'REFERENCE_ADMISSION_REFUSED' } : {}) });
+    return { admitted: false, refusal: 'NO_MONEY_OWNER' };
+  }
   const now = deps.now ?? Date.now;
   const preparationStarted = now();
   const deadlineAt = context.deadlineAt ?? knowledgeExecutionDeadline(task);
@@ -411,18 +414,30 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   // generation. A commit between them invalidates the snapshot, including ABA.
   const reader = deps.mixedAuthority?.requirePartition && !task.input.semantic?.requirements ? undefined : deps.mixedAuthority;
   const epoch = reader ? await reader.generation(context.signal).catch(() => null) : null;
-  const mixed = epoch && reader ? prepareMixedAuthority(task,
-    await reader.services(context.signal).catch(() => null),epoch,reader) : null;
-  if (veto && !mixed) return refused();
-  const listed = await (mixed && reader?.documents ? reader.documents(context.signal) : deps.listSources(task.scope.businessId, context.signal));
+  const catalog = epoch && reader ? await reader.services(context.signal).catch(() => null) : null;
+  const mixed = epoch && reader ? prepareMixedAuthority(task, catalog, epoch, reader) : null;
+  if (veto && !mixed) return refused(!reader ? 'PARTITION_MISSING' : !epoch || catalog == null ?
+    'AUTHORITY_SNAPSHOT_FAILED' : 'CONFIGURED_POLICY_REFUSED');
+  let listed: readonly KnowledgeSource[];
+  try { listed = await (mixed && reader?.documents ? reader.documents(context.signal) : deps.listSources(task.scope.businessId, context.signal)); }
+  catch (error) {
+    if (mixed) emit({ stage: 'admission', mixedAdmission: 'AUTHORITY_SNAPSHOT_FAILED', snapshotCheck: 'source_read' });
+    throw error;
+  }
   const mixedCurrent = async () => !!mixed && !!reader &&
     !context.signal.aborted && await reader.generation(context.signal).catch(() => null) === mixed.generation;
-  if (mixed && (!await mixedCurrent() || listed.some(s => s.status !== 'deleted' && s.status !== 'ready'))) return refused();
+  if (mixed && (!await mixedCurrent() || listed.some(s => s.status !== 'deleted' && s.status !== 'ready'))) return refused('AUTHORITY_SNAPSHOT_FAILED');
   emit({ stage: 'preparation', phase: 'sources_listed', durationMs: now() - preparationStarted, remainingMs: deadlineAt - now() });
   const remainingMs = Math.min(deps.remainingMs(task), deadlineAt - now());
   const a = admit(task, listed, { remainingMs, maximumRequestNanoUsd: owner.maximumRequestNanoUsd, maximumTurnNanoUsd: owner.maximumTurnNanoUsd });
-  if (!a.records) { emit({ stage: 'admission', refusal: a.refusal, estimate: a.estimate }); return { admitted: false, refusal: a.refusal! }; }
-  if (context.signal.aborted || !await current()) return { admitted: true, result: null };
+  if (!a.records) {
+    emit({ stage: 'admission', refusal: a.refusal, estimate: a.estimate, ...(mixed ? { mixedAdmission: 'REFERENCE_ADMISSION_REFUSED' } : {}) });
+    return { admitted: false, refusal: a.refusal! };
+  }
+  if (context.signal.aborted || !await current()) {
+    if (mixed) emit({ stage: 'admission', mixedAdmission: 'TURN_NOT_CURRENT' });
+    return { admitted: true, result: null };
+  }
   const pinned = a.records.map(r => ({ id: r.id, revision: r.revision! }));
   if (!mixed) emit({ stage: 'preparation', phase: 'source_pins', sources: pinned.map(({ id, revision }, index) => ({
     index,
@@ -437,9 +452,11 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     const extra = worstNano(added) - worstNano(0);
     if (a.estimate!.answerNano + extra > owner.maximumRequestNanoUsd ||
         a.estimate!.verifierNano + extra > owner.maximumRequestNanoUsd ||
-        a.estimate!.answerNano + a.estimate!.verifierNano + 2 * extra > owner.maximumTurnNanoUsd)
+        a.estimate!.answerNano + a.estimate!.verifierNano + 2 * extra > owner.maximumTurnNanoUsd) {
+      emit({ stage: 'admission', refusal: 'COST_ABOVE_OWNER_LIMIT', mixedAdmission: 'REFERENCE_ADMISSION_REFUSED' });
       return { admitted: false, refusal: 'COST_ABOVE_OWNER_LIMIT' };
-    emit({ stage: 'admission', outcome: 'mixed_admitted', additionalBytes: added,
+    }
+    emit({ stage: 'admission', outcome: 'mixed_admitted', mixedAdmission: 'ADMITTED', additionalBytes: added,
       requirements: { configured: mixed.facts.length, documentary: mixed.regions.length } });
   }
   const revalidate = async (businessId: number, ids: readonly string[]) => {

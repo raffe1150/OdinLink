@@ -267,7 +267,8 @@ export class NativeKnowledgeRuntime {
     this.event({stage:result.mayAttach?'native_attached':'native_attachment_rejected',turnId:result.acceptance?.identity.turnId,channel:admission.scope.channel});
     const identity = result.acceptance?.identity;
     if (identity) emitDurableTiming({ turnId: identity.turnId, acceptedAt: identity.acceptedAt, channel: admission.scope.channel },
-      'attachment', { durationMs: Date.now() - started, attached: identity.taskId !== null });
+      'attachment', { durationMs: Date.now() - started, attached: identity.taskId !== null,
+        carriedRequirementCount: result.acceptance?.task ? result.acceptance.task.input.semantic?.requirements?.length ?? 0 : undefined });
     return result;
   }
   async history(admission:NativeKnowledgeAdmission,foreground:readonly any[],

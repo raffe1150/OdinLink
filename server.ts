@@ -6235,6 +6235,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
     diagnosticTurnId: admitted?.result.acceptance?.identity.turnId,
+    mixedOwnerScope: mixedRequirements ? 'selected' : 'inactive',
     message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: true } : {}),
     context: { activeBooking: active },
     conversation: semanticRoutingConversation(sessionId, pending, history ?? foreground, admitted?.result.acceptance?.identity.sequence),
@@ -6620,10 +6621,17 @@ function configuredRoutingFallbackProposal(question: string, businessConfig: any
 function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, input: KnowledgeInput, businessConfig: any) {
   if (!configuredSemanticCarriageEnabled()) return undefined;
   const proposal = semanticInformationProposal(input.question) ?? configuredRoutingFallbackProposal(input.question, businessConfig);
-  if (!proposal) return undefined;
+  const turnId = admission.result.acceptance?.identity.turnId;
+  if (!proposal) {
+    runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'bind', turnId,
+      channel: admission.scope.channel, outcome: 'NO_PROPOSAL', decodedRequirementCount: 0, boundRequirementCount: 0 })));
+    return undefined;
+  }
   const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services, { premises: groundedReasoningEnabled() });
   runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'bind', businessId: admission.scope.businessId,
-    channel: admission.scope.channel, outcome: bound.ok ? 'bound' : (bound as { reason: string }).reason, ...(bound.ok ? { attributes: bound.contract.attributes,
+    channel: admission.scope.channel, turnId,
+    decodedRequirementCount: 'requirements' in proposal ? proposal.requirements?.length ?? 0 : 0,
+    boundRequirementCount: bound.ok ? bound.contract.requirements?.length ?? 0 : 0, outcome: bound.ok ? 'bound' : (bound as { reason: string }).reason, ...(bound.ok ? { attributes: bound.contract.attributes,
       otherNeeds: bound.contract.otherNeeds, anchorSource: bound.contract.anchorSource, ...(bound.premise ? { premise: bound.premise } : {}) } : {}) })));
   if (!bound.ok || Number(getBusinessIdFromConfig(businessConfig)) !== admission.scope.businessId) return undefined;
   const key = process.env.P2_CONVERSATION_KEY_SECRET || '';

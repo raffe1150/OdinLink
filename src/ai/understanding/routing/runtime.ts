@@ -1,7 +1,7 @@
 import type { SolRoutingMilestone } from '../accounted-sol-stage';
 import { createHash } from 'node:crypto';
 import { abortKnowledgeWork } from '../../knowledge-timing-policy';
-import { decodeRoutingUnderstanding, routingContractVersion, ROUTING_UNDERSTANDING_VERSION_V4 } from './contract';
+import { decodeRoutingUnderstanding, routingContractVersion, ROUTING_UNDERSTANDING_VERSION_V4, type RoutingPartitionObservation } from './contract';
 import { decideRoute, type ClassifierOutcome, type LegacySignals, type RouteDecision, type RoutingContext } from './policy';
 
 export type SemanticRoutingMode = 'off' | 'shadow' | 'owner' | 'active';
@@ -70,11 +70,13 @@ export type RoutingDispatchIdentity = Readonly<{ businessId: number; requestKey:
 export class RoutingBudgetRefused extends Error { constructor(reason = 'routing_budget_refused') { super(reason); } }
 /** Every dispatch must be financially accounted INSIDE classify: reserve before dispatch, settle on a provider receipt, retain unknown
  * exposure after any uncertain outcome (money.ts). A runtime without an accounted classifier never dispatches. */
+export type RoutingSchemaVariant = 'routing-v2' | 'routing-v3' | 'routing-v4' | 'routing-v4-mixed' | 'other';
 export type RoutingCompletionWindow = Readonly<{
   transportDeadlineAt: number;
   signal: AbortSignal;
   acceptReceipt(): void;
   observe?(stage: SolRoutingMilestone): void;
+  observeSchema?(schema: RoutingSchemaVariant): void;
 }>;
 export interface AccountedRoutingClassifier {
   classify(input: RoutingClassifierInput, identity: RoutingDispatchIdentity, signal: AbortSignal, completion?: RoutingCompletionWindow): Promise<Readonly<{ output: unknown }>>;
@@ -87,10 +89,12 @@ export type RoutingTurn = Readonly<{
   spendKey?: string;
   signal?: AbortSignal;
   diagnosticTurnId?: string;
-  message: string; mixedRequirements?: true; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
+  message: string; mixedRequirements?: true; mixedOwnerScope?: 'selected' | 'inactive'; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
   legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number;
+  routingSchema?: RoutingSchemaVariant; mixedOwnerScope?: RoutingTurn['mixedOwnerScope'];
+  partition?: RoutingPartitionObservation;
   channel?: string; turnId?: string; milestonesMs?: Partial<Record<SolRoutingMilestone, number>>;
   abortSource?: 'parent' | 'transport_deadline' | 'completion_deadline' | 'sdk_timeout' }>;
 export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string;
@@ -138,9 +142,13 @@ export class SemanticRoutingRuntime {
     const completionDeadlineAt = transportDeadlineAt + COMPLETION_ALLOWANCE_MS;
     const milestonesMs: Partial<Record<SolRoutingMilestone, number>> = {};
     let abortSource: RoutingObservation['abortSource'];
+    let routingSchema: RoutingSchemaVariant | undefined;
+    let partition: RoutingPartitionObservation | undefined;
     let outcome = await this.classify(turn, transportDeadlineAt, completionDeadlineAt, {
       observe: stage => { milestonesMs[stage] ??= Math.max(0, now() - started); if (stage === 'sdk_timeout') abortSource ??= 'sdk_timeout'; },
       abort: source => { abortSource ??= source; },
+      schema: value => { routingSchema = value; },
+      partition: value => { partition = value; },
     });
     if (outcome.kind === 'ok' && (turn.signal?.aborted || Date.now() >= completionDeadlineAt)) {
       abortSource ??= turn.signal?.aborted ? 'parent' : 'completion_deadline';
@@ -156,7 +164,10 @@ export class SemanticRoutingRuntime {
         ...(/^(telegram|whatsapp|messenger|instagram)$/u.test(turn.channel) ? { channel: turn.channel } : {}),
         ...(turn.diagnosticTurnId && /^[a-f0-9-]{36}$/u.test(turn.diagnosticTurnId) ? { turnId: turn.diagnosticTurnId } : {}),
         ...(Object.keys(milestonesMs).length ? { milestonesMs: Object.freeze({ ...milestonesMs }) } : {}),
-        ...(abortSource ? { abortSource } : {}) }));
+        ...(abortSource ? { abortSource } : {}),
+        ...(routingSchema ? { routingSchema } : {}),
+        ...(turn.mixedOwnerScope ? { mixedOwnerScope: turn.mixedOwnerScope } : {}),
+        ...(partition ? { partition } : {}) }));
     } catch { /* observation never changes routing */ }
     const currentLanguage = this.mode === 'owner' && applied && outcome.kind === 'ok' &&
       outcome.value.version === ROUTING_UNDERSTANDING_VERSION_V4 && outcome.value.confidence >= 0.85
@@ -168,6 +179,8 @@ export class SemanticRoutingRuntime {
   private async classify(turn: RoutingTurn, transportDeadlineAt: number, completionDeadlineAt: number, diagnostic: {
     observe(stage: SolRoutingMilestone): void;
     abort(source: NonNullable<RoutingObservation['abortSource']>): void;
+    schema(value: RoutingSchemaVariant): void;
+    partition(value: RoutingPartitionObservation): void;
   }): Promise<ClassifierOutcome> {
     const { classifier } = this.deps;
     if (!classifier) return { kind: 'unavailable', reason: 'not_accounted' };
@@ -200,6 +213,7 @@ export class SemanticRoutingRuntime {
         transportDeadlineAt,
         signal: completion.signal,
         observe: diagnostic.observe,
+        observeSchema: diagnostic.schema,
         acceptReceipt() {
           if (Date.now() >= transportDeadlineAt) abortTransport();
           transport.signal.throwIfAborted();
@@ -208,7 +222,7 @@ export class SemanticRoutingRuntime {
         },
       }), completion.signal);
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
-      const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion(), turn.mixedRequirements);
+      const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion(), turn.mixedRequirements, diagnostic.partition);
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
       return decoded.ok ? { kind: 'ok', value: decoded.value } : { kind: 'unavailable', reason: 'invalid' };
     } catch (error) {

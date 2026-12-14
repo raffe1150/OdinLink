@@ -8,7 +8,7 @@
  */
 import { decodePremiseProposal, DURATION_UNITS, PREMISE_CERTAINTIES, PREMISE_COMPARISONS, PREMISE_QUOTE_MAX, PREMISE_ROLES,
   type PremiseProposal } from '../../grounded-premise';
-import { bindRequirementQuotes, REQUIREMENT_AUTHORITIES, type RequirementSpan } from '../../mixed-requirement-partition';
+import { bindRequirementQuotes, boundedRequirementCount, REQUIREMENT_AUTHORITIES, type PartitionOutcome, type RequirementSpan } from '../../mixed-requirement-partition';
 
 export const ROUTING_UNDERSTANDING_VERSION = 'routing-v2' as const;
 /** routing-v3 = routing-v2 plus `informationRequest` (configured-service attribute understanding) in the SAME single Sol call. Selected only by
@@ -173,17 +173,34 @@ function decodeInformationRequest(raw: unknown): RoutingUnderstanding['informati
   return Object.freeze({ serviceMention: r.serviceMention.trim(), attributes: Object.freeze([...r.attributes as ('price' | 'duration')[]]), otherNeeds: r.otherNeeds });
 }
 /** routing-v4: the v3 decode of the same fields plus the premise. A malformed or absent premise is simply absent (never a decode failure). */
-function decodeInformationRequestV4(raw: unknown, mixedQuestion?: string): RoutingUnderstanding['informationRequest'] {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const { premise, ...fields } = raw as Record<string, unknown>;
+export type RoutingPartitionObservation = Readonly<{ fieldPresent: boolean; fieldCount: number;
+  outcome: PartitionOutcome | 'NOT_APPLICABLE'; decodedCount: number }>;
+
+function decodeInformationRequestV4(raw: unknown, mixedQuestion?: string, observe?: (event: RoutingPartitionObservation) => void): RoutingUnderstanding['informationRequest'] {
+  const object = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+  const report = (outcome: RoutingPartitionObservation['outcome'], decodedCount = 0) => {
+    try {
+      observe?.({ fieldPresent: !!object && Object.hasOwn(object, 'requirements'),
+        fieldCount: boundedRequirementCount(object?.requirements), outcome, decodedCount });
+    } catch { /* Diagnostics cannot change the outcome. */ }
+  };
+  if (!object) { report('INVALID_SHAPE'); return null; }
+  const { premise, ...fields } = object;
   const { requirements, ...remaining } = fields;
   const rest = mixedQuestion === undefined ? fields : remaining;
-  if (!('premise' in (raw as object))) return null;
+  if (!('premise' in object)) { report('INVALID_SHAPE'); return null; }
   const base = decodeInformationRequest(rest);
-  if (!base) return null;
+  if (!base) {
+    // A non-mixed turn can lawfully have no configured-service attributes.
+    const emptyRequest = rest.otherNeeds === false && Array.isArray(rest.attributes) && rest.attributes.length === 0;
+    report(emptyRequest ? 'NOT_APPLICABLE' : 'INVALID_SHAPE');
+    return null;
+  }
   const decoded = premise === null ? null : decodePremiseProposal(premise);
+  let outcome: RoutingPartitionObservation['outcome'] = 'NOT_APPLICABLE';
   const partition = mixedQuestion !== undefined && base.otherNeeds
-    ? bindRequirementQuotes(mixedQuestion, requirements, base.attributes) : undefined;
+    ? bindRequirementQuotes(mixedQuestion, requirements, base.attributes, observe ? result => { outcome = result; } : undefined) : undefined;
+  report(outcome, partition?.length ?? 0);
   return Object.freeze({ ...base, ...(decoded ? { premise: decoded } : {}), ...(partition ? { requirements: partition } : {}) });
 }
 const isIntent = (v: unknown): v is RoutingIntent => typeof v === 'string' && (ROUTING_INTENTS as readonly string[]).includes(v);
@@ -200,7 +217,8 @@ export const quoteIncluded = (haystack: string, needle: string): boolean =>
   !!needle && haystack.replace(/ /gu, '').includes(needle.replace(/ /gu, ''));
 
 /** Strict on structure; tolerant on evidence formatting for information; strict on evidence for every booking-lane intent. */
-export function decodeRoutingUnderstanding(raw: unknown, message: string, version: RoutingContractVersion = ROUTING_UNDERSTANDING_VERSION, mixedRequirements = false):
+export function decodeRoutingUnderstanding(raw: unknown, message: string, version: RoutingContractVersion = ROUTING_UNDERSTANDING_VERSION, mixedRequirements = false,
+  observePartition?: (event: RoutingPartitionObservation) => void):
   { ok: true; value: RoutingUnderstanding } | { ok: false; reason: RoutingDecodeFailure } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'not_object' };
   const o = raw as Record<string, unknown>;
@@ -274,5 +292,5 @@ export function decodeRoutingUnderstanding(raw: unknown, message: string, versio
     confidence, requestsMutation, asksInformation, confirmation: confirmation as RoutingUnderstanding['confirmation'], continuesActiveBooking, language,
     resolvedQuestion: resolvedQuestion.trim(), referencesResolved, languageSwitch, evidence: Object.freeze(kept), droppedEvidence: dropped, mixedParts: parts, bookingRequest: booking,
     ...(version === ROUTING_UNDERSTANDING_VERSION_V3 ? { informationRequest: decodeInformationRequest(o.informationRequest) }
-      : version === ROUTING_UNDERSTANDING_VERSION_V4 ? { informationRequest: decodeInformationRequestV4(o.informationRequest, mixedRequirements ? message : undefined) } : {}) }) };
+      : version === ROUTING_UNDERSTANDING_VERSION_V4 ? { informationRequest: decodeInformationRequestV4(o.informationRequest, mixedRequirements ? message : undefined, mixedRequirements ? observePartition : undefined) } : {}) }) };
 }
