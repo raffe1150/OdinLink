@@ -185,7 +185,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) {
   test(`${channel}: Swedish TikTok incident binds through selection and is carried with its indexed spans (scripted routing)`, async t => {
     const f = await run(t, channel, { selection: true });
     const body = f.bodies[0];
-    assert.equal(body.text.format.name, 'odinlink_semantic_routing_v4_mixed_service_selection_v1');
+    assert.equal(body.text.format.name, 'odinlink_semantic_routing_v4_mixed_svcsel_v1');
     const wire = String(body.input);
     assert.ok(wire.includes('"servicesComplete":true') && wire.includes('video for tiktok'));
     for (const service of services) assert.ok(!wire.includes(service.id), 'stable ids never reach the provider');

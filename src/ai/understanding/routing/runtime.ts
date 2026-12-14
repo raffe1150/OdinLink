@@ -124,7 +124,23 @@ export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: 
   /** Content-free: offered count, completeness and Sol's proposed status (never names or references). */
   serviceSelection?: Readonly<{ offered: number; complete: boolean; status: string }>;
   channel?: string; turnId?: string; milestonesMs?: Partial<Record<SolRoutingMilestone, number>>;
-  abortSource?: 'parent' | 'transport_deadline' | 'completion_deadline' | 'sdk_timeout' }>;
+  abortSource?: 'parent' | 'transport_deadline' | 'completion_deadline' | 'sdk_timeout';
+  providerError?: ProviderErrorObservation }>;
+/** Content-free provider failure facts. Allow-listed fields only: never the error message, body, headers or request content. */
+export type ProviderErrorObservation = Readonly<{ errorClass: string; status?: number; type?: string; code?: string; param?: string; requestId?: string }>;
+const PROVIDER_ERROR_CLASSES: ReadonlySet<string> = new Set(['APIError', 'BadRequestError', 'AuthenticationError', 'PermissionDeniedError',
+  'NotFoundError', 'ConflictError', 'UnprocessableEntityError', 'RateLimitError', 'InternalServerError', 'APIConnectionError',
+  'APIConnectionTimeoutError', 'APIUserAbortError', 'AbortError', 'Error']);
+const providerToken = (v: unknown, pattern: RegExp) => (typeof v === 'string' && pattern.test(v) ? v : undefined);
+export function providerErrorObservation(error: unknown): ProviderErrorObservation {
+  const e = (error && typeof error === 'object' ? error : {}) as Record<string, unknown>;
+  const name = typeof (error as { constructor?: { name?: unknown } } | null)?.constructor?.name === 'string' ? (error as Error).constructor.name : '';
+  const status = Number.isSafeInteger(e.status) && (e.status as number) >= 100 && (e.status as number) <= 599 ? e.status as number : undefined;
+  const type = providerToken(e.type, /^[a-z0-9_]{1,64}$/u), code = providerToken(e.code, /^[a-z0-9_]{1,64}$/u);
+  const param = providerToken(e.param, /^[A-Za-z0-9_.[\]-]{1,128}$/u), requestId = providerToken(e.requestID, /^req_[A-Za-z0-9]{1,64}$/u);
+  return Object.freeze({ errorClass: PROVIDER_ERROR_CLASSES.has(name) ? name : 'other', ...(status !== undefined ? { status } : {}),
+    ...(type ? { type } : {}), ...(code ? { code } : {}), ...(param ? { param } : {}), ...(requestId ? { requestId } : {}) });
+}
 export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string;
   /** The classifier's own reason when outcome is 'unavailable' (timeout, invalid, provider_error, budget_refused, not_accounted). */
   failure?: string }>;
@@ -176,12 +192,14 @@ export class SemanticRoutingRuntime {
     let abortSource: RoutingObservation['abortSource'];
     let routingSchema: RoutingSchemaVariant | undefined;
     let partition: RoutingPartitionObservation | undefined;
+    let providerError: ProviderErrorObservation | undefined;
     let outcome: ClassifierOutcome = !windowMs ? { kind: 'unavailable', reason: 'timeout' } :
       await this.classify(turn, transportDeadlineAt, completionDeadlineAt, timing?.current, {
         observe: stage => { milestonesMs[stage] ??= Math.max(0, now() - started); if (stage === 'sdk_timeout') abortSource ??= 'sdk_timeout'; },
         abort: source => { abortSource ??= source; },
         schema: value => { routingSchema = value; },
         partition: value => { partition = value; },
+        providerError: value => { providerError = value; },
       });
     if (outcome.kind === 'ok' && (turn.signal?.aborted || Date.now() >= completionDeadlineAt)) {
       abortSource ??= turn.signal?.aborted ? 'parent' : 'completion_deadline';
@@ -202,6 +220,7 @@ export class SemanticRoutingRuntime {
         ...(routingSchema ? { routingSchema } : {}),
         ...(turn.mixedOwnerScope ? { mixedOwnerScope: turn.mixedOwnerScope } : {}),
         ...(partition ? { partition } : {}),
+        ...(providerError && outcome.kind === 'unavailable' && outcome.reason === 'provider_error' ? { providerError } : {}),
         ...(this.offersServices(turn) ? { serviceSelection: Object.freeze({ offered: turn.serviceInventory!.entries.length,
           complete: turn.serviceInventory!.complete,
           status: outcome.kind === 'ok' ? outcome.value.informationRequest?.serviceSelection?.status ?? 'absent' : 'unavailable' }) } : {}) }));
@@ -225,6 +244,7 @@ export class SemanticRoutingRuntime {
     abort(source: NonNullable<RoutingObservation['abortSource']>): void;
     schema(value: RoutingSchemaVariant): void;
     partition(value: RoutingPartitionObservation): void;
+    providerError?(value: ProviderErrorObservation): void;
   }): Promise<ClassifierOutcome> {
     const { classifier } = this.deps;
     if (!classifier) return { kind: 'unavailable', reason: 'not_accounted' };
@@ -280,7 +300,9 @@ export class SemanticRoutingRuntime {
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
       return decoded.ok ? { kind: 'ok', value: decoded.value } : { kind: 'unavailable', reason: 'invalid' };
     } catch (error) {
-      return { kind: 'unavailable', reason: timedOut() ? 'timeout' : error instanceof RoutingBudgetRefused ? 'budget_refused' : 'provider_error' };
+      const reason = timedOut() ? 'timeout' : error instanceof RoutingBudgetRefused ? 'budget_refused' : 'provider_error';
+      if (reason === 'provider_error') try { diagnostic.providerError?.(providerErrorObservation(error)); } catch { /* observation never changes routing */ }
+      return { kind: 'unavailable', reason };
     } finally {
       clearTimeout(transportTimer);
       clearTimeout(completionTimer);

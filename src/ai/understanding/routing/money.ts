@@ -42,7 +42,7 @@ export function routingRequestBody(input: RoutingClassifierInput, version: Routi
   const extra = [indexed ? INDEXED_REQUIREMENT_INSTRUCTION : mixed ? MIXED_REQUIREMENT_ROUTING_INSTRUCTION : '',
     offered ? SERVICE_SELECTION_INSTRUCTION : ''].filter(Boolean).join('\n');
   const name = (indexed ? 'odinlink_semantic_routing_v4_mixed_indexed_v1' : mixed ? 'odinlink_semantic_routing_v4_mixed'
-    : v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2') + (offered ? '_service_selection_v1' : '');
+    : v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2') + (offered ? '_svcsel_v1' : '');
   const base = indexed ? { ...wireInput, segments: questionSegments(input.message).map(({ text }, i) => [i, text]) } : wireInput;
   const payload = offered ? { ...base, services: offered.services, servicesComplete: offered.complete } : base;
   // Model, reasoning effort, output limit and money stage are unchanged; routing-v3 only adds one schema field and its instruction;
@@ -77,14 +77,19 @@ const ROUTING_FAILURES: Readonly<Record<SolStageFailure, () => Error>> = Object.
 const ROUTING_STAGE = Object.freeze({ stage: ROUTING_MONEY.stage, outputTokenLimit: ROUTING_MONEY.outputTokenLimit,
   stageCapNanoUsd: ROUTING_MONEY.routingAllowanceNanoUsd, fail: (kind: SolStageFailure) => ROUTING_FAILURES[kind]() });
 
+// text.format.name must match ^[A-Za-z0-9_-]{1,64}$ (OpenAI Responses). The 66-character indexed service-selection name was rejected
+// before inference in production (deploy 66afdc6); routing-contract.test.ts asserts every variant against the provider contract.
 const schemaVariants = new Map<string, RoutingSchemaVariant>([
   ['odinlink_semantic_routing_v2', 'routing-v2'], ['odinlink_semantic_routing_v3', 'routing-v3'],
   ['odinlink_semantic_routing_v4_mixed_indexed_v1', 'routing-v4-mixed-indexed-v1'],
   ['odinlink_semantic_routing_v4', 'routing-v4'], ['odinlink_semantic_routing_v4_mixed', 'routing-v4-mixed'],
-  ['odinlink_semantic_routing_v4_service_selection_v1', 'routing-v4-service-selection-v1'],
-  ['odinlink_semantic_routing_v4_mixed_service_selection_v1', 'routing-v4-mixed-service-selection-v1'],
-  ['odinlink_semantic_routing_v4_mixed_indexed_v1_service_selection_v1', 'routing-v4-mixed-indexed-v1-service-selection-v1'],
+  ['odinlink_semantic_routing_v4_svcsel_v1', 'routing-v4-service-selection-v1'],
+  ['odinlink_semantic_routing_v4_mixed_svcsel_v1', 'routing-v4-mixed-service-selection-v1'],
+  ['odinlink_semantic_routing_v4_mixed_indexed_v1_svcsel_v1', 'routing-v4-mixed-indexed-v1-service-selection-v1'],
 ]);
+
+/** Diagnostic variant reported for a request's text.format.name (undefined: not a known routing schema). */
+export const routingSchemaVariantOf = (name: string): RoutingSchemaVariant | undefined => schemaVariants.get(name);
 
 export function createAccountedRoutingClassifier(deps: Readonly<{ authority: (businessId: number) => RoutingMoneyAuthority | undefined; transport: RoutingTransport;
   /** Request body builder (default: the Sol understanding body). The money stage must match the body's model exactly. */

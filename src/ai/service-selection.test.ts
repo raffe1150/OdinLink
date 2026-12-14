@@ -136,7 +136,7 @@ test('routing request with an inventory: data payload, closed enum of references
   assert.ok((after.instructions as string).endsWith(SERVICE_SELECTION_INSTRUCTION));
   assert.ok((after.instructions as string).startsWith(before.instructions as string));
   const format = (after.text as { format: { name: string; schema: any } }).format;
-  assert.equal(format.name, 'odinlink_semantic_routing_v4_mixed_indexed_v1_service_selection_v1');
+  assert.equal(format.name, 'odinlink_semantic_routing_v4_mixed_indexed_v1_svcsel_v1');
   assert.deepEqual(format.schema.properties.informationRequest.properties.serviceSelection.properties.refs.items.enum, ['S1', 'S2', 'S3', 'S4', 'S5', 'S6']);
   assert.ok(format.schema.properties.informationRequest.required.includes('serviceSelection'));
   // Same model, effort, output limit and money stage; reservation grows only with the request bytes (no extra call).
