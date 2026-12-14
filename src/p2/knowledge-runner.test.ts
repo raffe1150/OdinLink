@@ -176,3 +176,79 @@ test('opted-in compute timeout preserves the reserve for one localized safe fina
   assert.equal(delivery?.text, safeUnavailableKnowledge('fa').text);
   assert.equal(f.db.rows.deliveries.size, 1);
 });
+
+// Lease renewal resilience. A renewal that errors or times out is UNCERTAIN, never a renewal: the worker keeps only its last
+// authoritatively confirmed expiry and must stop before that lapses. An explicit rejection stops it at once. Short real-time leases
+// (300 ms: heartbeat 100 ms, margin 30 ms); the fake database's own clock is fixed, so its lease is fenced only where a test moves it.
+const LEASE = 300, sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const stopped = (signal: AbortSignal) => new Promise<void>(r => signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true }));
+function renewalFixture(renew: (real: () => Promise<boolean>, call: number) => Promise<boolean>) {
+  const f = fixture('telegram'); const repo = f.repo as any; const real = repo.renew.bind(repo);
+  let calls = 0, inFlight = 0, maxInFlight = 0, synced = Date.now();
+  // The fake database clock otherwise stands still; keep it on real time so its leases lapse as the runner's real-time lease does.
+  const sync = () => { const t = Date.now(); f.advance(t - synced); synced = t; };
+  const get = repo.get.bind(repo); repo.get = (...args: unknown[]) => { sync(); return get(...args); };
+  repo.renew = async (...args: unknown[]) => { calls++; inFlight++; maxInFlight = Math.max(maxInFlight, inFlight); sync();
+    try { return await renew(() => real(...args), calls); } finally { inFlight--; } };
+  const events: string[] = [];
+  return { f, repo, events, telemetry: (e: { stage: string }) => { events.push(e.stage); }, stats: () => ({ calls, maxInFlight }) };
+}
+test('lease: a transient renewal timeout is uncertain, not fatal; the next renewal recovers and the turn completes once', async () => {
+  const r = renewalFixture((real, call) => call === 1 ? Promise.reject(new Error('knowledge_operation_stopped')) : real());
+  const a = await r.f.repo.accept(r.f.scope, 'event', input); let models = 0;
+  const delivery = await new KnowledgeRunner(r.repo, async (_task, ctx) => {
+    await sleep(LEASE + 150);                         // outlives the claim's lease: only the recovered renewal keeps it confirmed
+    assert.equal(await ctx.ownsLease!(), true); await ctx.reserveModelAttempt(); models++; return result;
+  }, 'worker', 1, r.telemetry, LEASE).run(r.f.scope, a.task!.id);
+  assert.ok(delivery); assert.equal(models, 1); assert.ok(r.stats().calls >= 2);
+  assert.ok(!r.events.includes('lease_lost')); assert.equal((await r.f.repo.get(r.f.scope, a.task!.id))!.state, 'FINALIZED');
+});
+test('lease: an explicit renewal rejection aborts at once, before any model attempt or publication', async () => {
+  const r = renewalFixture(async () => false);
+  const a = await r.f.repo.accept(r.f.scope, 'event', input); let reserved = 0; let abortedAt = 0; const begun = Date.now();
+  await assert.rejects(new KnowledgeRunner(r.repo, async (_task, ctx) => {
+    await stopped(ctx.signal); abortedAt = Date.now();
+    await ctx.reserveModelAttempt(); reserved++; return result;
+  }, 'worker', 1, r.telemetry, LEASE).run(r.f.scope, a.task!.id));
+  assert.ok(abortedAt - begun < LEASE / 3 + 100, `aborted after ${abortedAt - begun} ms`);
+  assert.equal(reserved, 0); assert.equal(r.f.db.rows.deliveries.size, 0); assert.ok(r.events.includes('lease_lost'));
+  assert.equal((await r.f.repo.get(r.f.scope, a.task!.id))!.modelAttempts, 0);
+});
+test('lease: repeated renewal timeouts stop the worker before its confirmed lease lapses; no attempt or dispatch afterwards', async () => {
+  const r = renewalFixture(() => Promise.reject(new Error('knowledge_operation_stopped')));
+  const a = await r.f.repo.accept(r.f.scope, 'event', input); let abortedAt = 0; let owned: boolean | undefined; const begun = Date.now();
+  await assert.rejects(new KnowledgeRunner(r.repo, async (_task, ctx) => {
+    await stopped(ctx.signal); abortedAt = Date.now();
+    owned = await ctx.ownsLease!();                                       // ownership is never reported after the guard fired
+    await ctx.reserveModelAttempt(); return result;
+  }, 'worker', 1, r.telemetry, LEASE).run(r.f.scope, a.task!.id));
+  assert.ok(abortedAt - begun < LEASE, `stopped ${abortedAt - begun} ms after start, lease ${LEASE} ms`);
+  assert.ok(abortedAt - begun >= LEASE / 3, 'a single uncertain renewal did not stop the worker');
+  assert.equal(owned, false); assert.ok(r.stats().calls >= 2); assert.ok(r.events.includes('lease_lost'));
+  assert.equal(r.f.db.rows.deliveries.size, 0); assert.equal((await r.f.repo.get(r.f.scope, a.task!.id))!.modelAttempts, 0);
+});
+test('lease: renewals never overlap, even when one outlives the heartbeat interval; successful slow renewals keep the lease', async () => {
+  // Only the first renewal outlives the interval (the next tick finds it in flight and is skipped); later ones are immediate, so none is
+  // still in flight when the run ends (that pre-existing end-of-run path is unchanged and out of scope here).
+  const r = renewalFixture(async (real, call) => { if (call === 1) await sleep(LEASE / 3 * 1.6); return real(); });
+  const a = await r.f.repo.accept(r.f.scope, 'event', input);
+  const delivery = await new KnowledgeRunner(r.repo, async (_task, ctx) => { await sleep(LEASE * 1.5); await ctx.reserveModelAttempt(); return result; },
+    'worker', 1, r.telemetry, LEASE).run(r.f.scope, a.task!.id);
+  assert.ok(delivery); assert.equal(r.stats().maxInFlight, 1); assert.ok(r.stats().calls >= 2); assert.ok(!r.events.includes('lease_lost'));
+});
+test('lease: after an uncertain renewal, a competing claim fences the old worker; only the new owner attempts and publishes', async () => {
+  const r = renewalFixture(() => Promise.reject(new Error('knowledge_operation_stopped')));
+  const a = await r.f.repo.accept(r.f.scope, 'event', input); let oldOwned: boolean | undefined; let oldReserve: unknown;
+  const old = await new KnowledgeRunner(r.repo, async (_task, ctx) => {
+    await sleep(LEASE / 3 + 30);                                          // the first renewal has failed (uncertain)
+    r.f.advance(LEASE + 1);                                               // the database lease really lapsed ...
+    assert.ok(await r.f.connect().claim(r.f.scope, a.task!.id, 'new', 15000));   // ... and another worker took fence 2
+    oldOwned = await ctx.ownsLease!();
+    oldReserve = await ctx.reserveModelAttempt().then(() => 'reserved', e => (e as Error).message);
+    return result;
+  }, 'old', 1, r.telemetry, LEASE).run(r.f.scope, a.task!.id).catch(() => null);
+  assert.equal(old, null); assert.equal(oldOwned, false); assert.notEqual(oldReserve, 'reserved');
+  assert.equal(r.f.db.rows.deliveries.size, 0);
+  const task = (await r.f.repo.get(r.f.scope, a.task!.id))!;
+  assert.equal(task.fence, 2); assert.equal(task.lease?.owner, 'new'); assert.equal(task.modelAttempts, 0);
+});

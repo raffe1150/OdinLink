@@ -71,6 +71,7 @@ export class KnowledgeRunner {
     const inherited=knowledgeOperationSignal();const signal=AbortSignal.any([abort.signal,...(inherited?[inherited]:[])]);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let leaseGuard: ReturnType<typeof setTimeout> | undefined;
     let renewing = false; let heartbeatFailure: unknown; let primaryFailure: unknown; let renewal: Promise<void> | undefined;
     let task: KnowledgeTask | null = null;
     let trace: ReturnType<typeof durableTraceFor> | undefined;
@@ -91,16 +92,41 @@ export class KnowledgeRunner {
       };
       current();
       timer = setTimeout(() => abort.abort(), Math.max(1, claimed.expiresAt - Date.now()));
+      // Last AUTHORITATIVELY confirmed lease expiry, on this host's clock: the start of the confirming request plus leaseMs (the
+      // database lease begins no earlier), capped by the task expiry. Only a claim or a renewal that returned true advances it.
+      let leaseConfirmedUntil = Math.min(claimStarted + this.leaseMs, claimed.expiresAt);
+      const leaseMarginMs = Math.min(1000, Math.floor(this.leaseMs / 10));
+      const leaseFresh = () => Date.now() + leaseMarginMs < leaseConfirmedUntil;
+      // Set while the latest renewal is uncertain (errored or timed out). Only then does this worker rely on its own confirmed expiry;
+      // otherwise behaviour is unchanged and the database lease remains the only authority.
+      let uncertainRenewal: unknown;
+      const leaseUsable = () => uncertainRenewal === undefined || leaseFresh();
+      // Uncertain renewal: stop before the confirmed lease lapses (less the margin) unless a later renewal confirms it first.
+      const guardLease = () => {
+        if (leaseGuard) clearTimeout(leaseGuard);
+        leaseGuard = setTimeout(() => {
+          if (signal.aborted || leaseUsable()) return;
+          heartbeatFailure ??= uncertainRenewal; this.event(claimed, 'lease_lost'); abort.abort();
+        }, Math.max(1, leaseConfirmedUntil - leaseMarginMs - Date.now()));
+      };
       heartbeat = setInterval(() => {
-        if (renewing || signal.aborted) return;
+        if (renewing || signal.aborted) return;   // never overlapping renewals
         renewing = true;
         const started = Date.now();
-        const record = (renewed: boolean) => emitDurableTiming(claimedTrace.turn, 'worker_renewal',
-          { renewed, durationMs: Date.now() - started });
+        const record = (renewed: boolean, uncertain = false) => emitDurableTiming(claimedTrace.turn, 'worker_renewal',
+          { renewed, durationMs: Date.now() - started, ...(uncertain ? { uncertain: true } : {}) });
         renewal = knowledgeOperation(()=>this.repository.renew(scope, token, this.leaseMs),{signal}).then(ok => {
           record(ok);
-          if (!ok) { this.event(claimed, 'lease_lost'); abort.abort(); }
-        }, error => { record(false); heartbeatFailure = error; abort.abort(); }).finally(() => { renewing = false; });
+          if (!ok) { this.event(claimed, 'lease_lost'); abort.abort(); return; }   // explicit rejection: stop now
+          leaseConfirmedUntil = Math.max(leaseConfirmedUntil, Math.min(started + this.leaseMs, claimed.expiresAt));
+          uncertainRenewal = undefined; if (leaseGuard) clearTimeout(leaseGuard);
+        }, error => {
+          // A failed or timed-out renewal is not a renewal: the confirmed expiry stays unchanged and the lease guard still stops
+          // this worker before it lapses. The next heartbeat retries; the database fences every transition meanwhile.
+          if (signal.aborted) { record(false); heartbeatFailure = error; return; }   // this run is already stopping: unchanged
+          record(false, true); uncertainRenewal = error;
+          if (!leaseFresh()) { heartbeatFailure = error; abort.abort(); } else guardLease();
+        }).finally(() => { renewing = false; });
       }, Math.max(10, Math.floor(this.leaseMs / 3)));
       this.event(claimed, 'claimed');
       return await inDurableTrace(claimedTrace, async () => {
@@ -119,7 +145,7 @@ export class KnowledgeRunner {
             result = claimed.publicationV2 && (claimed.finalOnly || priorAttempt || Date.now() >= deadlineAt) ? fallback()
               : await knowledgeOperation(executionSignal=>this.execute(claimed, { signal: executionSignal, expiresAt: claimed.expiresAt, deadlineAt,
                 ownsLease: async () => {
-                  if (executionSignal.aborted) return false;
+                  if (executionSignal.aborted || !leaseUsable()) return false;
                   if (this.repository.ownsLease) {
                     const owned = await knowledgeOperation(() => this.repository.ownsLease!(scope, token), { signal: executionSignal });
                     return !executionSignal.aborted && owned;
@@ -131,6 +157,7 @@ export class KnowledgeRunner {
                 reserveModelAttempt: async () => {
                   if(executionSignal.aborted)throw new Error('knowledge_runner_stopped');
                   current();
+                  if (!leaseUsable()) throw new Error('knowledge_lease_unconfirmed');
                   if (!await timeDurableWork('model_attempt_reservation', () =>
                     knowledgeOperation(()=>this.repository.reserveModelAttempt(scope, token),{signal:executionSignal}))) {
                     if (!claimed.publicationV2) abort.abort();
@@ -206,6 +233,7 @@ export class KnowledgeRunner {
     finally {
       if (timer) clearTimeout(timer);
       if (heartbeat) clearInterval(heartbeat);
+      if (leaseGuard) clearTimeout(leaseGuard);
       abort.abort();
       await renewal;
       // Content-free per-turn counters (database operations, checkpoints, renewals, reservations). Never throws.
