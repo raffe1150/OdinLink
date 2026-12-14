@@ -17,7 +17,7 @@
  */
 import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, metaOwnerCanarySpendActive, runMetaCanaryPaidStage } from '../ai/owner-canary-spend';
 import { createHash } from 'node:crypto';
-import { MIXED_REFERENCE_INSTRUCTIONS, mixedReferenceResult, prepareMixedAuthority, type MixedAuthorityReader } from './mixed-reference-authority';
+import { MIXED_REFERENCE_INSTRUCTIONS, mixedReferenceResult, prepareMixedAuthority, type MixedAuthorityReader, type MixedCoverageRejection } from './mixed-reference-authority';
 import type { ConfiguredResult } from './configured-result-envelope';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './knowledge-lifecycle';
@@ -483,6 +483,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   }
   const adaptive = deps.adaptiveExtraction?.(task) === true;
   let extractionExtended = false;
+  let coverageRejection: MixedCoverageRejection | undefined;
   let typed: ConfiguredResult | null = null;
   const result = await runReferenceAnswer({ businessId: task.scope.businessId, question: task.input.question, language: a.language!,
     history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: records,
@@ -496,7 +497,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
         typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value,exact) => {
           const numbers = numbersIn(text, [a.language!]);
           return numbers.has(value) && (!exact || numbers.size === 1);
-        });
+        }, reason => { coverageRejection ??= reason; });
       } }} : {}),
     timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: emit, stageDeadline: (role, startedAt) => {
       const remaining = deadlineAt - startedAt;
@@ -523,6 +524,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   if (mixed) {
     const fresh = await mixedCurrent();
     emit({ stage: 'publication', outcome: !fresh ? 'mixed_snapshot_stale' : typed ? 'mixed_verified' : 'mixed_coverage_refused',
+      ...(fresh && !typed && coverageRejection ? { coverageRejection } : {}),
       ...(fresh && typed ? { coverage: (typed as ConfiguredResult).completeRequiredFacts ? 'complete' : 'partial' } : {}) });
     return { admitted: true, result: fresh ? typed : null };
   }

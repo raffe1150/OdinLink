@@ -223,44 +223,70 @@ function hasGroupedInquiry(anchor: string): boolean {
 type AtomicObligation = Readonly<{ id: string; identity: string; pin?: number;
   region?: number; index?: number; end?: number; attribute?: string }>;
 
+// Only fixed codes leave this review. Neither wire identifiers nor evidence are diagnostic values.
+type AtomicRejection =
+  'DUPLICATE_ROW' | 'DUPLICATE_CONFIGURED' | 'LOCATOR_JSON' | 'LOCATOR_SHAPE' | 'REGION_INDEX' | 'ANCHOR_SHAPE'
+  | 'ATTRIBUTE' | 'QUALIFIER_SHAPE' | 'DUPLICATE_QUALIFIER' | 'QUALIFIER_VALUE' | 'QUALIFIER_NOT_FOUND'
+  | 'ANCHOR_MISMATCH' | 'REGION_REUSED' | 'ANCHOR_NOT_FOUND' | 'ANCHOR_AMBIGUOUS' | 'GROUPED_INQUIRY'
+  | 'WORD_BOUNDARY' | 'DUPLICATE_LOCATOR' | 'OVERLAPPING_LOCATORS' | 'CONFIGURED_MISSING' | 'MATERIAL_UNCOVERED';
+export type MixedCoverageRejection = `${'ANSWERER' | 'VERIFIER'}_${AtomicRejection}` |
+  'REFERENCE_FALLBACK' | 'ANSWER_WIRE_MISSING' | 'ANSWER_MISSING' | 'VERIFIER_MISSING' | 'MANIFEST_MISSING'
+  | 'ANSWERER_DUPLICATE_IDENTITY' | 'VERIFIER_DUPLICATE_IDENTITY' | 'OBLIGATION_IDENTITY_MISMATCH'
+  | 'UNIT_MISSING' | 'MANIFEST_KEY_MISSING' | 'ADDRESS_COUNT' | 'ADDRESS_UNKNOWN' | 'LIMIT_REVIEW_COUNT'
+  | 'REVIEW_COUNT' | 'LIMIT_IDENTITY_MISMATCH' | 'UNIT_IDENTITY_MISMATCH' | 'CITATION_MISSING'
+  | 'REVIEW_INCOMPLETE' | 'SOURCE_UNAVAILABLE' | 'SOURCE_CONFLICT' | 'INFORMATION_MISSING'
+  | 'NUMERICAL_VALIDATION_FAILED' | 'CURRENCY_MISMATCH' | 'CONFIGURED_CITATION_AUTHORITY'
+  | 'CONFIGURED_CITATION_REVISION' | 'DOCUMENTARY_CITATION_AUTHORITY' | 'DOCUMENTARY_CITATION_REVISION'
+  | 'COVERAGE_EMPTY' | 'COVERAGE_COMPLETENESS_MISMATCH' | 'UNNAMED_GAP' | 'CONTRADICTORY_LIMIT'
+  | 'CANDIDATE_ENVELOPE_REJECTED';
+
 /** Wire locators are untrusted assertions. Only software derives offsets and
  * the durable semantic identity. Regions provide a coverage floor, not the
  * inventory. A region can contain several independently answerable needs. */
 function atomicObligations(rows: readonly {id:string;description:string}[], plan: MixedAuthority, request: string,
-  requireFullInventory: boolean): AtomicObligation[] | null {
+  requireFullInventory: boolean, reject: (reason: AtomicRejection) => null): AtomicObligation[] | null {
   const atoms: AtomicObligation[] = [];
   const seen = new Set<string>();
   const rowIds = new Set<string>();
   for (const row of rows) {
-    if (rowIds.has(row.id)) return null;
+    if (rowIds.has(row.id)) return reject('DUPLICATE_ROW');
     rowIds.add(row.id);
     const pin = plan.configuredIdentities.indexOf(row.description);
     if (pin >= 0) {
-      if (seen.has(row.description)) return null;
+      if (seen.has(row.description)) return reject('DUPLICATE_CONFIGURED');
       seen.add(row.description);
       atoms.push({ id:row.id, identity:row.description, pin });
       continue;
     }
     let wire: unknown;
-    try { wire = JSON.parse(row.description); } catch { return null; }
-    if (!Array.isArray(wire) || wire.length !== 4) return null;
+    try { wire = JSON.parse(row.description); } catch { return reject('LOCATOR_JSON'); }
+    if (!Array.isArray(wire) || wire.length !== 4) return reject('LOCATOR_SHAPE');
     const [region, anchor, attribute, qualifiers] = wire;
-    if (!Number.isSafeInteger(region) || region < 0 || region >= plan.regions.length ||
-        typeof anchor !== 'string' || anchor !== anchor.trim() || !word.test(anchor) || anchor.length > 145 ||
-        typeof attribute !== 'string' || !documentaryAttributes.has(attribute) || !Array.isArray(qualifiers) || qualifiers.length > 6 ||
-        new Set(qualifiers).size !== qualifiers.length ||
-        !qualifiers.every(q => typeof q === 'string' && q === q.trim() && word.test(q) && q.length <= 145 && request.includes(q))) return null;
+    if (!Number.isSafeInteger(region) || region < 0 || region >= plan.regions.length) return reject('REGION_INDEX');
+    if (typeof anchor !== 'string' || anchor !== anchor.trim() || !word.test(anchor) || anchor.length > 145)
+      return reject('ANCHOR_SHAPE');
+    if (typeof attribute !== 'string' || !documentaryAttributes.has(attribute)) return reject('ATTRIBUTE');
+    if (!Array.isArray(qualifiers) || qualifiers.length > 6) return reject('QUALIFIER_SHAPE');
+    if (new Set(qualifiers).size !== qualifiers.length) return reject('DUPLICATE_QUALIFIER');
+    for (const q of qualifiers) {
+      if (typeof q !== 'string' || q !== q.trim() || !word.test(q) || q.length > 145) return reject('QUALIFIER_VALUE');
+      if (!request.includes(q)) return reject('QUALIFIER_NOT_FOUND');
+    }
     const text = plan.regions[region];
-    if (plan.configuredRequirements && (anchor !== text || atoms.some(atom => atom.region === region))) return null;
+    if (plan.configuredRequirements && anchor !== text) return reject('ANCHOR_MISMATCH');
+    if (plan.configuredRequirements && atoms.some(atom => atom.region === region)) return reject('REGION_REUSED');
     const index = text.indexOf(anchor), end = index + anchor.length;
-    if (index < 0 || index !== text.lastIndexOf(anchor) || hasGroupedInquiry(anchor) ||
-        index > 0 && word.test(text[index - 1]) && word.test(anchor[0]) ||
-        end < text.length && word.test(text[end]) && word.test(anchor.at(-1)!)) return null;
+    if (index < 0) return reject('ANCHOR_NOT_FOUND');
+    if (index !== text.lastIndexOf(anchor)) return reject('ANCHOR_AMBIGUOUS');
+    if (hasGroupedInquiry(anchor)) return reject('GROUPED_INQUIRY');
+    if (index > 0 && word.test(text[index - 1]) && word.test(anchor[0]) ||
+        end < text.length && word.test(text[end]) && word.test(anchor.at(-1)!)) return reject('WORD_BOUNDARY');
     // Distinct attributes can share a literal anchor for implicit needs. A
     // different qualifier list cannot create a duplicate of the same need.
     const key = JSON.stringify([normalize(anchor),attribute,qualifiers.map(normalize).sort()]);
-    if (seen.has(key) || atoms.some(atom => atom.region === region && atom.attribute === attribute &&
-        atom.index! < end && index < atom.end!)) return null;
+    if (seen.has(key)) return reject('DUPLICATE_LOCATOR');
+    if (atoms.some(atom => atom.region === region && atom.attribute === attribute &&
+        atom.index! < end && index < atom.end!)) return reject('OVERLAPPING_LOCATORS');
     seen.add(key);
     atoms.push({ id:row.id, identity:obligationIdentity({ subject:anchor, attribute, scope:`documentary:${region}`,
       qualifiers, authority:'documentary' }), region,index,end,attribute });
@@ -268,11 +294,11 @@ function atomicObligations(rows: readonly {id:string;description:string}[], plan
   if (!requireFullInventory) return atoms;
   // Independently assessed obligations must account for the actual request.
   // Never count qualifiers or an answerer-supplied scope as coverage.
-  if (!plan.configuredIdentities.every(id => atoms.some(atom => atom.identity === id))) return null;
+  if (!plan.configuredIdentities.every(id => atoms.some(atom => atom.identity === id))) return reject('CONFIGURED_MISSING');
   for (const [region,text] of plan.regions.entries()) {
     const covered = new Uint8Array(text.length);
     for (const atom of atoms) if (atom.region === region) covered.fill(1,atom.index,atom.end);
-    if ([...text.matchAll(/[\p{L}\p{M}\p{N}_\u200c]/gu)].some(token => !covered[token.index!])) return null;
+    if ([...text.matchAll(/[\p{L}\p{M}\p{N}_\u200c]/gu)].some(token => !covered[token.index!])) return reject('MATERIAL_UNCOVERED');
   }
   return atoms;
 }
@@ -286,15 +312,25 @@ When verifying, inventory the question independently before evaluating any segme
 
 export function mixedReferenceResult(task: KnowledgeTask, plan: MixedAuthority, documents: readonly {id:string;revision:string}[],
   result: ReferenceResult, evidence: NonNullable<ReferenceResult['evidence']> | undefined,
-  amountPresent: (text: string, value: number, exact: boolean) => boolean): ConfiguredResult | null {
-  if (result.publication === 'fallback' || !evidence?.answerWire || !evidence.answer || !evidence.verifier || !evidence.manifest) return null;
+  amountPresent: (text: string, value: number, exact: boolean) => boolean,
+  observe?: (reason: MixedCoverageRejection) => void): ConfiguredResult | null {
+  const reject = (reason: MixedCoverageRejection): null => {
+    try { observe?.(reason); } catch { /* Diagnostics cannot affect publication. */ }
+    return null;
+  };
+  if (result.publication === 'fallback') return reject('REFERENCE_FALLBACK');
+  if (!evidence?.answerWire) return reject('ANSWER_WIRE_MISSING');
+  if (!evidence.answer) return reject('ANSWER_MISSING');
+  if (!evidence.verifier) return reject('VERIFIER_MISSING');
+  if (!evidence.manifest) return reject('MANIFEST_MISSING');
   const {answerWire,answer,verifier,manifest} = evidence;
-  const proposed = atomicObligations(answerWire.obligations,plan,task.input.question,false);
-  const independent = atomicObligations(verifier.obligations,plan,task.input.question,true);
-  if (!proposed || !independent ||
-      new Set(proposed.map(o => o.identity)).size !== proposed.length ||
-      new Set(independent.map(o => o.identity)).size !== independent.length ||
-      proposed.some(o => !independent.some(v => v.identity === o.identity))) return null;
+  const proposed = atomicObligations(answerWire.obligations,plan,task.input.question,false, code => reject(`ANSWERER_${code}`));
+  if (!proposed) return null;
+  const independent = atomicObligations(verifier.obligations,plan,task.input.question,true, code => reject(`VERIFIER_${code}`));
+  if (!independent) return null;
+  if (new Set(proposed.map(o => o.identity)).size !== proposed.length) return reject('ANSWERER_DUPLICATE_IDENTITY');
+  if (new Set(independent.map(o => o.identity)).size !== independent.length) return reject('VERIFIER_DUPLICATE_IDENTITY');
+  if (proposed.some(o => !independent.some(v => v.identity === o.identity))) return reject('OBLIGATION_IDENTITY_MISMATCH');
   const byAnswerId = new Map(proposed.map(o => [o.id,o]));
   const byVerifierId = new Map(independent.map(o => [o.id,o]));
   const identities = independent.map(o => o.identity);
@@ -305,41 +341,53 @@ export function mixedReferenceResult(task: KnowledgeTask, plan: MixedAuthority, 
   for (const id of result.publishedUnitIds) {
     const unit = answer.units.find(u => u.id === id);
     const key = manifest.entries.find(e => e.unitId === id)?.key;
-    if (!unit || !key) return null;
+    if (!unit) return reject('UNIT_MISSING');
+    if (!key) return reject('MANIFEST_KEY_MISSING');
     const asserted = unit.addresses.map(a => byAnswerId.get(a)?.identity);
-    if (asserted.length !== 1 || !asserted[0]) return null;
+    if (asserted.length !== 1) return reject('ADDRESS_COUNT');
+    if (!asserted[0]) return reject('ADDRESS_UNKNOWN');
+    const reviewed = verifier.obligations.filter(o => o.coveredByUnits.includes(key));
+    if (reviewed.length !== 1) return reject(unit.kind === 'limitation' ? 'LIMIT_REVIEW_COUNT' : 'REVIEW_COUNT');
+    if (byVerifierId.get(reviewed[0].id)?.identity !== asserted[0])
+      return reject(unit.kind === 'limitation' ? 'LIMIT_IDENTITY_MISMATCH' : 'UNIT_IDENTITY_MISMATCH');
     if (unit.kind === 'limitation') {
-      const reviews = verifier.obligations.filter(o => o.coveredByUnits.includes(key));
-      if (reviews.length !== 1 || byVerifierId.get(reviews[0].id)?.identity !== asserted[0]) return null;
       limits.add(asserted[0]);
       namedLimitations.add(asserted[0]);
       continue;
     }
-    const reviewed = verifier.obligations.filter(o => o.coveredByUnits.includes(key));
-    if (reviewed.length !== 1 || byVerifierId.get(reviewed[0].id)?.identity !== asserted[0] || !unit.citations.length) return null;
+    if (!unit.citations.length) return reject('CITATION_MISSING');
     for (const obligation of reviewed) {
-      if (obligation.status !== 'complete' || !obligation.availableInSources || obligation.sourcesConflict || obligation.missingInformation.length) return null;
+      if (obligation.status !== 'complete') return reject('REVIEW_INCOMPLETE');
+      if (!obligation.availableInSources) return reject('SOURCE_UNAVAILABLE');
+      if (obligation.sourcesConflict) return reject('SOURCE_CONFLICT');
+      if (obligation.missingInformation.length) return reject('INFORMATION_MISSING');
       const atom = byVerifierId.get(obligation.id)!;
       const pin = atom.pin === undefined ? undefined : plan.facts[atom.pin];
-      if (pin && (!amountPresent(plan.configuredRequirements ? unit.text.replaceAll(plan.serviceName, '') : unit.text,
-        pin.value, !!plan.configuredRequirements) || pin.attribute === 'price' &&
-          !unit.text.split(/[^A-Z]+/u).includes(pin.currency))) return null;
-      const citations = unit.citations.map(c => {
-        if (pin) return c.sourceId === plan.sources[atom.pin!].id && c.revision === pin.revision ?
-          pinKey(pin.serviceId + ':' + pin.attribute,'configured') : null;
-        return documents.some(doc => doc.id === c.sourceId && doc.revision === c.revision) ? pinKey(c.sourceId,'documentary') : null;
-      });
-      if (citations.some(c => c === null)) return null;
+      if (pin && !amountPresent(plan.configuredRequirements ? unit.text.replaceAll(plan.serviceName, '') : unit.text,
+        pin.value, !!plan.configuredRequirements)) return reject('NUMERICAL_VALIDATION_FAILED');
+      if (pin?.attribute === 'price' && !unit.text.split(/[^A-Z]+/u).includes(pin.currency)) return reject('CURRENCY_MISMATCH');
       const used = coverage.get(atom.identity) ?? new Set<string>();
-      for (const citation of citations) if (citation !== null) used.add(citation);
+      for (const citation of unit.citations) {
+        if (pin) {
+          if (citation.sourceId !== plan.sources[atom.pin!].id) return reject('CONFIGURED_CITATION_AUTHORITY');
+          if (citation.revision !== pin.revision) return reject('CONFIGURED_CITATION_REVISION');
+          used.add(pinKey(pin.serviceId + ':' + pin.attribute,'configured'));
+        } else {
+          if (!documents.some(doc => doc.id === citation.sourceId)) return reject('DOCUMENTARY_CITATION_AUTHORITY');
+          if (!documents.some(doc => doc.id === citation.sourceId && doc.revision === citation.revision))
+            return reject('DOCUMENTARY_CITATION_REVISION');
+          used.add(pinKey(citation.sourceId,'documentary'));
+        }
+      }
       coverage.set(atom.identity, used);
     }
   }
   const complete = result.publication === 'complete_draft' || result.publication === 'complete_units';
-  if (!coverage.size || complete !== (coverage.size === identities.length) ||
-      identities.some(identity => !coverage.has(identity) &&
-        !(plan.configuredRequirements ? namedLimitations : limits).has(identity)) ||
-      [...limits].some(identity => coverage.has(identity))) return null;
+  if (!coverage.size) return reject('COVERAGE_EMPTY');
+  if (complete !== (coverage.size === identities.length)) return reject('COVERAGE_COMPLETENESS_MISMATCH');
+  if (identities.some(identity => !coverage.has(identity) &&
+        !(plan.configuredRequirements ? namedLimitations : limits).has(identity))) return reject('UNNAMED_GAP');
+  if ([...limits].some(identity => coverage.has(identity))) return reject('CONTRADICTORY_LIMIT');
   const rows: ConfiguredCoverage[] = identities.map(identity => {
     const used = coverage.get(identity);
     const reviewed = verifier.obligations.find(o => byVerifierId.get(o.id)?.identity === identity);
@@ -351,5 +399,5 @@ export function mixedReferenceResult(task: KnowledgeTask, plan: MixedAuthority, 
     configured: plan.facts.filter((_,index) => coverage.has(plan.configuredIdentities[index])), sources: documents,
     inventory: { revision: inventoryRevision(documents), catalogRevision: plan.catalogRevision, generation: plan.generation },
     coverage: rows };
-  try { readStoredKnowledgeResult(resultValue); return resultValue; } catch { return null; }
+  try { readStoredKnowledgeResult(resultValue); return resultValue; } catch { return reject('CANDIDATE_ENVELOPE_REJECTED'); }
 }

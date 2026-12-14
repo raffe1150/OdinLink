@@ -4,9 +4,10 @@ import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { configureCanonicalMessageSpend } from '../ai/knowledge-model-policy';
 import { approvingVerifier, scriptedProvider } from '../experimental/knowledge-reference/eval/scripted';
 import { pinCorpus } from '../experimental/knowledge-reference/corpus';
-import type { AnswerOutput, Language, ProviderRequest } from '../experimental/knowledge-reference/types';
+import type { ReferenceResult, AnswerOutput, Language, ProviderRequest } from '../experimental/knowledge-reference/types';
 import { executeReferenceKnowledgeTask, type ReferenceTransport } from './reference-knowledge-executor';
-import { mixedReferenceSelected, prepareMixedAuthority, type MixedAuthorityReader } from './mixed-reference-authority';
+import { numbersIn } from '../experimental/knowledge-reference/text-checks';
+import { mixedReferenceResult, mixedReferenceSelected, prepareMixedAuthority, type MixedAuthorityReader } from './mixed-reference-authority';
 import { configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
 import type { KnowledgeTask } from './knowledge-lifecycle';
 
@@ -32,14 +33,15 @@ const task = (language: Language, channel: KnowledgeTask['scope']['channel'], qu
 });
 const reader: MixedAuthorityReader = {generation:async()=>2,services:async()=>[service],excluded:()=>false,configuredPolicy:()=>false};
 function fixture(t: KnowledgeTask, opts: {
+  authority?: MixedAuthorityReader; verifierAtom?: string; extraDocument?: KnowledgeSource;
   texts?: string[]; passages?: string[]; atoms?: string[]; documentaryOnly?: boolean; catalog?: readonly (typeof service)[]; omit?: readonly number[]; hideFromVerifier?: boolean; substitution?: boolean; wrongAuthority?: boolean; generation?: () => number;
   interrupted?: boolean; partial?: boolean; missingCondition?: boolean; conflict?: boolean;
 } = {}) {
   const plan = opts.documentaryOnly ? { sources:[], configuredIdentities:[], regions:[] } :
-    prepareMixedAuthority(t,opts.catalog ?? [service],2,reader);
+    prepareMixedAuthority(t,opts.catalog ?? [service],2,opts.authority ?? reader);
   assert.ok(plan,t.input.question);
   const alternate = {...documents[0],id:'alternate',title:'Competing parking policy',content:'Parking is in the south garage.'};
-  const sourceDocuments = opts.conflict ? [...documents,alternate] : documents;
+  const sourceDocuments = opts.conflict ? [...documents,alternate] : opts.extraDocument ? [...documents,opts.extraDocument] : documents;
   const records = [...sourceDocuments.map(s=>({...s,revision:knowledgeSourceRevision(s)})),...plan.sources];
   const corpus = pinCorpus(3,records).corpus!;
   const texts = opts.texts ?? translations[t.input.language as Language].slice(1);
@@ -61,7 +63,7 @@ function fixture(t: KnowledgeTask, opts: {
   const trace: string[] = [], sizes: number[] = [];
   const diagnostics: Readonly<Record<string,unknown>>[] = [];
   const provider = scriptedProvider({answer,verifier:approvingVerifier(s=>descriptions.map((description,i)=>({
-    id:'v'+i, description:opts.substitution && i===0 ? descriptions[0].replace('price','duration') : description,
+    id:'v'+i, description:i === plan.sources.length && opts.verifierAtom ? opts.verifierAtom : opts.substitution && i===0 ? descriptions[0].replace('price','duration') : description,
     kind:'information' as const,availableInSources:!(opts.partial && i===units.length-1),
     sourcesConflict:!!opts.conflict && i===units.length-1,
     conflictingQuotes:opts.conflict && i===units.length-1 ? [
@@ -97,7 +99,7 @@ function fixture(t: KnowledgeTask, opts: {
   const run = (enabled = true, remaining = 60000) => executeReferenceKnowledgeTask(t,
     {signal:new AbortController().signal,expiresAt:75000,deadlineAt:remaining,reserveModelAttempt:async()=>{trace.push('attempt');},
       checkpoint:async()=>{}},async()=>true,{listSources:async()=>sourceDocuments,owner:()=>owner,transport,remainingMs:()=>remaining,now:()=>0,
-        configuredPolicyAuthority:()=>!opts.documentaryOnly,diagnostic:event=>{diagnostics.push(event);},...(enabled ? {mixedAuthority:{...reader,services:async()=>opts.catalog ?? [service],generation:async()=>opts.generation?.() ?? 2}} : {})});
+        configuredPolicyAuthority:()=>!opts.documentaryOnly,diagnostic:event=>{diagnostics.push(event);},...(enabled ? {mixedAuthority:{...(opts.authority ?? reader),services:async()=>opts.catalog ?? [service],generation:async()=>opts.generation?.() ?? 2}} : {})});
   return {run,trace,sizes,plan,diagnostics};
 }
 const channels = ['telegram','whatsapp','instagram','messenger'] as const;
@@ -381,4 +383,97 @@ test('nested condition and exception stay bound to the independently verified pe
   assert.equal(result.result.completeRequiredFacts,true);
   const row=JSON.parse(result.result.coverage[1].identity);
   assert.deepEqual(row[3],['unless staff approve room access','waits in reception']);
+});
+
+const coverageQuestion = 'hi,How much does a Video Consultation cost, how long does it take, and which entrance should I use when I arrive?';
+const incidentRegion = coverageQuestion.slice(67);
+const catalog = [{ ...service, name:'Video Consultation', price:300, durationMinutes:60 }];
+const attributes = ['price','duration'] as const;
+const requirements = [{kind:'price',start:0,end:43},{kind:'duration',start:44,end:66},{kind:'documentary',start:67,end:113}] as const;
+const original = task('en','telegram',coverageQuestion);
+const incidentTask: KnowledgeTask = { ...original, input:{...original.input,semantic:{
+  v:1,serviceId:service.id,anchor:catalog[0].name,anchorSource:'question',attributes,otherNeeds:true,
+  catalogRevision:'synthetic',seal:'synthetic',requirements,
+}} };
+// Inject only the host binding for this post-verification test. No real credentials or tenant data.
+const authority: MixedAuthorityReader = { ...reader, requirePartition:true, configuredRequest:()=>({
+  serviceId:service.id,serviceName:catalog[0].name,attributes,otherNeeds:true,requirements,
+}) };
+const locator = (text:string, attribute='location') => JSON.stringify([0,text,attribute,[]]);
+for (const [label, answer, review, rejection] of [
+  ['complete',incidentRegion,incidentRegion,undefined],
+  ['connector omitted twice',incidentRegion.slice(4),incidentRegion.slice(4),'ANSWERER_ANCHOR_MISMATCH'],
+  ['answer punctuation lost',incidentRegion.slice(0,-1),incidentRegion,'ANSWERER_ANCHOR_MISMATCH'],
+  ['verifier punctuation lost',incidentRegion,incidentRegion.slice(0,-1),'VERIFIER_ANCHOR_MISMATCH'],
+  ['different attribute',incidentRegion,incidentRegion,'OBLIGATION_IDENTITY_MISMATCH'],
+] as const) test('mixed review after complete draft — '+label,async()=>{
+  const f=fixture(incidentTask,{catalog,authority,
+    extraDocument:{...documents[1],id:'gate',content:'Use the gate marked Aurora 7.'},atoms:[locator(answer)],
+    verifierAtom:locator(review,label==='different attribute'?'description':'location'),
+    texts:['Video Consultation costs 300 SEK.','It lasts 60 minutes.','Use the gate marked Aurora 7.'],
+    passages:['price','duration','Aurora 7']});
+  const r=await f.run();
+  const summary=f.diagnostics.find(d=>d.stage==='summary')!;
+  assert.equal(summary.publication,'complete_draft');
+  assert.equal(summary.candidate,'confirmed');
+  assert.ok(r.admitted);
+  assert.equal(r.result?.protocol ?? null,rejection ? null : configuredResultProtocol);
+  assert.deepEqual(f.diagnostics.filter(d=>d.stage==='publication'),[
+    {turnId:incidentTask.turnId,stage:'publication',...(rejection ?
+      {outcome:'mixed_coverage_refused',coverageRejection:rejection} : {outcome:'mixed_verified',coverage:'complete'})},
+  ]);
+});
+
+test('first mixed refusal is content-free even when the observer throws',()=>{
+  const plan=prepareMixedAuthority(incidentTask,catalog,2,authority)!;
+  const docs=documents.map(d=>({id:d.id,revision:knowledgeSourceRevision(d)}));
+  const descriptions=[...plan.configuredIdentities,locator(incidentRegion)];
+  const base={
+    answerWire:{obligations:descriptions.map((description,i)=>({id:'a'+i,description}))},
+    answer:{units:descriptions.map((_,i)=>({id:'u'+i,text:['300 SEK','60 minutes','Ramp'][i],addresses:['a'+i],
+      citations:[{sourceId:plan.sources[i]?.id ?? docs[1].id,revision:plan.sources[i]?.revision ?? docs[1].revision}]}))},
+    verifier:{obligations:descriptions.map((description,i)=>({id:'v'+i,description,coveredByUnits:['k'+i],
+      status:'complete',availableInSources:true,sourcesConflict:false,missingInformation:[] as string[]}))},
+    manifest:{entries:descriptions.map((_,i)=>({key:'k'+i,unitId:'u'+i}))},
+  };
+  const draft={publication:'complete_draft',publishedUnitIds:['u0','u1','u2'],limitationObligationIds:[],text:'300 SEK, 60 minutes, ramp.'};
+  const cases: [string, (e:typeof base,d:typeof draft)=>void][]=[
+    ['NUMERICAL_VALIDATION_FAILED',e=>{ e.answer.units[0].text='301 SEK'; }],
+    ['CURRENCY_MISMATCH',e=>{ e.answer.units[0].text='300 USD'; }],
+    ['CONFIGURED_CITATION_AUTHORITY',e=>{ e.answer.units[0].citations[0].sourceId=docs[0].id; }],
+    ['DOCUMENTARY_CITATION_AUTHORITY',e=>{ e.answer.units[2].citations[0].sourceId=plan.sources[0].id; }],
+    ['DOCUMENTARY_CITATION_REVISION',e=>{ e.answer.units[2].citations[0].revision='stale'; }],
+    ['INFORMATION_MISSING',e=>{ e.verifier.obligations[2].missingInformation.push('condition'); }],
+    ['VERIFIER_MATERIAL_UNCOVERED',e=>{ e.verifier.obligations.pop(); }],
+    ['CANDIDATE_ENVELOPE_REJECTED',(_,d)=>{ d.text=''; }],
+  ];
+  for (const [expected,change] of cases) {
+    const e=structuredClone(base),d=structuredClone(draft),seen:string[]=[];
+    change(e,d);
+    assert.equal(mixedReferenceResult(incidentTask,plan,docs,d as unknown as ReferenceResult,
+      e as unknown as ReferenceResult['evidence'],(text,value,exact)=>{
+        const numbers=numbersIn(text,['en']);
+        return numbers.has(value) && (!exact || numbers.size===1);
+      },
+      reason=>{seen.push(reason); throw Error('diagnostic unavailable');}),null);
+    assert.deepEqual(seen,[expected]);
+  }
+});
+
+for (const [language,region,short] of [
+  ['en','which entrance if I arrive after 8?','which entrance'],
+  ['sv','vilken ingång om jag kommer efter 8?','vilken ingång'],
+  ['de','welcher Eingang nach 8 Uhr?','welcher Eingang'],
+  ['es','¿qué entrada si llego después de las 8?','¿qué entrada'],
+  ['fa','اگر بعد از ۸ برسم از کدام ورودی بروم؟','از کدام ورودی بروم؟'],
+  ['ar','أي مدخل إذا وصلت بعد ٨؟','أي مدخل'],
+] as const) test('omitted arrival condition — '+language,()=>{
+  const question=coverageQuestion.slice(0,67)+region;
+  const plan=prepareMixedAuthority(incidentTask,catalog,2,authority)!;
+  const reasons:string[]=[];
+  const e={answerWire:{obligations:[{id:'a',description:locator(short)}]},answer:{},verifier:{obligations:[]},manifest:{}};
+  assert.equal(mixedReferenceResult(task(language,'telegram',question),{...plan,regions:[region]},
+    [],{publication:'complete_draft'} as ReferenceResult,e as unknown as ReferenceResult['evidence'],
+    ()=>true,reason=>reasons.push(reason)),null);
+  assert.deepEqual(reasons,['ANSWERER_ANCHOR_MISMATCH']);
 });
