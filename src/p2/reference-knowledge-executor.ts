@@ -18,7 +18,9 @@
 import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, metaOwnerCanarySpendActive, runMetaCanaryPaidStage } from '../ai/owner-canary-spend';
 import { createHash } from 'node:crypto';
 import { MIXED_REFERENCE_INSTRUCTIONS, mixedReferenceResult, prepareMixedAuthority, type MixedAuthorityReader, type MixedCoverageRejection } from './mixed-reference-authority';
-import type { ConfiguredResult } from './configured-result-envelope';
+import { buildRequirementInventory, INVENTORY_PROTOCOL, referencesMatchInventory } from './mixed-requirement-inventory';
+import { inventoryContract, inventoryInstructions, type HostInventory } from '../experimental/knowledge-reference/inventory-contract';
+import { envelopeDigest, inventoryRevision, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './knowledge-lifecycle';
 import { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
@@ -378,6 +380,8 @@ export type ReferenceExecutorDeps = Readonly<{
    * configured policy as authoritative evidence, so an uploaded document cannot override it. */
   configuredPolicyAuthority?: (task: KnowledgeTask) => boolean;
   mixedAuthority?: MixedAuthorityReader;
+  /** Present only for an explicitly selected owner conversation. Empty key refuses authentication. */
+  inventoryKey?: string;
   /** C4 receptionist conduct (social segments, protocol extension s1) for this task: the exact owner-conversation authority
    * (conduct.ts receptionistConductSelected). Absent or false: the existing requests and decisions exactly. Never for mixed turns. */
   receptionistConduct?: (task: KnowledgeTask) => boolean;
@@ -415,7 +419,9 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const reader = deps.mixedAuthority?.requirePartition && !task.input.semantic?.requirements ? undefined : deps.mixedAuthority;
   const epoch = reader ? await reader.generation(context.signal).catch(() => null) : null;
   const catalog = epoch && reader ? await reader.services(context.signal).catch(() => null) : null;
-  const mixed = epoch && reader ? prepareMixedAuthority(task, catalog, epoch, reader) : null;
+  const indexed = deps.inventoryKey !== undefined && !!task.input.semantic?.requirements;
+  const mixed = epoch && reader ? prepareMixedAuthority(task, catalog, epoch, reader, indexed) : null;
+  if (indexed && (!mixed?.indexedInventory || !reader?.documents)) return refused('AUTHORITY_SNAPSHOT_FAILED');
   if (veto && !mixed) return refused(!reader ? 'PARTITION_MISSING' : !epoch || catalog == null ?
     'AUTHORITY_SNAPSHOT_FAILED' : 'CONFIGURED_POLICY_REFUSED');
   let listed: readonly KnowledgeSource[];
@@ -426,7 +432,8 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   }
   const mixedCurrent = async () => !!mixed && !!reader &&
     !context.signal.aborted && await reader.generation(context.signal).catch(() => null) === mixed.generation;
-  if (mixed && (!await mixedCurrent() || listed.some(s => s.status !== 'deleted' && s.status !== 'ready'))) return refused('AUTHORITY_SNAPSHOT_FAILED');
+  const after = mixed && reader && !context.signal.aborted ? await reader.generation(context.signal).catch(() => null) : null;
+  if (mixed && (context.signal.aborted || after !== mixed.generation || listed.some(s => s.status !== 'deleted' && s.status !== 'ready'))) return refused('AUTHORITY_SNAPSHOT_FAILED');
   emit({ stage: 'preparation', phase: 'sources_listed', durationMs: now() - preparationStarted, remainingMs: deadlineAt - now() });
   const remainingMs = Math.min(deps.remainingMs(task), deadlineAt - now());
   const a = admit(task, listed, { remainingMs, maximumRequestNanoUsd: owner.maximumRequestNanoUsd, maximumTurnNanoUsd: owner.maximumTurnNanoUsd });
@@ -444,11 +451,36 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     ...(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(id) ? { id } : {}),
     ...(/^[0-9a-f]{64}$/u.test(revision) ? { revision } : {}),
   })) });
+  // The host retains all pins and authentication material. Rebuild under a new generation
+  // bracket before returning, even if a storage adapter missed an epoch change.
+  const build = (services:unknown, documents:readonly KnowledgeSource[], before:number, end:number) =>
+    buildRequirementInventory(deps.inventoryKey!, {protocol:INVENTORY_PROTOCOL,task,reader:reader!,catalog:services,
+      documents,generationBefore:before,generationAfter:end,indexedInventory:true,
+      limits:{remainingMs,maximumRequestNanoUsd:owner.maximumRequestNanoUsd,maximumTurnNanoUsd:owner.maximumTurnNanoUsd}});
+  const inventory = indexed ? build(catalog,listed,epoch!,after!) : null;
+  if (indexed && (!inventory || !mixed || inventory.evidence.catalogRevision !== mixed.catalogRevision ||
+      inventory.evidence.documentaryRevision !== inventoryRevision(pinned) ||
+      JSON.stringify(inventory.evidence.configured.map(r=>r.pin)) !== JSON.stringify(mixed.facts)))
+    return refused('AUTHORITY_SNAPSHOT_FAILED');
+  let region = 0;
+  const host: HostInventory | undefined = inventory && mixed ? {executionId:inventory.executionId,rows:inventory.meaning.requirements.map(r=>({
+    id:r.id,authority:r.kind,start:r.start,end:r.end,text:r.text,
+    // These are server-only compatibility locators. The exact span retains all qualifiers.
+    ...(r.kind==='documentary' ? {region:region++} : {
+      configuredIdentity:mixed.configuredIdentities[mixed.facts.findIndex(f=>f.attribute===r.kind && f.serviceId===r.serviceId)],
+    }),
+  }))} : undefined;
+  // Unrepresentable legacy coverage must fail before spend.
+  if (host?.rows.some(r=>r.authority==='documentary' ? r.text.length>145 || r.text.trim()!==r.text :
+      !r.configuredIdentity || r.configuredIdentity.length>300)) return refused('CONFIGURED_POLICY_REFUSED');
+  const contract = host && inventoryContract(host);
   const records = mixed ? [...a.records, ...mixed.sources] : a.records;
   const mixedScope = mixed ? { configuredIdentities: mixed.configuredIdentities, documentaryRegions: mixed.regions,
     ...(mixed.configuredRequirements ? { configuredRequirements: mixed.configuredRequirements } : {}) } : undefined;
   if (mixed) {
-    const added = bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify(mixedScope)) + (mixed.configuredRequirements ? 1024 : 0);
+    const added = contract ? bytes(JSON.stringify(mixed.sources)) + bytes(inventoryInstructions) +
+      bytes(JSON.stringify(contract.projection)) + Math.max(bytes(JSON.stringify(contract.answer)),bytes(JSON.stringify(contract.verifier))) + 1024 :
+      bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify(mixedScope)) + (mixed.configuredRequirements ? 1024 : 0);
     const extra = worstNano(added) - worstNano(0);
     if (a.estimate!.answerNano + extra > owner.maximumRequestNanoUsd ||
         a.estimate!.verifierNano + extra > owner.maximumRequestNanoUsd ||
@@ -485,6 +517,10 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   let extractionExtended = false;
   let coverageRejection: MixedCoverageRejection | undefined;
   let typed: ConfiguredResult | null = null;
+  let attestation: string | undefined;
+  const attest = (execution:string, manifest:string, candidate:ConfiguredResult) =>
+    sha(JSON.stringify(['candidate-i1',execution,manifest,envelopeDigest(candidate)]));
+  let manifestId: string | undefined;
   const result = await runReferenceAnswer({ businessId: task.scope.businessId, question: task.input.question, language: a.language!,
     history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: records,
     ...(task.input.interpretation ? { interpretation: task.input.interpretation } : {}) },
@@ -492,12 +528,16 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now, documentaryReliability: !mixed,
     ...(socialConduct ? { socialConduct: true } : {}),
     ...(numberFree ? { numberFreeRestatement: true } : {}),
-    ...(mixed ? {mixedAuthority: { instructions: MIXED_REFERENCE_INSTRUCTIONS, scope: mixedScope!,
+    ...(mixed ? {mixedAuthority: { inventory:host, instructions: host ? inventoryInstructions : MIXED_REFERENCE_INSTRUCTIONS, scope: mixedScope!,
       review: (published, evidence) => {
         typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value,exact) => {
           const numbers = numbersIn(text, [a.language!]);
           return numbers.has(value) && (!exact || numbers.size === 1);
         }, reason => { coverageRejection ??= reason; });
+        if (host && typed && evidence.manifest && published.trace.candidate === 'confirmed') {
+          manifestId = evidence.manifest.id;
+          attestation = attest(host.executionId,manifestId,typed);
+        }
       } }} : {}),
     timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: emit, stageDeadline: (role, startedAt) => {
       const remaining = deadlineAt - startedAt;
@@ -522,7 +562,18 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   try { emit(referenceResultSummary(result)); } catch { /* diagnostics never affect results */ }
   if (context.signal.aborted || !await current()) return { admitted: true, result: null };   // lease/turn lost: never publish
   if (mixed) {
-    const fresh = await mixedCurrent();
+    let fresh = await mixedCurrent();
+    if (inventory && typed && fresh) {
+      try {
+        const services = await reader!.services(context.signal);
+        const documents = await reader!.documents!(context.signal);
+        const end = await reader!.generation(context.signal);
+        const live = end && build(services,documents,mixed.generation,end);
+        fresh = !!live && referencesMatchInventory(live,inventory.executionId,inventory.meaning.requirements.map(r=>r.id)) &&
+          !!manifestId && attestation === attest(live.executionId,manifestId,typed) &&
+          await current() && !context.signal.aborted && now() < deadlineAt;
+      } catch { fresh = false; }
+    }
     emit({ stage: 'publication', outcome: !fresh ? 'mixed_snapshot_stale' : typed ? 'mixed_verified' : 'mixed_coverage_refused',
       ...(fresh && !typed && coverageRejection ? { coverageRejection } : {}),
       ...(fresh && typed ? { coverage: (typed as ConfiguredResult).completeRequiredFacts ? 'complete' : 'partial' } : {}) });

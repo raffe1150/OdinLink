@@ -10,7 +10,7 @@ import { NativeKnowledgeRuntime } from '../../../p2/native-knowledge-runtime';
 import { executeReferenceKnowledgeTask } from '../../../p2/reference-knowledge-executor';
 import { validateConfiguredSemantic } from '../../configured-service-semantics';
 import { configureCanonicalMessageSpend } from '../../knowledge-model-policy';
-import { createAccountedRoutingClassifier } from './money';
+import { createAccountedRoutingClassifier, routingMaximumNanoUsd } from './money';
 import { SemanticRoutingRuntime, readSemanticRoutingConfig, type RoutingObservation } from './runtime';
 
 incidentFlags();
@@ -23,7 +23,7 @@ Object.assign(process.env, {
 const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../../../server');
 const service = { id: 'synthetic-only-service-id', name: 'Video Consultation', active: true, price: 300, currency: 'SEK', durationMinutes: 60 };
 const config = { ...incidentConfig, services: [service] };
-const scope = { businessId: config.id, channel: 'telegram', providerAccount: '123456',
+const telegramScope = { businessId: config.id, channel: 'telegram', providerAccount: '123456',
   conversationId: '4a42ea3a-12f0-4145-822a-6a996cb80c45' } as const;
 const recipient = '46700000001';
 const accountSecret = process.env.P2_CONVERSATION_KEY_SECRET!;
@@ -41,7 +41,8 @@ const arabicQuestion = arabic.map(r => r.quote).join('، ');
 const conditional = english.replace('?', ' if I arrive after dark?');
 
 type Case = {
-  label: string; detail?: string; wire?: unknown; question?: string; language?: string; count?: number; expected?: string;
+  indexed?: true | 'mismatch'; expectedParts?: string[];
+  adaptive?: 'telegram' | 'whatsapp' | 'mismatch'; label: string; detail?: string; wire?: unknown; question?: string; language?: string; count?: number; expected?: string;
   worker?: 'PARTITION_MISSING' | 'INACTIVE_SCOPE' | 'AUTHORITY_SNAPSHOT_FAILED' | 'CONFIGURED_POLICY_REFUSED' | 'ADMITTED';
 };
 const greeted = { ...price, quote: 'hi,' + price.quote };
@@ -54,7 +55,32 @@ const greetings = [
   ['fa', 'سلام، هزینه Video Consultation چقدر است', 'چقدر طول می‌کشد', 'و از کدام ورودی وارد شوم؟'],
   ['ar', 'مرحبًا، كم سعر Video Consultation', 'وكم تستغرق', 'وأي مدخل أستخدم؟'],
 ];
+// Hand-labelled inclusive boundaries, independent of the production segmenter.
+const ends = [[7,12,21],[4,9,15],[4,8,13],[4,6,11],[5,8,14],[4,6,9]];
+const ranges = ([a,b,c]:number[]) => [
+  {kind:'price',firstSegment:0,lastSegment:a}, {kind:'duration',firstSegment:a+1,lastSegment:b},
+  {kind:'documentary',firstSegment:b+1,lastSegment:c},
+];
 const cases: Case[] = [
+  ...greetings.flatMap(([language,first,second,third],i): Case[] => {
+    const comma = ['ar','fa'].includes(language) ? '،' : ',';
+    const expectedParts = [first+comma,(language === 'sv' ? second.replace(' ','\u00a0') : second)+comma,third];
+    return (['telegram','whatsapp'] as const).map(adaptive => ({
+      label: 'indexed '+language+' '+adaptive, language, adaptive, indexed:true, expectedParts,
+      question:expectedParts.join(language === 'fa' ? '\u2003' : ' '), wire:ranges(ends[i]), count:3, expected:'VALID_PARTITION', worker:'ADMITTED',
+    }));
+  }),
+  { label:'indexed independent of timing', indexed:true, question:incident, wire:ranges(ends[0]), count:3,
+    expected:'VALID_PARTITION', worker:'ADMITTED' },
+  { label:'indexed scope mismatch', indexed:'mismatch', wire:valid, count:3, expected:'VALID_PARTITION', worker:'ADMITTED' },
+  { label:'indexed cannot reuse quotes', indexed:true, wire:valid, count:3, expected:'INVALID_SHAPE', detail:'ROW_KEYS' },
+  { label:'indexed missing condition', indexed:true, question:incident+' Unless I arrive after 8?', wire:ranges(ends[0]),
+    count:3, expected:'UNCOVERED_TEXT' },
+  { label:'indexed overlap', indexed:true, adaptive:'whatsapp', question:incident,
+    wire:[ranges(ends[0])[0],{...ranges(ends[0])[1],firstSegment:7},ranges(ends[0])[2]],count:3,expected:'ORDER_OR_OVERLAP' },
+  ...(['telegram','whatsapp','mismatch'] as const).map(adaptive => ({
+    label: 'timing opt-in '+adaptive, adaptive, wire: valid, count: 3, expected: 'VALID_PARTITION', worker: 'ADMITTED' as const,
+  })),
   ...greetings.flatMap(([language, first, second, third]): Case[] => {
     const question = [first, second, third].join(['ar', 'fa'].includes(language) ? '، ' : ', ');
     const wire = [{ ...price, quote: first }, { ...duration, quote: second }, { ...entrance, quote: third }];
@@ -99,9 +125,33 @@ const cases: Case[] = [
 
 let serial = 9200;
 for (const sample of cases) test(`partition observability — ${sample.label}`, async t => {
+  const scope = sample.adaptive === 'whatsapp' ? { ...telegramScope, channel:'whatsapp' as const, providerAccount:'10001' } : telegramScope;
+  if (scope.channel === 'whatsapp') {
+    const meta = {
+      ODINLINK_META_OWNER_CANARY_CONVERSATIONS: `${scope.businessId}:whatsapp:${scope.providerAccount}:${recipient}:${scope.conversationId}`,
+      ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: 'true', ODINLINK_SEMANTIC_ROUTING_MODE: 'owner',
+      ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(scope.businessId),
+      ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${scope.businessId}:whatsapp:${recipient}`,
+      ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: String(scope.businessId),
+      ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: `${scope.businessId}:whatsapp:${scope.conversationId}`,
+    };
+    for (const [key,value] of Object.entries(meta)) {
+      const prior = process.env[key];
+      process.env[key] = value;
+      t.after(() => { if (prior === undefined) delete process.env[key]; else process.env[key] = prior; });
+    }
+  }
+  const indexed = sample.indexed === true;
+  const key = 'ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION';
+  const previous = process.env[key];
+  if (sample.indexed) process.env[key] = `${scope.businessId}:${scope.channel}:${indexed ? scope.conversationId : 'other'}`;
+  t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  const priorTiming = process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION;
+  if (sample.adaptive) process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION =
+    `${scope.businessId}:${scope.channel}:${sample.adaptive === 'mismatch' ? 'different' : scope.conversationId}`;
   const priorScope = process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
   if (sample.worker === 'INACTIVE_SCOPE') delete process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
-  else process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION = `${scope.businessId}:telegram:${scope.conversationId}`;
+  else process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION = `${scope.businessId}:${scope.channel}:${scope.conversationId}`;
   configureCanonicalMessageSpend({ legacyTenant: null, allTenantsFromMs: 1 });
   configureDurablePublicationScope({ attestation: 'tenant-general-v1', entitled: id => id === scope.businessId });
   boundary.reset();
@@ -109,6 +159,8 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
     boundary.reset();
     configureCanonicalMessageSpend(null);
     configureDurablePublicationScope();
+    if (priorTiming === undefined) delete process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION;
+    else process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION = priorTiming;
     if (priorScope === undefined) delete process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
     else process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION = priorScope;
   });
@@ -116,6 +168,7 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
   const routing: RoutingObservation[] = [];
   const diagnostics: Record<string, unknown>[] = [];
   const commands: string[] = [];
+  let reserved = 0;
   const mockDb = new FakeKnowledgeDatabase();
   const repo = new FakeKnowledgeLifecycle(mockDb, Date.now, async () => true);
   let attached: Awaited<ReturnType<typeof repo.accept>> | undefined;
@@ -136,14 +189,20 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
   const intakeRuntime = {
     admissionEnabled: true, admissionEnabledFor: () => true,
     options: { controls: () => ({ admission: true }) }, stopped: false, event: () => {},
-    beginIntake: async (inbound: { businessId: number; channel: string; account: string; eventId: string }) => {
+    bindings: { resolve: async () => ({
+      binding: { ...scope, account:scope.providerAccount, connectionId:'fake', recipient, mac:'synthetic' },
+      connection: { id:'fake', businessId:scope.businessId, provider:scope.channel, providerAccountId:scope.providerAccount,
+        credential:{accessToken:'synthetic'} },
+    }) },
+    beginIntake: async (inbound: { order:NativeKnowledgeAdmission['order']; businessId: number; channel: string; account: string; eventId: string }) => {
       assert.deepEqual(inbound.eventId, eventId);
       assert.equal(inbound.account, scope.providerAccount);
       const acceptance = await repo.accept(scope, eventId, undefined, { executionMs: 75000, maxModelAttempts: 4 });
-      const admission: NativeKnowledgeAdmission = { scope, eventId, order: null, intakeOwner: 'offline-owner',
+      const admission: NativeKnowledgeAdmission = { scope, eventId, order: inbound.order, intakeOwner: 'offline-owner',
         result: { mayAttach: true, disposition: 'ACCEPTED', acceptance } };
       return { run: true, admission };
     },
+    intakeStatus: async () => ({ state:'ROUTING', owner:'offline-owner' }),
     finishIntake: async () => {},
     history: async (_admission: unknown, history: KnowledgeInput['history']) => history,
     attach: NativeKnowledgeRuntime.prototype.attach,
@@ -167,26 +226,39 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
     semanticRoutingRuntime: new SemanticRoutingRuntime({
       config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner',
         ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(scope.businessId),
-        ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${scope.businessId}:telegram:${recipient}` }),
+        ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${scope.businessId}:${scope.channel}:${recipient}` }),
       observe: event => routing.push(event),
       classifier: createAccountedRoutingClassifier({
         authority: () => ({ id: 'offline-owner', approvalReference: 'test', providerProjectId: 'proj_test',
           maximumRequestNanoUsd: 100_000_000, maximumTurnNanoUsd: 900_000_000,
           transition: async (command, payload) => {
             commands.push(command);
+            if (command === 'reserve') reserved = (payload.quote as {maximumNanoUsd:number}).maximumNanoUsd;
             return command === 'reserve' ? { id: 'hold', reservationKey: (payload.quote as any).reservationKey,
               maximumNanoUsd: (payload.quote as any).maximumNanoUsd } : { settled: true };
           } }),
         transport: async body => {
           commands.push('dispatch');
+          assert.equal(reserved,routingMaximumNanoUsd(Buffer.byteLength(JSON.stringify(body))));
+          assert.ok(reserved <= 100_000_000);
           assert.equal(body.model, 'gpt-6.1-sol');
           assert.equal(body.store, false);
           const format = (body.text as any).format;
           assert.equal(format.strict, true);
-          assert.equal(String(body.instructions).includes('no leading or trailing whitespace'), !inactive);
-          assert.equal(format.name, inactive ? 'odinlink_semantic_routing_v4' : 'odinlink_semantic_routing_v4_mixed');
+          assert.equal(String(body.instructions).includes('no leading or trailing whitespace'), !inactive && !indexed);
+          assert.equal(format.name, indexed ? 'odinlink_semantic_routing_v4_mixed_indexed_v1' : inactive ? 'odinlink_semantic_routing_v4' : 'odinlink_semantic_routing_v4_mixed');
           assert.equal(format.schema.properties.informationRequest.required.includes('requirements'), !inactive);
-          const message = JSON.parse(String(body.input)).message;
+          const {message,segments} = JSON.parse(String(body.input));
+          assert.equal(message,question);
+          assert.equal(segments !== undefined,indexed);
+          if (indexed) {
+            assert.deepEqual(format.schema.properties.informationRequest.properties.requirements.items.required,
+              ['kind','firstSegment','lastSegment']);
+            assert.equal(segments.map((pair:[number,string],i:number) => {
+              assert.equal(pair[0],i);
+              return pair[1];
+            }).join(''),question.replace(/\s/gu,''));
+          }
           const output = { primaryIntent: 'business_information', secondaryIntents: [], confidence: 0.99,
             requestsMutation: false, asksInformation: true, confirmation: 'none', continuesActiveBooking: false,
             language, resolvedQuestion: message, referencesResolved: false, languageSwitch: false,
@@ -205,7 +277,9 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
     knowledgeSearch: forbidden, semanticKnowledgeSearch: forbidden, aiGenerate: forbidden, geminiGenerate: forbidden,
   });
-  await boundary.telegramInbound({ update_id: eventId, message: { chat: { id: recipient }, text: question,
+  if (scope.channel === 'whatsapp') await boundary.whatsappInbound({ id:eventId, from:recipient, text:{body:question},
+    type:'text', timestamp:String(Math.floor(Date.now()/1000)) }, { phone_number_id:scope.providerAccount }, config);
+  else await boundary.telegramInbound({ update_id: eventId, message: { chat: { id: recipient }, text: question,
     date: Math.floor(Date.now() / 1000) } }, config);
 
   assert.deepEqual(commands, ['reserve', 'dispatch', 'settle']);
@@ -213,14 +287,17 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
   const task = attached.task;
   const expectedCount = sample.expected === 'VALID_PARTITION' ? 3 : 0;
   assert.equal(task.input.question, question);
+  if (sample.expectedParts) assert.deepEqual(task.input.semantic?.requirements?.map(s=>question.slice(s.start,s.end)),sample.expectedParts);
   assert.equal(task.input.semantic?.requirements?.length ?? 0, expectedCount);
   assert.deepEqual(task.input.semantic?.attributes, ['price', 'duration']);
   assert.equal(task.input.semantic?.otherNeeds, true);
   assert.equal(routing.length, 1);
+  if (sample.adaptive === scope.channel) assert.ok(routing[0].mixedTransportMs! > 6000 && routing[0].mixedTransportMs! <= 10000);
+  else assert.equal(routing[0].mixedTransportMs, undefined);
   assert.equal(routing[0].lane, 'knowledge');
   assert.equal(routing[0].turnId, task.turnId);
   if (!baseline) {
-    assert.equal(routing[0].routingSchema, inactive ? 'routing-v4' : 'routing-v4-mixed');
+    assert.equal(routing[0].routingSchema, indexed ? 'routing-v4-mixed-indexed-v1' : inactive ? 'routing-v4' : 'routing-v4-mixed');
     assert.equal(routing[0].mixedOwnerScope, inactive ? 'inactive' : 'selected');
     assert.deepEqual(routing[0].partition, inactive ? undefined : {
       fieldPresent: sample.wire !== undefined, fieldCount: sample.count, outcome: sample.expected, decodedCount: expectedCount,

@@ -83,7 +83,7 @@ function matchLiteralOrContext(task: KnowledgeTask, clause: string, catalog: rea
     clause.slice(word.index!+word[0].length)),tenant,catalog,true);
 }
 
-export function prepareMixedAuthority(task: KnowledgeTask, raw: unknown, generation: number, reader: MixedAuthorityReader) {
+export function prepareMixedAuthority(task: KnowledgeTask, raw: unknown, generation: number, reader: MixedAuthorityReader, indexedInventory = false) {
   const { question } = task.input, tenant = task.scope.businessId;
   const operational = (text: string) => reader.excluded(text) || isExplicitBusinessActionRequest(text);
   if (!Array.isArray(raw) || !raw.length || raw.length > 200 || !raw.every(candidate) ||
@@ -142,7 +142,7 @@ export function prepareMixedAuthority(task: KnowledgeTask, raw: unknown, generat
     if (!isBusinessInformationQuestion(clause) || reader.configuredPolicy(clause)) return null;
     docs.push(clause);
   }
-  if (!found.length || !docs.length || new Set(docs.map(normalize)).size !== docs.length) return null;
+  if (!found.length || !docs.length || (!(indexedInventory && requirements) && new Set(docs.map(normalize)).size !== docs.length)) return null;
   const row = found[0].service;
   if (found.some(x => x.service !== row) || row.active !== true || typeof row.id !== 'string' ||
       !/^[A-Za-z0-9:_-]{1,160}$/u.test(row.id) || raw.filter(s => s.id === row.id).length !== 1) return null;
@@ -186,7 +186,8 @@ export function prepareMixedAuthority(task: KnowledgeTask, raw: unknown, generat
     identity: configuredIdentities[attributes.indexOf(span.kind as 'price' | 'duration')],
     quote: question.slice(span.start, span.end),
   }));
-  return { generation, catalogRevision, facts, sources, configuredIdentities, regions, configuredRequirements, serviceName: row.name };
+  return { generation, catalogRevision, facts, sources, configuredIdentities, regions, configuredRequirements, serviceName: row.name,
+    ...(indexedInventory && requirements ? { indexedInventory:true as const } : {}) };
 }
 
 export type MixedAuthority = NonNullable<ReturnType<typeof prepareMixedAuthority>>;
@@ -283,7 +284,8 @@ function atomicObligations(rows: readonly {id:string;description:string}[], plan
         end < text.length && word.test(text[end]) && word.test(anchor.at(-1)!)) return reject('WORD_BOUNDARY');
     // Distinct attributes can share a literal anchor for implicit needs. A
     // different qualifier list cannot create a duplicate of the same need.
-    const key = JSON.stringify([normalize(anchor),attribute,qualifiers.map(normalize).sort()]);
+    // i1 binds a distinct validated span per region. Never deduplicate across those coordinates.
+    const key = JSON.stringify([plan.indexedInventory ? region : null,normalize(anchor),attribute,qualifiers.map(normalize).sort()]);
     if (seen.has(key)) return reject('DUPLICATE_LOCATOR');
     if (atoms.some(atom => atom.region === region && atom.attribute === attribute &&
         atom.index! < end && index < atom.end!)) return reject('OVERLAPPING_LOCATORS');

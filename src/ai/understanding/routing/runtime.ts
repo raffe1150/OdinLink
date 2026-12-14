@@ -26,6 +26,23 @@ export type SemanticRoutingConfig = Readonly<{
  * A timeout after dispatch is an uncertain outcome: the hold is retained (money.ts), never retried. */
 const DEFAULT_TIMEOUT_MS = 6_000, MAX_TIMEOUT_MS = 8_000;
 const COMPLETION_ALLOWANCE_MS = 1_500;
+export const MIXED_TRANSPORT_MAX_MS = 10_000;
+// Initial handoff estimate, not a measured guarantee. The durable compute deadline already
+// excludes the lifecycle reserve. Protect both Reference stages and their two margins.
+const HANDOFF_MS = 5_500;
+type MixedTiming = Readonly<{
+  acceptedAt: number; computeDeadlineAt: number; current(): Promise<boolean>;
+  reference: Pick<typeof import('../../../p2/reference-knowledge-executor').REFERENCE_ADMISSION,
+    'answerMs' | 'verifierMs' | 'answerFloorMs' | 'verifierFloorMs' | 'marginMs'>;
+}>;
+function mixedWindowMs(timing: MixedTiming, now: number, ordinary: number) {
+  const { acceptedAt, computeDeadlineAt, reference } = timing;
+  if (!Number.isSafeInteger(acceptedAt) || acceptedAt > now || computeDeadlineAt - acceptedAt !== 60_000) return 0;
+  const available = computeDeadlineAt - now - COMPLETION_ALLOWANCE_MS - HANDOFF_MS - 2 * reference.marginMs;
+  // Do not extend at the expense of either full stage. Ordinary routing still needs both admission floors.
+  if (available < ordinary + reference.answerFloorMs + reference.verifierFloorMs) return 0;
+  return Math.max(ordinary, Math.min(MIXED_TRANSPORT_MAX_MS, available - reference.answerMs - reference.verifierMs));
+}
 const transportWindowMs = (config: SemanticRoutingConfig) => Math.min(config.timeoutMs, MAX_TIMEOUT_MS - COMPLETION_ALLOWANCE_MS);
 export function readSemanticRoutingConfig(env: Record<string, string | undefined> = process.env): SemanticRoutingConfig {
   const raw = String(env.ODINLINK_SEMANTIC_ROUTING_MODE || '').trim().toLowerCase();
@@ -55,7 +72,7 @@ export type RoutingBookingSummary = Readonly<{ phase: string; operation: string 
 export type RoutingConversation = Readonly<{ history: readonly RoutingHistoryTurn[]; booking: RoutingBookingSummary | null;
   conversationLanguage: string | null; pendingClarification: string | null }>;
 export type RoutingClassifierInput = Readonly<{ message: string; history: readonly RoutingHistoryTurn[]; booking: RoutingBookingSummary | null;
-  conversationLanguage: string | null; pendingClarification: string | null; mixedRequirements?: true }>;
+  conversationLanguage: string | null; pendingClarification: string | null; mixedRequirements?: true | 'indexed-v1' }>;
 
 /** Initial bounded window (configurable): last N customer/assistant exchanges, each turn capped. Published turns only (caller's duty). */
 export const ROUTING_HISTORY_DEFAULTS = Object.freeze({ turns: 12, charsPerTurn: 600 });
@@ -70,9 +87,10 @@ export type RoutingDispatchIdentity = Readonly<{ businessId: number; requestKey:
 export class RoutingBudgetRefused extends Error { constructor(reason = 'routing_budget_refused') { super(reason); } }
 /** Every dispatch must be financially accounted INSIDE classify: reserve before dispatch, settle on a provider receipt, retain unknown
  * exposure after any uncertain outcome (money.ts). A runtime without an accounted classifier never dispatches. */
-export type RoutingSchemaVariant = 'routing-v2' | 'routing-v3' | 'routing-v4' | 'routing-v4-mixed' | 'other';
+export type RoutingSchemaVariant = 'routing-v2' | 'routing-v3' | 'routing-v4' | 'routing-v4-mixed' | 'routing-v4-mixed-indexed-v1' | 'other';
 export type RoutingCompletionWindow = Readonly<{
   transportDeadlineAt: number;
+  mixedCurrent?: () => Promise<boolean>;
   signal: AbortSignal;
   acceptReceipt(): void;
   observe?(stage: SolRoutingMilestone): void;
@@ -89,12 +107,14 @@ export type RoutingTurn = Readonly<{
   spendKey?: string;
   signal?: AbortSignal;
   diagnosticTurnId?: string;
-  message: string; mixedRequirements?: true; mixedOwnerScope?: 'selected' | 'inactive'; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
+  /** Host-only, from the selected durable intake. Never part of the classifier body. */
+  mixedTiming?: MixedTiming;
+  message: string; mixedRequirements?: true | 'indexed-v1'; mixedOwnerScope?: 'selected' | 'inactive'; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
   legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number;
   routingSchema?: RoutingSchemaVariant; mixedOwnerScope?: RoutingTurn['mixedOwnerScope'];
-  partition?: RoutingPartitionObservation;
+  partition?: RoutingPartitionObservation; mixedTransportMs?: number;
   channel?: string; turnId?: string; milestonesMs?: Partial<Record<SolRoutingMilestone, number>>;
   abortSource?: 'parent' | 'transport_deadline' | 'completion_deadline' | 'sdk_timeout' }>;
 export type RoutingResult = Readonly<{ applied: RouteDecision | null; decision: RouteDecision | null; outcome: ClassifierOutcome['kind'] | 'skipped'; currentLanguage?: string;
@@ -138,18 +158,23 @@ export class SemanticRoutingRuntime {
 
   private async evaluate(turn: RoutingTurn): Promise<RoutingResult> {
     const now = this.deps.now || Date.now, started = now();
-    const transportDeadlineAt = Date.now() + transportWindowMs(this.deps.config);
+    const start = Date.now(), ordinary = transportWindowMs(this.deps.config);
+    const timing = this.mode === 'owner' && turn.mixedRequirements && turn.mixedOwnerScope === 'selected' &&
+      routingContractVersion() === ROUTING_UNDERSTANDING_VERSION_V4 ? turn.mixedTiming : undefined;
+    const windowMs = timing ? mixedWindowMs(timing, start, ordinary) : ordinary;
+    const transportDeadlineAt = start + windowMs;
     const completionDeadlineAt = transportDeadlineAt + COMPLETION_ALLOWANCE_MS;
     const milestonesMs: Partial<Record<SolRoutingMilestone, number>> = {};
     let abortSource: RoutingObservation['abortSource'];
     let routingSchema: RoutingSchemaVariant | undefined;
     let partition: RoutingPartitionObservation | undefined;
-    let outcome = await this.classify(turn, transportDeadlineAt, completionDeadlineAt, {
-      observe: stage => { milestonesMs[stage] ??= Math.max(0, now() - started); if (stage === 'sdk_timeout') abortSource ??= 'sdk_timeout'; },
-      abort: source => { abortSource ??= source; },
-      schema: value => { routingSchema = value; },
-      partition: value => { partition = value; },
-    });
+    let outcome: ClassifierOutcome = !windowMs ? { kind: 'unavailable', reason: 'timeout' } :
+      await this.classify(turn, transportDeadlineAt, completionDeadlineAt, timing?.current, {
+        observe: stage => { milestonesMs[stage] ??= Math.max(0, now() - started); if (stage === 'sdk_timeout') abortSource ??= 'sdk_timeout'; },
+        abort: source => { abortSource ??= source; },
+        schema: value => { routingSchema = value; },
+        partition: value => { partition = value; },
+      });
     if (outcome.kind === 'ok' && (turn.signal?.aborted || Date.now() >= completionDeadlineAt)) {
       abortSource ??= turn.signal?.aborted ? 'parent' : 'completion_deadline';
       outcome = { kind: 'unavailable', reason: 'timeout' };
@@ -165,6 +190,7 @@ export class SemanticRoutingRuntime {
         ...(turn.diagnosticTurnId && /^[a-f0-9-]{36}$/u.test(turn.diagnosticTurnId) ? { turnId: turn.diagnosticTurnId } : {}),
         ...(Object.keys(milestonesMs).length ? { milestonesMs: Object.freeze({ ...milestonesMs }) } : {}),
         ...(abortSource ? { abortSource } : {}),
+        ...(timing ? { mixedTransportMs: windowMs } : {}),
         ...(routingSchema ? { routingSchema } : {}),
         ...(turn.mixedOwnerScope ? { mixedOwnerScope: turn.mixedOwnerScope } : {}),
         ...(partition ? { partition } : {}) }));
@@ -176,7 +202,8 @@ export class SemanticRoutingRuntime {
       ...(outcome.kind === 'unavailable' ? { failure: outcome.reason } : {}) });
   }
 
-  private async classify(turn: RoutingTurn, transportDeadlineAt: number, completionDeadlineAt: number, diagnostic: {
+  private async classify(turn: RoutingTurn, transportDeadlineAt: number, completionDeadlineAt: number,
+    mixedCurrent: (() => Promise<boolean>) | undefined, diagnostic: {
     observe(stage: SolRoutingMilestone): void;
     abort(source: NonNullable<RoutingObservation['abortSource']>): void;
     schema(value: RoutingSchemaVariant): void;
@@ -184,12 +211,14 @@ export class SemanticRoutingRuntime {
   }): Promise<ClassifierOutcome> {
     const { classifier } = this.deps;
     if (!classifier) return { kind: 'unavailable', reason: 'not_accounted' };
+    if (turn.mixedRequirements === 'indexed-v1' && (this.mode !== 'owner' || turn.mixedOwnerScope !== 'selected' ||
+        routingContractVersion() !== ROUTING_UNDERSTANDING_VERSION_V4)) return { kind: 'unavailable', reason: 'not_eligible' };
     const c = turn.conversation;
     const input: RoutingClassifierInput = Object.freeze({ message: turn.message, history: c?.history ?? [],
       booking: c?.booking ?? (turn.context.activeBooking ? { phase: turn.context.activeBooking.phase, operation: null, knownFields: [],
         awaitingConfirmation: turn.context.activeBooking.awaitingConfirmation } : null),
       conversationLanguage: c?.conversationLanguage ?? null, pendingClarification: c?.pendingClarification ?? null,
-      ...(turn.mixedRequirements ? { mixedRequirements: true } : {}) });
+      ...(turn.mixedRequirements ? { mixedRequirements: turn.mixedRequirements } : {}) });
     if (!turn.spendKey || !/^[a-f0-9]{64}$/u.test(turn.spendKey)) return { kind: 'unavailable', reason: 'not_accounted' };
     const requestKey = turn.spendKey;
     const identity = Object.freeze({ businessId: turn.businessId, requestKey, turnId: `routing:${requestKey.slice(0, 32)}` });
@@ -211,6 +240,7 @@ export class SemanticRoutingRuntime {
       transport.signal.throwIfAborted();
       const result = await abortKnowledgeWork(classifier.classify(input, identity, transport.signal, {
         transportDeadlineAt,
+        ...(mixedCurrent ? { mixedCurrent } : {}),
         signal: completion.signal,
         observe: diagnostic.observe,
         observeSchema: diagnostic.schema,
@@ -222,6 +252,11 @@ export class SemanticRoutingRuntime {
         },
       }), completion.signal);
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
+      if (mixedCurrent) {
+        const current = await abortKnowledgeWork(mixedCurrent(), completion.signal);
+        if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
+        if (!current) return { kind: 'unavailable', reason: 'provider_error' };
+      }
       const decoded = decodeRoutingUnderstanding(result.output, turn.message, routingContractVersion(), turn.mixedRequirements, diagnostic.partition);
       if (timedOut()) return { kind: 'unavailable', reason: 'timeout' };
       return decoded.ok ? { kind: 'ok', value: decoded.value } : { kind: 'unavailable', reason: 'invalid' };

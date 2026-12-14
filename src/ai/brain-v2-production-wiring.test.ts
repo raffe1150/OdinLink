@@ -5,6 +5,7 @@ import { brainV2ProductionWiring, managedEndpointConfigured, MANAGED_OPENAI_BASE
 import { ROUTING_MONEY } from './understanding/routing/money';
 import { configureKnowledgeBudgetOwner, configureRoutingTurnAllowance, installedKnowledgeBudgetOwner, knowledgeReferenceMoneyAuthority,
   knowledgeRoutingMoneyAuthority, KNOWLEDGE_SOL_RATES } from './knowledge-model-policy';
+import { REFERENCE_ADMISSION } from '../p2/reference-knowledge-executor';
 import { captureInput } from '../p2/knowledge-lifecycle';
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
@@ -330,4 +331,84 @@ test('managed general conversation installs only with the installed routing stag
   const installed = brainV2ProductionWiring({ ...ATTESTED, ODINLINK_CONVERSATION_MONEY_STAGE: 'sol-conversation-v1' }, deps([], []).d);
   assert.equal(installed.status.conversation, 'installed');
   assert.ok(installed.conversationGenerator);
+});
+
+// One synthetic clock covers durable intake, the real accounted classifier and the managed SDK boundary.
+for (const scenario of [
+  'ordinary', 'disabled', 'above six', 'ten second cutoff', 'delayed intake', 'ordinary headroom', 'insufficient',
+  'late receipt', 'completion grace', 'settlement timeout', 'parent cancellation', 'lost before dispatch',
+  'lost after settlement', 'slow ownership', 'slow client',
+]) test('adaptive routing — '+scenario, async t => {
+  const { readSemanticRoutingConfig, SemanticRoutingRuntime } = await import('./understanding/routing/runtime');
+  const previous = process.env.ODINLINK_SEMANTIC_ROUTING_CONTRACT;
+  process.env.ODINLINK_SEMANTIC_ROUTING_CONTRACT = 'routing-v4';
+  t.after(() => {
+    if (previous === undefined) delete process.env.ODINLINK_SEMANTIC_ROUTING_CONTRACT;
+    else process.env.ODINLINK_SEMANTIC_ROUTING_CONTRACT = previous;
+  });
+  const age = scenario === 'delayed intake' ? 2500 : scenario === 'ordinary headroom' ? 5000 : scenario === 'insufficient' ? 21000 : 0;
+  const acceptedAt = 100_000, start = acceptedAt + age;
+  t.mock.timers.enable({ apis:['Date','setTimeout'], now:start });
+  const tick = (ms:number) => t.mock.timers.tick(ms);
+  const controller = new AbortController();
+  const events:string[] = [];
+  const observations:import('./understanding/routing/runtime').RoutingObservation[] = [];
+  let checks = 0, sdkTimeout = 0;
+  const adaptive = !['ordinary','disabled'].includes(scenario);
+  const budget = !adaptive || scenario === 'ordinary headroom' ? 6000 : scenario === 'delayed intake' ? 7500 : 10000;
+  const owner = routingAuthority([], 'proj_live')(3);
+  const wiring = brainV2ProductionWiring(ATTESTED, {
+    ...deps([],[]).d,
+    routingAuthority: () => ({ ...owner, async transition(command,payload) {
+      events.push(command);
+      if (command === 'reserve') tick(200);
+      if (command === 'settle' && scenario === 'settlement timeout') tick(1501);
+      if (command === 'settle' && scenario === 'completion grace') tick(1500);
+      return owner.transition(command,payload);
+    } }),
+    createClient: () => {
+      if (scenario === 'slow client') tick(10000);
+      return { responses: { create: (body:any,options:any) => {
+        events.push('dispatch');
+        sdkTimeout = options.timeout;
+        assert.equal(options.maxRetries,0);
+        assert.equal(String(body.input).includes('computeDeadlineAt'),false);
+        const request = client([]).responses.create(body, options);
+        return { withResponse: async () => {
+          const receipt = await request.withResponse();
+          receipt.data.output[0].content[0].text = JSON.stringify({ ...output, clarificationCandidates:[],
+            informationRequest:{serviceMention:'',attributes:[],otherNeeds:false,premise:null,
+              ...(scenario === 'ordinary' ? {} : {requirements:[]})} });
+          if (scenario === 'parent cancellation') controller.abort();
+          if (scenario === 'late receipt') t.mock.timers.setTime(start+budget+1); // event loop stalled, timer pending
+          else if (['ordinary','disabled','ten second cutoff'].includes(scenario)) tick(start+budget-Date.now());
+          else if (['completion grace','settlement timeout'].includes(scenario)) tick(start+budget-Date.now()-1);
+          else tick(6100);
+          return receipt;
+        } };
+      } } } as any;
+    },
+  });
+  const runtime = new SemanticRoutingRuntime({config:readSemanticRoutingConfig(ATTESTED),classifier:wiring.routingClassifier,
+    observe:o=>observations.push(o)});
+  const result = await runtime.route({businessId:3,channel:'telegram',conversationId:'1',turnKey:'one',spendKey:ident.requestKey,
+    message:input.message,signal:controller.signal,context:{activeBooking:null},legacy:{knowledgeAdmitted:true,explicitAction:false},
+    ...(scenario === 'ordinary' ? {} : {mixedRequirements:true,mixedOwnerScope:'selected'}),
+    ...(scenario === 'disabled' ? {} : {mixedTiming:{reference:REFERENCE_ADMISSION,acceptedAt,computeDeadlineAt:acceptedAt+60000,current:async()=>{
+      ++checks;
+      if (checks === 1) tick(scenario === 'slow ownership' ? 9900 : 100);
+      return scenario !== 'lost before dispatch' && !(scenario === 'lost after settlement' && checks === 2);
+    }}}),
+  });
+  const success = ['above six','delayed intake','completion grace'].includes(scenario);
+  assert.equal(result.outcome,success?'ok':'unavailable');
+  assert.equal(observations[0].mixedTransportMs,adaptive ? scenario === 'insufficient' ? 0 : budget : undefined);
+  if (scenario === 'insufficient') return assert.deepEqual(events,[]);
+  if (['slow client','slow ownership','lost before dispatch'].includes(scenario))
+    return assert.deepEqual(events,['reserve','unknown']);
+  assert.equal(sdkTimeout,budget-200-(adaptive?100:0));
+  assert.deepEqual(events, ['reserve','dispatch',...(
+    success || scenario === 'lost after settlement' ? ['settle'] :
+    scenario === 'settlement timeout' ? ['settle','unknown'] : ['unknown'])]);
+  if (success || scenario === 'lost after settlement') assert.equal(checks,2);
 });

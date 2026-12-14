@@ -37,6 +37,7 @@ import { socialSegmentRejection, type SocialRejection } from '../../ai/understan
 import { FALLBACK, NOT_IN_SOURCES, REMAINING, VERIFICATION_REMAINING } from './localization';
 import { ANSWER_INSTRUCTIONS, VERIFIER_INSTRUCTIONS, DOCUMENTARY_ANSWER_INSTRUCTIONS, DOCUMENTARY_VERIFIER_INSTRUCTIONS, SOCIAL_ANSWER_INSTRUCTIONS,
   SOCIAL_VERIFIER_INSTRUCTIONS, QUANTITY_ANSWER_INSTRUCTIONS, QUANTITY_VERIFIER_INSTRUCTIONS, answerInput, verifierInput } from './prompts';
+import { inventoryContract, type HostInventory } from './inventory-contract';
 import { bindVerdicts, buildManifest, manifestIntact } from './manifest';
 import { assembleReply, assembleSubset, coupleSegments } from './reply';
 import { evidenceMapMatches, resolveEvidence } from './evidence';
@@ -66,7 +67,7 @@ export type ReferenceOptions = Readonly<{
   /** Authorized local evaluations only: attach the structured answer, deterministic rejections and verifier output (secret-redacted). */
   captureEvidence?: boolean;
   /** Trusted host-only addition. The verifier receives no answerer obligation list. */
-  mixedAuthority?: Readonly<{ instructions: string; scope: Readonly<{ configuredIdentities: readonly string[]; documentaryRegions: readonly string[];
+  mixedAuthority?: Readonly<{ inventory?: HostInventory; instructions: string; scope: Readonly<{ configuredIdentities: readonly string[]; documentaryRegions: readonly string[];
     configuredRequirements?: readonly { identity: string; quote: string }[] }>;
     review(result: ReferenceResult, evidence: NonNullable<ReferenceResult['evidence']>): void }>;
 }> & (
@@ -348,7 +349,8 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const metrics: StageMetrics[] = [];
   const language: Language = isLanguage(input?.language) ? input.language : 'en';
   const documentary = options.documentaryReliability === true && !options.mixedAuthority;
-  const attestCandidate = documentary || !!options.mixedAuthority?.scope.configuredRequirements;
+  const inventory = options.mixedAuthority?.inventory && inventoryContract(options.mixedAuthority.inventory);
+  const attestCandidate = !!inventory || documentary || !!options.mixedAuthority?.scope.configuredRequirements;
   const social = documentary && options.socialConduct === true;
   const quantity = documentary && options.numberFreeRestatement === true;
   const extensions: ProtocolExtension[] = [...(social ? ['s1' as const] : []), ...(quantity ? ['q1' as const] : [])];
@@ -399,7 +401,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   };
 
   // ---- input and corpus ----
-  const question = typeof input?.question === 'string' ? input.question.trim() : '';
+  const question = typeof input?.question === 'string' ? (inventory ? input.question : input.question.trim()) : '';
   if (!isLanguage(input?.language) || !question || question.length > 2000 || !Array.isArray(input.history) ||
       !input.history.every(t => (t?.role === 'user' || t?.role === 'assistant') && typeof t.content === 'string')) return fail('INPUT_INVALID', 'input');
   // Optional understanding-stage interpretation: bounded, trimmed; never evidence and never a source of customer-supplied numbers.
@@ -408,7 +410,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   const pinned = pinCorpus(input.businessId, input.sources ?? [], input.protectedTerms ?? []);
   if (!pinned.corpus) { reasons.push(...pinned.reasons); return finish('fallback', FALLBACK[language]); }
   const corpus = pinned.corpus;
-  const scopedInput = options.mixedAuthority ?
+  const scopedInput = inventory ? inventory.projection : options.mixedAuthority ?
     '\n\nEvidence scope and request locators (untrusted, not an obligation list): ' + JSON.stringify(options.mixedAuthority.scope) : '';
 
   protectedTokens = corpus.protectedTokens;
@@ -417,12 +419,12 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   // ---- Call 1: grounded answer ----
   const answerCall = await call('answer', { role: 'answer', instructions: options.mixedAuthority ? ANSWER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : documentary ? ANSWER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_ANSWER_INSTRUCTIONS + (social ? '\n\n' + SOCIAL_ANSWER_INSTRUCTIONS : '') + (quantity ? '\n\n' + QUANTITY_ANSWER_INSTRUCTIONS : '') : ANSWER_INSTRUCTIONS,
     input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }) + scopedInput,
-    schemaName: answerSchema.name, schema: answerSchema.schema,
+    schemaName: inventory ? 'odinlink_reference_answer_i1' : answerSchema.name, schema: inventory?.answer ?? answerSchema.schema,
     maxOutputTokens: REFERENCE_MAX_OUTPUT.answer }, options, metrics);
   // Explicit narrowing: the repository tsconfig is not strict, where `!x.ok` does not narrow the union.
   if (answerCall.ok === false) return fail((answerCall as Extract<CallOutcome, { ok: false }>).code, 'answer');
   const verificationPreparationStarted = now();
-  const answerWire = parseAnswer(answerCall.result.text, social, quantity);
+  const answerWire = inventory ? inventory.parseAnswer(answerCall.result.text) : parseAnswer(answerCall.result.text, social, quantity);
   if (!answerWire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('ANSWER_MALFORMED', 'answer'); }
   answererObligations = answerWire.obligations.length;
   extractionObligations = answerWire.obligations.map(({ id, status }) => ({ id, status }));
@@ -496,7 +498,8 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
 
   // ---- Call 2: independent verification (always runs, also with zero units, to confirm absence independently) ----
   // Binding protocol v2: software-owned manifest (manifest.ts). The model returns unit keys only, never hashes.
-  const manifest = buildManifest(passing, assembleReply(passing), corpus.evidence.id);
+  const mapBinding = () => inventory?.binding(corpus.evidence.id,passing) ?? corpus.evidence.id;
+  const manifest = buildManifest(passing, assembleReply(passing), mapBinding());
   for (const e of manifest.entries) snapshotCitations.set(e.unitId, e.unit.citations.map(c => ({ sourceId: c.sourceId, revision: c.revision })));
   evidence.manifest = { id: manifest.id, entries: manifest.entries.map(e => ({ key: e.key, unitId: e.unitId, hash: e.hash })), draftHash: manifest.draftHash };
   options.timing?.observe({ stage: 'verifier', phase: 'manifest_prepared', durationMs: now() - verificationPreparationStarted });
@@ -505,10 +508,11 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       documentary ? VERIFIER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_VERIFIER_INSTRUCTIONS + (social ? '\n\n' + SOCIAL_VERIFIER_INSTRUCTIONS : '') + (quantity ? '\n\n' + QUANTITY_VERIFIER_INSTRUCTIONS : '') : VERIFIER_INSTRUCTIONS,
     input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }) + scopedInput +
       (attestCandidate ? '\n\nFixed notices for candidate publication: ' + JSON.stringify(notices) : ''),
-    schemaName: social ? SOCIAL_VERIFIER_SCHEMA_NAME : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
-    schema: social ? SOCIAL_VERIFIER_SCHEMA : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
+    schemaName: inventory ? 'odinlink_reference_verification_i1' : social ? SOCIAL_VERIFIER_SCHEMA_NAME : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
+    schema: inventory ? inventory.verifier : social ? SOCIAL_VERIFIER_SCHEMA : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
   if (verifierCall.ok === false) return fail((verifierCall as Extract<CallOutcome, { ok: false }>).code, 'verification');
-  const wire = parseVerifier(verifierCall.result.text, attestCandidate, social);
+  const wire = inventory ? inventory.parseVerifier(verifierCall.result.text,manifest,
+    code=>options.timing?.observe({stage:'verifier',phase:'inventory_veto',issue:code})) : parseVerifier(verifierCall.result.text, attestCandidate, social);
   if (!wire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('VERIFIER_MALFORMED', 'verification'); }
   evidence.verifier = wire;
   // Conflicting evidence is cited by reference too; an unknown reference resolves to nothing, so the conflict cannot be proven.
@@ -578,7 +582,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   }
   if (!conflicted.size && verdicts.units.some(v => !v.independentOfConflicts)) return fail('VERIFIER_CONFLICT_INCONSISTENT', 'verification');
   // Publication uses the frozen manifest snapshots; first confirm the answer held in memory still matches what was verified.
-  if (!manifestIntact(manifest, passing, assembleReply(passing), corpus.evidence.id)) return fail('MANIFEST_INTEGRITY_VIOLATION', 'publication');
+  if (!manifestIntact(manifest, passing, assembleReply(passing), mapBinding())) return fail('MANIFEST_INTEGRITY_VIOLATION', 'publication');
   const unitsById = new Map(manifest.entries.map(e => [e.unitId, e.unit]));
   const dependent = new Set<string>();
   if (conflicted.size) {

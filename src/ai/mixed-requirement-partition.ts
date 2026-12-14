@@ -17,7 +17,7 @@ export function requirementSpansShape(value: unknown): value is readonly Require
 
 export type ShapeDetail = 'REQUEST_OBJECT' | 'PREMISE_MISSING' | 'BASE_FIELDS' | 'EMPTY_SERVICE' | 'EMPTY_ATTRIBUTES' |
   'DUPLICATE_ATTRIBUTES' | 'NOT_ARRAY' | 'TOO_FEW' | 'ROW_KEYS' | 'QUOTE_TYPE' | 'INVALID_KIND' | 'EMPTY_QUOTE' |
-  'SPAN_RANGE' | 'NO_WORD' | 'EDGE_WHITESPACE';
+  'SEGMENT_RANGE' | 'SPAN_RANGE' | 'NO_WORD' | 'EDGE_WHITESPACE';
 
 export type PartitionOutcome = 'FIELD_MISSING' | 'EMPTY_PARTITION' | 'INVALID_SHAPE' | 'LIMIT_EXCEEDED' |
   'QUOTE_NOT_FOUND' | 'ORDER_OR_OVERLAP' | 'WORD_BOUNDARY' | 'UNCOVERED_TEXT' | 'AUTHORITY_MISMATCH' | 'VALID_PARTITION';
@@ -84,5 +84,58 @@ export function bindRequirementQuotes(question: string, value: unknown, attribut
   let detail: ShapeDetail | undefined;
   const outcome = requirementSpanOutcome(question, spans, attributes, reason => { detail = reason; return 'INVALID_SHAPE'; });
   report(outcome, detail);
+  return outcome === 'VALID_PARTITION' ? Object.freeze(spans) : undefined;
+}
+
+/** indexed-v1. Keep original UTF-16 offsets, including internal whitespace when a range
+ * spans several segments. Separate joined clauses at common delimiters before letters.
+ * No normalization, dictionary, locale, character counting by the model or history offsets. */
+export function questionSegments(question: string) {
+  const segments: Readonly<{ start: number; end: number; text: string }>[] = [];
+  for (const match of question.matchAll(/\S+/gu)) {
+    let start = match.index;
+    for (const text of match[0].split(/(?<=[,،;؛!?؟。])(?=\p{L})/u)) {
+      const end = start + text.length;
+      segments.push(Object.freeze({ start, end, text }));
+      start = end;
+    }
+  }
+  return Object.freeze(segments);
+}
+
+/** Resolve only a complete partition of this message. The wire never supplies offsets.
+ * Structural coverage is a proposal. Service binding, seals and independent review still apply. */
+export function bindRequirementRanges(question: string, value: unknown, attributes: readonly ConfiguredAttribute[],
+  observe?: (outcome: PartitionOutcome, detail?: ShapeDetail) => void) {
+  const report = (outcome: PartitionOutcome, detail?: ShapeDetail): undefined => {
+    try { observe?.(outcome, detail); } catch { /* Observations cannot authorize a partition. */ }
+  };
+  if (value === undefined) return report('FIELD_MISSING');
+  if (!Array.isArray(value)) return report('INVALID_SHAPE', 'NOT_ARRAY');
+  if (!value.length) return report('EMPTY_PARTITION');
+  if (value.length < 2) return report('INVALID_SHAPE', 'TOO_FEW');
+  if (value.length > maxRequirements || question.length > 4000) return report('LIMIT_EXCEEDED');
+  const segments = questionSegments(question);
+  const spans: RequirementSpan[] = [];
+  let next = 0;
+  for (const row of value) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) ||
+        Object.keys(row).sort().join() !== 'firstSegment,kind,lastSegment') return report('INVALID_SHAPE', 'ROW_KEYS');
+    const { kind, firstSegment: first, lastSegment: last } = row;
+    if (!REQUIREMENT_AUTHORITIES.includes(kind)) return report('INVALID_SHAPE', 'INVALID_KIND');
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) ||
+        first < 0 || last < first || last >= segments.length) return report('INVALID_SHAPE', 'SEGMENT_RANGE');
+    if (first < next) return report('ORDER_OR_OVERLAP');
+    if (first > next) return report('UNCOVERED_TEXT');
+    const start = segments[first].start, end = segments[last].end;
+    if (end - start > maxSpanLength) return report('LIMIT_EXCEEDED');
+    if (!/[\p{L}\p{N}]/u.test(question.slice(start, end))) return report('INVALID_SHAPE', 'NO_WORD');
+    spans.push(Object.freeze({ kind, start, end }));
+    next = last + 1;
+  }
+  if (next !== segments.length) return report('UNCOVERED_TEXT');
+  if (!requirementSpansShape(spans)) return report('INVALID_SHAPE', 'SPAN_RANGE');
+  const outcome = requirementSpanOutcome(question, spans, attributes);
+  report(outcome);
   return outcome === 'VALID_PARTITION' ? Object.freeze(spans) : undefined;
 }

@@ -309,3 +309,36 @@ for (const slow of ['reservation', 'binding'] as const) test(`routing distinguis
   assert.ok(!JSON.stringify(observed).includes(input.message));
   unblock.resolve();
 });
+
+test('indexed-v1 preserves legacy bytes and reserves the actual indexed wire once, including joined Unicode text', async () => {
+  const request = { ...input, message: 'hi,How much does a Video Consultation cost, how long does it take, and which entrance should I use when I arrive?' };
+  const wire = (mixedRequirements?:true|'indexed-v1') => routingRequestBody({...request,mixedRequirements},'routing-v4');
+  assert.equal(sha(JSON.stringify(wire())), 'b20b251d5de54774f9c1f2a42e42c63f559fd71cc54635847dcfdc8b140e3897');
+  assert.equal(sha(JSON.stringify(wire(true))), 'b2c2c79b75489d8f2a1af2dfbff3deefc0462c8b91069deeb5909155be0e4561');
+  const indexed = {...request, mixedRequirements:'indexed-v1' as const, message: request.message.replace('hi,','سلام،')};
+  const m=authority();
+  let calls=0;
+  const classifier=createAccountedRoutingClassifier({authority:()=>m.a,body:i=>routingRequestBody(i,'routing-v4'),
+    transport:async body=>{
+      calls++;
+      const {quote}=Array.from(m.rows.values())[0];
+      assert.deepEqual(m.log,['reserve']);
+      assert.equal(quote.requestSha256,sha(JSON.stringify(body)));
+      assert.equal(quote.maximumNanoUsd,routingMaximumNanoUsd(Buffer.byteLength(JSON.stringify(body))));
+      throw Error('uncertain');
+    }});
+  await assert.rejects(classifier.classify(indexed,identity,new AbortController().signal),/uncertain/);
+  assert.deepEqual(m.log,['reserve','unknown']);
+  assert.equal(calls,1);
+});
+
+test('indexed-v1 cannot dispatch an oversized inventory or exceed the owner turn budget',async()=>{
+  for (const oversized of [true,false]) {
+    const m=authority();
+    const classifier=createAccountedRoutingClassifier({authority:()=>({...m.a,maximumTurnNanoUsd:oversized?900_000_000:1}),
+      body:i=>routingRequestBody(i,'routing-v4'),transport:async()=>assert.fail('no dispatch')});
+    await assert.rejects(classifier.classify({...input,message:oversized?'x '.repeat(1999):input.message,
+      mixedRequirements:'indexed-v1'},identity,new AbortController().signal),RoutingBudgetRefused);
+    assert.deepEqual(m.log,[]);
+  }
+});

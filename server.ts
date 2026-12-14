@@ -44,12 +44,12 @@ import { NativeKnowledgeRuntime, nativeAsyncControls, type NativeKnowledgeAdmiss
 import { nativeKnowledgeOrder, type NativeKnowledgeOrder } from './src/p2/native-knowledge-order';
 import { bindBusinessInformationTurnId } from './src/ai/business-information-timing';
 import { DurableKnowledgeBudget } from './src/p2/durable-knowledge-budget';
-import { KNOWLEDGE_OPERATION_LIMITS, knowledgeDatabaseRead, knowledgeOperation } from './src/p2/knowledge-operation';
+import { KNOWLEDGE_OPERATION_LIMITS, knowledgeDatabaseRead, knowledgeOperation, knowledgeExecutionDeadline } from './src/p2/knowledge-operation';
 import { durableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace';
 import { knowledgeEngineSelection, semanticAuthorityWiring } from './src/p2/knowledge-diagnostics';
 import { routingContractVersion } from './src/ai/understanding/routing/contract';
 import { captureVerified, type KnowledgeInput, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
-import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
+import { REFERENCE_ADMISSION, executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
 import { brainV2ProductionWiring, CONVERSATION_TRANSPORT_TIMEOUT_MS } from './src/ai/brain-v2-production-wiring';
 import { assessGeneralReply, generalConversationBody, GENERAL_CLARIFICATION, supportedLanguage, SUPPORTED_LANGUAGES, type ConversationContextSource,
@@ -6233,10 +6233,27 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     mixedReferenceSelected({ scope: admitted.scope, acceptedAt: identity.acceptedAt,
       publicationV2: nativeAsyncControls().publicationV2 === true && durablePublicationAdmissible(businessId) },
     process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
+  // The wire version is independently pinned to the same authenticated durable conversation.
+  const indexed = mixedRequirements && routing.mode === 'owner' && admitted?.intakeOwner &&
+    identity?.eventId === event.eventId && process.env.ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION ===
+      `${businessId}:${channel}:${admitted.scope.conversationId}`;
+  // The independent timing opt-in uses the durable UUID, never the channel recipient.
+  const mixedTiming = mixedRequirements && routing.mode === 'owner' && intake && admitted?.intakeOwner &&
+    identity?.eventId === event.eventId && identity.expiresAt - identity.acceptedAt === 75_000 &&
+    process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION ===
+      `${businessId}:${channel}:${admitted.scope.conversationId}` ? {
+    acceptedAt: identity.acceptedAt, computeDeadlineAt: knowledgeExecutionDeadline(identity), reference: REFERENCE_ADMISSION,
+    current: async () => {
+      const status = await intake.runtime.intakeStatus(admitted);
+      return status.state === 'ROUTING' && status.owner === admitted.intakeOwner &&
+        intake.runtime.admissionEnabledFor(businessId, channel) && Date.now() < identity.expiresAt;
+    },
+  } : undefined;
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
     diagnosticTurnId: admitted?.result.acceptance?.identity.turnId,
     mixedOwnerScope: mixedRequirements ? 'selected' : 'inactive',
-    message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: true } : {}),
+    ...(mixedTiming ? { mixedTiming } : {}),
+    message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: indexed ? 'indexed-v1' : true } : {}),
     context: { activeBooking: active },
     conversation: semanticRoutingConversation(sessionId, pending, history ?? foreground, admitted?.result.acceptance?.identity.sequence),
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
@@ -6298,6 +6315,7 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
       if(referenceKnowledgeBinding && referenceSelected){
         const tenantConfig=normalizeBusinessConfig(data);
         const mixedSelected = mixedReferenceSelected(task, process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
+        const inventorySelected = mixedSelected && mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_INVENTORY_I1_OWNER_CONVERSATION);
         runOptionalDiagnostic(() => durableTiming('executor_invoked', { engine: 'reference' }));
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
@@ -6306,10 +6324,14 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           receptionistConduct:t=>receptionistConductSelected(t.scope),
           numberFreeRestatement:t=>numberFreeRestatementSelected(t.scope),
           ...(mixedSelected ? {
+            ...(inventorySelected ? {
+              inventoryKey: process.env.P2_CONVERSATION_KEY_SECRET || '',
+            } : {}),
             mixedAuthority: {
               requirePartition: true,
               generation: async signal => {
-                if (!mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION)) return null;
+                if (!mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION) ||
+                    inventorySelected && !mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_INVENTORY_I1_OWNER_CONVERSATION)) return null;
                 const { data, error } = await knowledgeDatabaseRead(supabase!.rpc('odin_mixed_authority_generation_v1',
                   { p_business: task.scope.businessId }).abortSignal(signal));
                 return !error && Number.isSafeInteger(data) && data > 0 ? data : null;

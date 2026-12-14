@@ -25,7 +25,7 @@
  * tenant are accounted in the shared per-message bucket only when durably accepted at or after ODINLINK_CANONICAL_SPEND_ALL_TENANTS_FROM.
  */
 import { createAccountedRoutingClassifier, ROUTING_MONEY, type RoutingMoneyAuthority, type RoutingTransport } from './understanding/routing/money';
-import { readSemanticRoutingConfig, BRAIN_V2_TENANT_AUTHORITY, type AccountedRoutingClassifier } from './understanding/routing/runtime';
+import { MIXED_TRANSPORT_MAX_MS, readSemanticRoutingConfig, BRAIN_V2_TENANT_AUTHORITY, type AccountedRoutingClassifier } from './understanding/routing/runtime';
 import { canonicalSpendCutoverMs, type CanonicalSpendPolicy } from './knowledge-model-policy';
 import { referenceAdaptiveExtractionSelected, referenceEngineConfig, referenceTransportTimeout, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
 import { knowledgeExecutionDeadline } from '../p2/knowledge-operation';
@@ -88,7 +88,7 @@ export function managedEndpointConfigured(env: Env): boolean {
 
 /** One credential-bearing dispatch under the managed contract. Every check precedes client construction. */
 function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference' | 'conversation', routingTimeoutMs?: number) {
-  return async (body: unknown, signal: AbortSignal, projectId: string, deadlineAt?: number, milestones?: Readonly<{ dispatched(): void; headers(): void }>): Promise<Readonly<{ status: number; json: any }>> => {
+  return async (body: unknown, signal: AbortSignal, projectId: string, deadlineAt?: number, milestones?: Readonly<{ dispatched(): void; headers(): void }>, adaptive = false): Promise<Readonly<{ status: number; json: any }>> => {
     if (deps.trialEnforced()) throw new Error(`${name}_controlled_trial_refused`);
     if (!managedEndpointConfigured(env)) throw new Error(`${name}_endpoint_mismatch`);
     if (typeof projectId !== 'string' || !/^proj_[A-Za-z0-9_-]+$/u.test(projectId)) throw new Error(`${name}_provider_project_missing`);
@@ -99,8 +99,14 @@ function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'r
       : deadlineAt === undefined ? routingTimeoutMs! : Math.min(routingTimeoutMs!, deadlineAt - Date.now());
     if (timeout <= 0) throw new Error(`${name}_transport_deadline`);
     const client = deps.createClient(Object.freeze({ apiKey, baseURL: MANAGED_OPENAI_BASE_URL, maxRetries: 0 as const }));
+    let sdkTimeout = timeout;
+    if (name === 'routing' && adaptive) {
+      signal.throwIfAborted();
+      sdkTimeout = Math.min(MIXED_TRANSPORT_MAX_MS, (deadlineAt ?? NaN) - Date.now());
+      if (!Number.isSafeInteger(sdkTimeout) || sdkTimeout <= 0) throw new Error('routing_transport_deadline');
+    }
     if (name === 'routing') milestones?.dispatched();
-    const request = client.responses.create(body, { signal, timeout, maxRetries: 0, headers: { 'OpenAI-Project': projectId } });
+    const request = client.responses.create(body, { signal, timeout: sdkTimeout, maxRetries: 0, headers: { 'OpenAI-Project': projectId } });
     // Both SDK views share a single HTTP request. Observe headers while the same response is decoded.
     if (name === 'routing' && milestones && request.asResponse) void request.asResponse().then(milestones.headers, () => undefined);
     const { data, response } = await request.withResponse();

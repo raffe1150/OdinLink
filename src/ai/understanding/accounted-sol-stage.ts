@@ -19,14 +19,15 @@ export type SolMoneyAuthority = Readonly<{
   transition(command: 'reserve' | 'settle' | 'unknown', payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
 }>;
 /** projectId: the provider project of the SAME authority that made the reservation (never read from elsewhere at dispatch time). */
-export type SolTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string, deadlineAt?: number, milestones?: Readonly<{ dispatched(): void; headers(): void }>) => Promise<Readonly<{ status: number; json: any }>>;
+export type SolTransport = (body: Record<string, unknown>, signal: AbortSignal, projectId: string, deadlineAt?: number, milestones?: Readonly<{ dispatched(): void; headers(): void }>,
+  adaptiveRouting?: boolean) => Promise<Readonly<{ status: number; json: any }>>;
 export type SolStageIdentity = Readonly<{ businessId: number; requestKey: string; turnId: string }>;
 export type SolStageFailure = 'model' | 'owner' | 'project' | 'request_key' | 'request_budget' | 'reserve_uncertain' | 'denied' |
   'transport_deadline' | 'receipt_invalid' | 'settlement_unconfirmed' | 'incomplete' | 'output_missing';
 export type SolRoutingMilestone = 'authorization_start' | 'authorized' | 'reservation_start' | 'reservation_ok' | 'reservation_refused' | 'reservation_uncertain' |
   'binding_start' | 'binding_ok' | 'binding_failed' | 'transport_start' | 'provider_dispatch' | 'response_headers' | 'receipt_complete' | 'receipt_valid' |
   'settlement_start' | 'settlement_ok' | 'settlement_failed' | 'transport_failed' | 'sdk_timeout';
-export type SolStageCompletion = Readonly<{ transportDeadlineAt: number; signal?: AbortSignal; acceptReceipt(): void;
+export type SolStageCompletion = Readonly<{ mixedCurrent?: () => Promise<boolean>; transportDeadlineAt: number; signal?: AbortSignal; acceptReceipt(): void;
   observe?: (stage: SolRoutingMilestone) => void }>;
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
@@ -94,6 +95,9 @@ export async function runAccountedSolStage(input: Readonly<{ stage: AccountedSol
   let response: Readonly<{ status: number; json: any }>;
   let transportStarted = false;
   try {
+    // Keep the existing Meta binding check last, immediately before dispatch.
+    const mixedCurrent = stage.stage === 'routing' ? completion?.mixedCurrent : undefined;
+    if (mixedCurrent && !await abortKnowledgeWork(mixedCurrent(), signal)) throw new Error('routing_intake_stale');
     if (metaOwnerCanarySpendActive()) {
       observe?.('binding_start');
       try {
@@ -109,7 +113,7 @@ export async function runAccountedSolStage(input: Readonly<{ stage: AccountedSol
     transportStarted = true;
     observe?.('transport_start');
     response = await abortKnowledgeWork(input.transport(body, signal, owner.providerProjectId, completion?.transportDeadlineAt,
-      observe ? { dispatched: () => observe('provider_dispatch'), headers: () => observe('response_headers') } : undefined), signal);
+      observe ? { dispatched: () => observe('provider_dispatch'), headers: () => observe('response_headers') } : undefined, !!mixedCurrent), signal);
     observe?.('receipt_complete');
     completion?.acceptReceipt();
   }

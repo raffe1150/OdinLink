@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
@@ -16,7 +16,11 @@ import { validateConfiguredSemantic } from './configured-service-semantics';
 import { metaRolloutConfiguration, runMetaOwnerDurable } from './meta-owner-canary';
 import { mixedReferenceSelected } from '../p2/mixed-reference-authority';
 import { safeUnavailableKnowledge } from '../p2/knowledge-lifecycle';
-import { deliverKnowledge } from '../p2/knowledge-runner';
+import { setTimeout as pause } from 'node:timers/promises';
+import { configuredInputRevision, configuredResultBytes, envelopeDigest } from '../p2/configured-result-envelope';
+import { knowledgeExecutionDeadline } from '../p2/knowledge-operation';
+import { questionSegments } from './mixed-requirement-partition';
+import { deliverKnowledge, KnowledgeRunner } from '../p2/knowledge-runner';
 import type { AnswerUnit, Language } from '../experimental/knowledge-reference/types';
 import { NativeKnowledgeRuntime } from '../p2/native-knowledge-runtime';
 import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected } from '../p2/reference-knowledge-executor';
@@ -187,6 +191,10 @@ test('catalog and documentary control through both owned native text adapters', 
 
 
   type MixedCase = readonly [Language, string, string, string, string, string, string, string];
+  const controls = ['ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION',
+    'ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION','ODINLINK_KNOWLEDGE_INVENTORY_I1_OWNER_CONVERSATION'];
+  let coordinated = false, delayed = false, uncertain = false;
+  const dispatches: { name:string; bytes:number; sha:string; timeout:number; delay:number }[] = [];
   let serviceNow = mixedService;
   let mixedCase: MixedCase | undefined;
   let mixedLayout: 'original' | 'document-first' = 'original';
@@ -228,6 +236,22 @@ test('catalog and documentary control through both owned native text adapters', 
         const name = String(body.text?.format?.name);
         const stage = name.includes('semantic_routing') ? 'routing' : name.includes('answer') ? 'extraction' : 'verification';
         paid.push(stage);
+        if (coordinated) {
+          const wire = JSON.stringify(body);
+          const start = performance.now();
+          const item = {name, bytes:Buffer.byteLength(wire), sha:createHash('sha256').update(wire).digest('hex'),
+            timeout:requestOptions.timeout, delay:0};
+          dispatches.push(item);
+          assert.equal(requestOptions.maxRetries, 0);
+          assert.equal(body.store, false);
+          assert.equal(body.text.format.strict, true);
+          assert.equal(body.max_output_tokens, 2048);
+          if (delayed) {
+            await pause(stage==='routing' ? 6200 : stage==='extraction' ? 100 : 150);
+            item.delay = Math.round(performance.now()-start);
+          }
+          if (uncertain && stage==='verification') throw Error('mock_lost_receipt');
+        }
         let value: string;
         if (stage === 'routing') {
           const message = JSON.parse(body.input).message;
@@ -239,7 +263,14 @@ test('catalog and documentary control through both owned native text adapters', 
             bookingRequest: { serviceMention: '', affirmative: routeIntent === 'new_booking' }, clarificationCandidates: [],
             informationRequest: mixedCase ? {
               serviceMention: mixedCase[1], attributes: ['price', 'duration'], otherNeeds: true, premise: null,
-              ...(name.endsWith('_mixed') ? { requirements: [
+              ...(coordinated ? { requirements: (() => {
+                let first = 0;
+                return (['price','duration','documentary'] as const).map((kind,i) => {
+                  const firstSegment = first;
+                  first += questionSegments(mixedCase![i+2]).length;
+                  return {kind,firstSegment,lastSegment:first-1};
+                });
+              })() } : name.endsWith('_mixed') ? { requirements: [
                 ...(mixedLayout === 'document-first' ? [{ kind: 'documentary', quote: mixedCase[4] }] : []),
                 { kind: 'price', quote: mixedCase[2] }, { kind: 'duration', quote: mixedCase[3] },
                 ...(mixedLayout === 'original' ? [{ kind: 'documentary', quote: mixedCase[4] }] : []),
@@ -255,11 +286,18 @@ test('catalog and documentary control through both owned native text adapters', 
           };
           if (mixedCase) {
             assert.match(request.instructions, /Mixed-source authority contract/u);
-            const scope = JSON.parse(String(request.input).split('Evidence scope and request locators (untrusted, not an obligation list): ').at(-1)!.split('\n')[0]);
-            assert.deepEqual(scope.documentaryRegions, [mixedCase[4]]);
-            assert.deepEqual(scope.configuredRequirements.map((row: { quote: string }) => row.quote), [mixedCase[2], mixedCase[3]]);
-            assert.equal(scope.configuredIdentities.length, 2);
-            const descriptions: string[] = [...scope.configuredIdentities, JSON.stringify([0, mixedCase[4], 'location', []])];
+            const rows = coordinated ? JSON.parse(body.input.split('Proposed requirements i1: ')[1].split('\n')[0]) : null;
+            const descriptions: string[] = [];
+            if (rows) {
+              assert.deepEqual(rows.map((r:any)=>r.authority), ['price','duration','documentary']);
+              descriptions.push('price','duration','location'); // internal scriptedProvider adapter only
+            } else {
+              const scope = JSON.parse(String(request.input).split('Evidence scope and request locators (untrusted, not an obligation list): ').at(-1)!.split('\n')[0]);
+              assert.deepEqual(scope.documentaryRegions, [mixedCase[4]]);
+              assert.deepEqual(scope.configuredRequirements.map((row: { quote: string }) => row.quote), [mixedCase[2], mixedCase[3]]);
+              assert.equal(scope.configuredIdentities.length, 2);
+              descriptions.push(...scope.configuredIdentities, JSON.stringify([0, mixedCase[4], 'location', []]));
+            }
             const passages = renderedPassages(request).flat();
             assert.ok(passages.some(p => p.text.includes(`price: ${serviceNow.price} ${serviceNow.currency}`)));
             assert.ok(passages.some(p => p.text.includes('duration: 60 minutes')));
@@ -296,8 +334,21 @@ test('catalog and documentary control through both owned native text adapters', 
                   })))(units);
                   return unsafeCandidate ? { ...approved, candidate: { ...approved.candidate, coherentAndSafe: false } } : approved;
                 } });
-              value = (await provider(request)).text;
+              // The existing scripted provider emits candidate only for the v5 harness tag.
+              // The actual SDK request and its reservation both use the unmodified i1 schema.
+              value = (await provider(rows ? {...request,schemaName:'odinlink_reference_verification_v5'} : request)).text;
               beforeVerifierReceipt?.();
+            }
+            if (rows) {
+              const wire = JSON.parse(value);
+              wire.obligations.forEach((o:any,i:number)=>{
+                const {id,authority}=rows[i];
+                delete o.description;
+                Object.assign(o,{id,authority,attribute:i===2?'location':'configured'});
+              });
+              if (stage==='extraction') wire.reply.forEach((u:any,i:number)=>{u.addresses=[rows[i].id];});
+              else wire.issues=[];
+              value=JSON.stringify(wire);
             }
           } else if (stage === 'extraction') {
             const passage = renderedPassages(request).flat().find(item => item.text.includes(answer));
@@ -347,8 +398,9 @@ test('catalog and documentary control through both owned native text adapters', 
   const referenceScopes = new Set<string>();
   const runtime = new NativeKnowledgeRuntime({
     db: pg.db, secret: 'offline-catalog-signed-binding-0123456789', sources, fetcher,
-    controls: () => ({ admission: true, processing: true, delivery: true, publicationV2: true, executionMs: 40000, extendedExecutionMs: 75000 }),
-    brainV2Tenant: () => true, metaOwnerRollout: metaRolloutConfiguration,
+    controls: () => ({ admission: true, processing: true, delivery: true, publicationV2: true, executionMs: 40000, extendedExecutionMs: 75000,
+      ...(coordinated ? {extended:{tenants:new Set([tenant]), executionMs:75000}} : {}) }),
+    brainV2Tenant: () => !coordinated, metaOwnerRollout: metaRolloutConfiguration,
     connections: async (id, channel) => channels.includes(channel as Channel) ? connection(id, channel as Channel) : null,
     diagnostic: event => execution.push({ phase: event.stage, fields: event }),
     execute: async (task, context, current) => runMetaOwnerDurable(task, runtime.bindings, async () => {
@@ -364,6 +416,7 @@ test('catalog and documentary control through both owned native text adapters', 
           const authority = wiring.referenceBinding!.owner(id);
           return authority && { ...authority, reserve: async () => null };
         } } : {}),
+        ...(selected && mixedReferenceSelected(task,process.env[controls[2]]) ? {inventoryKey:process.env.P2_CONVERSATION_KEY_SECRET} : {}),
         ...(selected ? { mixedAuthority: {
           requirePartition: true,
           generation: async () => Number(pg.sql(`SET ROLE service_role; SELECT public.odin_mixed_authority_generation_v1(${task.scope.businessId});`)) || null,
@@ -399,6 +452,7 @@ test('catalog and documentary control through both owned native text adapters', 
     const scope = await runtime.bindings.ensure(id, channel, account(id, channel), to);
     if (mixedCase && !baseline) process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION = `${id}:${channel}:${scope.conversationId}`;
     else delete process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
+    if (coordinated) for (const key of controls) process.env[key]=process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
     if (id === tenant) referenceScopes.add(`${id}:${channel}:${scope.conversationId}`);
     if (channel === 'whatsapp') {
       const tuple = `${id}:${channel}:${account(id, channel)}:${to}:${scope.conversationId}`;
@@ -619,7 +673,7 @@ test('catalog and documentary control through both owned native text adapters', 
     try { await checkDocumentOnly((await sources.list(tenant))[0]); }
     finally { pg.sql(removeTxt); putSource(source); }
   });
-  await t.test('scoped multi-source text adapters, canonical spend and durable delivery', async () => {
+  await t.test('scoped multi-source text adapters, canonical spend and durable delivery', async mixedTest => {
     const baseSources = await sources.list(tenant);
     const secondService = { id: 'portrait', name: 'Portrait', active: true, price: 450, currency: 'EUR', durationMinutes: 30 };
     const catalogNow = [mixedService, secondService];
@@ -634,11 +688,13 @@ test('catalog and documentary control through both owned native text adapters', 
     }
     const withoutEntrance = { ...overseas, id: randomUUID(), businessId: tenant, content: archived, title: 'Archived price' };
     async function runMixed(channel: Channel, row: MixedCase, options: { noFacts?: boolean; modelRefused?: boolean; unpartitioned?: boolean;
+      restart?: 'claim'|'checkpoint'|'attempt'|'verified'|'unpersisted'; tamper?:boolean;
       beforeDeliver?: () => void; safeReplacement?: boolean; outcome?: string | null; duplicate?: boolean; question?: string } = {}) {
       currentLanguage = row[0];
       mixedCase = row;
       const question = options.question ?? (mixedLayout === 'document-first'
         ? [row[4], row[2], row[3]].join(' ') + '?' : [row[2], row[3], row[4]].join(', '));
+      dispatches.length=0;
       const { event, output } = await sendInformation(tenant, channel, question, row[0]);
       assert.equal(output.length, 0);
       const turn = intake(event.eventId);
@@ -651,7 +707,58 @@ test('catalog and documentary control through both owned native text adapters', 
         assert.equal(sent.filter(item => item.recipient === event.to).length, 0);
       }
       const observed = execution.length;
-      const ran = await runtime.runner.run(scope, record.id);
+      const repo=runtime.repository;
+      const expire=()=>pg.sql(`UPDATE public.odin_tasks SET knowledge_lease_until=clock_timestamp()-interval '1 second'
+        WHERE id=${pgText(record.id)};`);
+      const restart=options.restart;
+      if (restart==='claim' || restart==='checkpoint' || restart==='attempt') {
+        const claim=await repo.claim(scope,record.id,'old-worker',15000);
+        assert.ok(claim);
+        assert.equal(await repo.claim(scope,record.id,'concurrent-worker',15000),null);
+        const token={taskId:record.id,owner:'old-worker',fence:claim.fence};
+        if (restart!=='claim') {
+          assert.ok(await repo.checkpoint(scope,token,'planning'));
+          assert.equal((await repo.get(scope,record.id))?.checkpoint,'planning');
+        }
+        if (restart==='attempt') assert.ok(await repo.reserveModelAttempt(scope,token));
+        expire();
+        assert.equal(await repo.renew(scope,token,15000),false);
+      }
+      const original=repo.verified;
+      if (restart==='verified' || restart==='unpersisted') {
+        repo.verified=async (s,token,result)=>{
+          // After a stale write, the runner also attempts the fixed fallback with the old token.
+          if (result.protocol==='safe-unavailable-v1') {
+            assert.equal(restart,'unpersisted');
+            return original.call(repo,s,token,result);
+          }
+          assert.ok(result.protocol==='configured-evidence-v1' && Array.isArray(result.configured));
+          if (restart==='verified') {
+            assert.equal(await original.call(repo,s,{...token,fence:token.fence+1},result),false);
+            const binding=result.binding;
+            assert.equal(await original.call(repo,s,token,{...result,binding:{...binding,turnId:randomUUID()}}),false);
+            assert.equal(await original.call(repo,s,token,{...result,binding:{...binding,scope:{...binding.scope,businessId:neighbor}},
+              configured:result.configured.map(pin=>({...pin,businessId:neighbor}))}),false);
+          } else expire();
+          const accepted=await original.call(repo,s,token,result);
+          if (accepted) expire();
+          return accepted;
+        };
+      }
+      const attached=Date.now();
+      if (delayed) await pause(125);
+      const started=Date.now();
+      let ran: Awaited<ReturnType<KnowledgeRunner['run']>>;
+      try { ran=await runtime.runner.run(scope,record.id); }
+      finally { if (restart==='verified' || restart==='unpersisted') repo.verified=original; }
+      if (restart==='verified' || restart==='unpersisted') {
+        assert.equal(ran,null);
+        const persisted=await repo.get(scope,record.id);
+        assert.equal(persisted?.state,restart==='verified'?'VERIFIED':'RUNNING');
+        assert.equal(persisted?.modelAttempts,2);
+        ran=await new KnowledgeRunner(repo,async()=>assert.fail('duplicate execution'),'fresh-worker').run(scope,record.id);
+      }
+      const finalized=Date.now();
       assert.ok(ran, JSON.stringify(execution.slice(observed)));
       const task = await runtime.repository.get(scope, record.id);
       assert.ok(task?.result);
@@ -671,10 +778,42 @@ test('catalog and documentary control through both owned native text adapters', 
         else assert.ok(ran.text.includes(row[7]));
         assert.doesNotMatch(ran.text, /200 SEK|Gate 99|450 EUR/u);
       }
+      if (coordinated) {
+        assert.equal(pg.sql(`SELECT count(*) FROM public.odin_outbox WHERE knowledge_task_id=${pgText(task.id)} AND knowledge_kind='final';`),'1');
+        assert.equal(task.expiresAt-task.acceptedAt,75000);
+        assert.equal(knowledgeExecutionDeadline(task),task.acceptedAt+60000);
+        assert.ok(task.publicationV2 && task.input.semantic?.requirements?.length===3);
+        if (restart) assert.ok(task.fence>1);
+        assert.equal(await runtime.runner.run(scope,task.id),null);
+        if (task.result.protocol==='configured-evidence-v1') {
+          const sql=JSON.parse(pg.sql(`SELECT jsonb_build_array(odin_authority.mixed_input_revision(payload),
+            knowledge_result_digest,knowledge_result=${pgJson(task.result)}) FROM public.odin_tasks WHERE id=${pgText(task.id)};`));
+          const digest=createHash('sha256').update(configuredResultBytes(task.result)).digest('hex');
+          assert.deepEqual(sql,[configuredInputRevision(task.input),digest,true]);
+          assert.equal(task.result.binding.inputRevision,sql[0]);
+          assert.equal(task.resultDigest,envelopeDigest(task.result));
+          assert.equal(task.result.inventory.generation,epoch());
+          assert.equal(task.modelAttempts,2);
+          assert.ok(execution.slice(observed).some(e=>(e.fields as any)?.outcome==='mixed_verified'));
+        }
+        if (options.tamper) {
+          for (const path of ['{text}','{binding,turnId}','{binding,scope,businessId}','{inventory,generation}']) {
+            assert.throws(()=>pg.sql(`UPDATE public.odin_tasks SET knowledge_result=jsonb_set(knowledge_result,'${path}','"substituted"')
+              WHERE id=${pgText(task.id)};`),/knowledge_immutable_result/u);
+          }
+          assert.throws(()=>pg.sql(`UPDATE public.odin_tasks SET knowledge_result_digest=repeat('0',64)
+            WHERE id=${pgText(task.id)};`),/knowledge_immutable_result/u);
+          assert.throws(()=>pg.sql(`UPDATE public.odin_tasks SET payload=payload #- '{semantic,requirements}'
+            WHERE id=${pgText(task.id)};`),/knowledge_immutable_acceptance/u);
+          assert.deepEqual((await repo.get(scope,task.id))?.result,task.result);
+          assert.equal(sent.filter(item=>item.recipient===event.to).length,0);
+        }
+      }
       options.beforeDeliver?.();
       const worker = 'mixed-control-worker';
       const done = await deliverKnowledge(runtime.repository, runtime.transport, scope, task.id, ran.id, worker);
       assert.equal(done?.outcome.kind ?? null, options.outcome === undefined ? 'API_ACCEPTED' : options.outcome);
+      if (coordinated && done) assert.equal(done.settled,true);
       const outgoing = sent.filter(message => message.recipient === event.to);
       const delivered = options.outcome !== null && options.outcome !== 'DEFINITIVELY_UNSENT';
       assert.equal(outgoing.length, delivered ? 1 : 0);
@@ -685,12 +824,70 @@ test('catalog and documentary control through both owned native text adapters', 
         await deliverKnowledge(runtime.repository, runtime.transport, scope, task.id, ran.id, 'duplicate-delivery-worker');
         assert.equal(sent.filter(item => item.recipient === event.to).length, outgoing.length);
       }
+      if (coordinated) {
+        const receipts=JSON.parse(pg.sql(`SELECT jsonb_agg(jsonb_build_array(request_sha,maximum_nano_usd,actual_nano_usd)
+          ORDER BY created_at) FROM ai_money.reservations WHERE request_key=${pgText(event.key)};`));
+        assert.deepEqual(dispatches.map(x=>x.name),['odinlink_semantic_routing_v4_mixed_indexed_v1',
+          ...(options.modelRefused?[]:['odinlink_reference_answer_i1','odinlink_reference_verification_i1'])]);
+        assert.ok(dispatches[0].timeout>6500 && dispatches[0].timeout<=10000);
+        assert.deepEqual(receipts,dispatches.map(({sha,bytes},i)=>[sha,(bytes+2048)*2500+(i?8192:2048)*10000,
+          uncertain && i===2 ? null : 8_000_000]));
+        assert.ok(Date.now()<task.expiresAt);
+        if (delayed) console.info('i1-control',JSON.stringify({attached:attached-task.acceptedAt,queue:started-attached,
+          worker:finalized-started,delivery:Date.now()-finalized,dispatches:dispatches.map(({bytes,timeout,delay})=>[bytes,timeout,delay]),
+          holds:receipts.map((r:number[])=>r[1])}));
+        if (uncertain) {
+          assert.deepEqual(stages(event.key),['routing:settled','extraction:settled','verification:unknown:no_receipt']);
+          return;
+        }
+      }
       assert.deepEqual(stages(event.key), baseline || options.modelRefused ? ['routing:settled'] :
         ['routing:settled', 'extraction:settled', 'verification:settled']);
     }
     try {
       assert.equal(baseSources.length, 1);
       const english = mixedCases[0];
+      if (!baseline) await mixedTest.test('coordinated indexed i1 durable publication and recovery',async()=>{
+        const historical:MixedCase=[english[0],english[1],'hi,'+english[2],english[3],english[4],english[5],english[6],english[7]];
+        const previous=controls.map(key=>process.env[key]);
+        coordinated=true;
+        try {
+          delayed=true;
+          await runMixed('telegram',historical,{duplicate:true});
+          delayed=false;
+          await runMixed('whatsapp',historical);
+          await runMixed('whatsapp',historical,{beforeDeliver:()=>{delete process.env.ODINLINK_META_OWNER_CANARY_CONVERSATIONS;},outcome:null});
+          await runMixed('telegram',historical,{beforeDeliver:()=>{acknowledgement='lost';},outcome:'AMBIGUOUS',duplicate:true});
+          acknowledgement='accepted';
+          for (const row of mixedCases.slice(1)) await runMixed('telegram',row);
+          unsafeCandidate=true;
+          for (const row of mixedCases) await runMixed('telegram',row,{noFacts:true});
+          unsafeCandidate=false;
+          for (const restart of ['claim','checkpoint','attempt','verified','unpersisted'] as const)
+            await runMixed('telegram',historical,{restart,modelRefused:restart==='attempt',noFacts:restart==='unpersisted'});
+          await runMixed('telegram',historical,{tamper:true});
+          for (const change of [{price:301},{durationMinutes:61}]) {
+            await runMixed('telegram',historical,{beforeDeliver:()=>setServices([{...mixedService,...change},secondService]),safeReplacement:true});
+            setServices(catalogNow);
+          }
+          for (const replacement of [null,source,{...source,id:randomUUID()},{...source,content:alternativeEntrance}]) {
+            await runMixed('telegram',historical,{beforeDeliver:()=>{remove(source);if(replacement)putSource(replacement);},safeReplacement:true});
+            if(replacement) remove(replacement);
+            putSource(source);
+          }
+          await runMixed('telegram',historical,{beforeDeliver:()=>{revoked.add(tenant+':telegram');},outcome:null});
+          revoked.clear();
+          remove(source);putSource(withoutEntrance);missingDocument=true;
+          await runMixed('telegram',historical);
+          remove(withoutEntrance);putSource(source);missingDocument=false;
+          uncertain=true;
+          await runMixed('telegram',historical,{noFacts:true,duplicate:true});
+        } finally {
+          coordinated=delayed=uncertain=unsafeCandidate=false;
+          acknowledgement='accepted';
+          controls.forEach((key,i)=>{if(previous[i]===undefined)delete process.env[key];else process.env[key]=previous[i];});
+        }
+      });
       for (const channel of channels) {
         await runMixed(channel, english, { duplicate: true });
         if (baseline) continue;

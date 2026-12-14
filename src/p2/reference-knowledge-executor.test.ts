@@ -580,6 +580,14 @@ test('adaptive extraction through the durable executor protects verification and
   assert.ok(intermediate.diagnostics.some(e => e.phase === 'adaptive_allocation' && e.remainingMs === 46_000));
   assert.ok(intermediate.diagnostics.some(e => e.phase === 'sources_listed' && e.durationMs === 1_000));
 
+  // The maximum mixed window plus completion and the initial attachment/queue/preparation estimate.
+  const mixed = await run({ adaptive: true, routing: 11_500, queue: 4_500, sources: 1_000, answer: 19_900 });
+  successful(mixed);
+  assert.deepEqual(mixed.dispatches.map(d => d.timeoutMs), [20_000, 20_000]);
+  const delayedAttachment = await run({ routing: 11_500, queue: 20_500, sources: 1_001, answer: 1_000 });
+  assert.deepEqual(delayedAttachment.result, { admitted: false, refusal: 'INSUFFICIENT_TIME' });
+  assert.deepEqual(delayedAttachment.money, []);
+
   const tight = await run({ adaptive: true, routing: 6_000, queue: 11_000, answer: 22_000 });
   unavailable(tight);
   assert.equal(tight.dispatches[0].timeoutMs, 20_000, '43 s left does not grant an extension');
