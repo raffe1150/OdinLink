@@ -43,6 +43,8 @@ export type ReferenceEngineConfig = Readonly<{ mode: ReferenceEngineMode; tenant
    * a task's tenant is selected only if the live money authority covers it AND the task's message is canonical (selection below). */
   dynamic?: true;
   adaptiveOwnerConversation?: string;
+  sharedBudgetOwnerConversation?: string;
+  waitingOwnerConversation?: string;
 }>;
 const OFF: ReferenceEngineConfig = Object.freeze({ mode: 'off', tenants: new Set<number>(), ownerConversations: new Set<string>() });
 /** Must equal BRAIN_V2_TENANT_AUTHORITY (src/ai/understanding/routing/runtime.ts); duplicated to keep this adapter's import surface. */
@@ -59,7 +61,11 @@ export function referenceEngineConfig(env: Readonly<Record<string, string | unde
   const mode = env.ODINLINK_KNOWLEDGE_REFERENCE_ENGINE;
   if (mode !== 'owner' && mode !== 'active') return OFF;
   const adaptiveScope = env.ODINLINK_KNOWLEDGE_REFERENCE_ADAPTIVE_OWNER_CONVERSATION?.trim() ?? '';
-  const adaptive = DURABLE_OWNER_SCOPE.test(adaptiveScope) ? { adaptiveOwnerConversation: adaptiveScope } : {};
+  const sharedScope = env.ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION?.trim() ?? '';
+  const waitingScope = env.ODINLINK_KNOWLEDGE_REFERENCE_WAITING_OWNER_CONVERSATION?.trim() ?? '';
+  const adaptive = { ...(DURABLE_OWNER_SCOPE.test(adaptiveScope) ? { adaptiveOwnerConversation: adaptiveScope } : {}),
+    ...(DURABLE_OWNER_SCOPE.test(sharedScope) ? { sharedBudgetOwnerConversation: sharedScope } : {}),
+    ...(DURABLE_OWNER_SCOPE.test(waitingScope) ? { waitingOwnerConversation: waitingScope } : {}) };
   const tenantText = (env.ODINLINK_KNOWLEDGE_REFERENCE_TENANTS ?? '').trim();
   const authority = env.ODINLINK_BRAIN_V2_TENANT_AUTHORITY;
   // Multi-tenant ACTIVE: no list at all, the explicit authority, and no owner allowlist. A list together with the authority is ambiguous
@@ -100,6 +106,44 @@ export function referenceAdaptiveExtractionSelected(task: KnowledgeTask, config:
   return config.adaptiveOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
     task.publicationV2 === true && task.expiresAt - task.acceptedAt === 75_000 &&
     canonicalMessageSpendActive(businessId, task.acceptedAt);
+}
+
+/** Phase 7A canary: the shared answer/verifier budget for ONE exact owner conversation
+ * (ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION=<businessId>:<channel>:<durableConversationUuid>). Default OFF. */
+export function referenceSharedBudgetSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
+  const { businessId, channel, conversationId } = task.scope;
+  return config.sharedBudgetOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
+    task.publicationV2 === true && task.expiresAt - task.acceptedAt === 75_000 &&
+    canonicalMessageSpendActive(businessId, task.acceptedAt);
+}
+
+/** Phase 7A.1 canary: the acceptance-anchored waiting acknowledgement for ONE exact owner conversation
+ * (ODINLINK_KNOWLEDGE_REFERENCE_WAITING_OWNER_CONVERSATION=<businessId>:<channel>:<durableConversationUuid>). Default OFF. Selects both
+ * Reference progress reporting and the native runtime's anchored waiting handle; channel-independent. */
+export function referenceWaitingSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
+  const { businessId, channel, conversationId } = task.scope;
+  return config.waitingOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
+    task.publicationV2 === true && task.expiresAt - task.acceptedAt === 75_000 &&
+    canonicalMessageSpendActive(businessId, task.acceptedAt);
+}
+
+/** Phase 7A shared provider budget. Both calls draw on one pool: the real time left before the worker's compute deadline, minus a
+ * publication reserve (post-verifier currency, generation and inventory re-reads, measured 3.5 s on the control turn) and a margin.
+ * The answer may use up to answerCapMs but must leave verifierReserveMs (≥ the verifier floor; the control verifier stage took
+ * 14.07 s) for verification. The verifier is sized from what is actually left when it starts. Caps are hard, floors refuse
+ * dispatch, and the compute deadline itself is unchanged (no global timeout grows). */
+export const REFERENCE_SHARED_BUDGET = Object.freeze({
+  answerCapMs: 25_000, verifierCapMs: 20_000, answerFloorMs: 12_000, verifierFloorMs: 12_000,
+  verifierReserveMs: 14_000, publicationReserveMs: 4_000, marginMs: 1_500,
+  /** A before_attempt check may rely on an ownership confirmation at most this old (before_dispatch always re-checks). */
+  ownershipReuseMs: 1_000,
+});
+export function referenceSharedStageBudgetMs(role: 'answer' | 'verifier', remainingMs: number): number | null {
+  const b = REFERENCE_SHARED_BUDGET;
+  if (!Number.isFinite(remainingMs)) return null;
+  const pool = remainingMs - b.publicationReserveMs - b.marginMs;
+  const ms = role === 'answer' ? Math.min(b.answerCapMs, pool - b.verifierReserveMs - b.marginMs) : Math.min(b.verifierCapMs, pool);
+  return ms >= (role === 'answer' ? b.answerFloorMs : b.verifierFloorMs) ? Math.floor(ms) : null;
 }
 
 // ---------------------------------------------------------------- admission (Blockers B and D)
@@ -223,10 +267,18 @@ export function referenceTransportTimeout(deadlineAt: number | undefined, now: (
 export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner: MoneyOwner; transport: ReferenceTransport;
   reserveModelAttempt: () => Promise<void>;
   current?: () => Promise<boolean>; now?: () => number;
+  /** Response language code for content-free usage diagnostics only. */
+  language?: string;
+  /** Phase 7A canary: a before_attempt check may rely on an ownership confirmation at most this old. before_dispatch and
+   * after_settlement always re-check, so no paid dispatch and no result ever rests on a reused confirmation. */
+  reuseOwnershipWithinMs?: number;
   observe?: (event: Readonly<Record<string, string | number>>) => void }>): ReferenceProvider {
   const { task, owner } = input;
   const now = input.now ?? Date.now;
-  const run = async (request: ProviderRequest): Promise<ProviderResult> => {
+  const language = typeof input.language === 'string' && /^[a-z]{2}$/u.test(input.language) ? input.language : 'unknown';
+  let ownershipConfirmedAt: number | undefined;
+  type StageAccount = { started: number; checks: number; checksMs: number; reused: number; dispatchedAt?: number; providerMs?: number };
+  const runStage = async (request: ProviderRequest, account: StageAccount): Promise<ProviderResult> => {
     const { signal, deadlineAt } = request;
     if (deadlineAt === undefined) throw new Error('reference_stage_deadline');
     const observe = (phase: string, since: number, outcome: string) =>
@@ -239,9 +291,22 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
       const current = input.current;
       if (!current) return;
       const started = now();
+      // Only before_attempt may rely on a fresh confirmation (in practice the previous stage's after_settlement, with only local
+      // parsing in between). It guards spend hygiene, not authority: before_dispatch re-checks before any paid request.
+      const reuse = input.reuseOwnershipWithinMs;
+      if (check === 'before_attempt' && reuse !== undefined && reuse > 0 && ownershipConfirmedAt !== undefined &&
+          started - ownershipConfirmedAt >= 0 && started - ownershipConfirmedAt <= reuse) {
+        account.reused++;
+        input.observe?.({ stage: request.role, phase: 'ownership_check', check, durationMs: 0, outcome: 'reused' });
+        return;
+      }
+      ownershipConfirmedAt = undefined;
+      account.checks++;
       try {
         if (!await current()) throw new Error('reference_not_current');
+        ownershipConfirmedAt = now();
       } finally {
+        account.checksMs += now() - started;
         input.observe?.({ stage: request.role, phase: 'ownership_check', check, durationMs: now() - started });
       }
     };
@@ -304,11 +369,14 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     }
     let response: Readonly<{ status: number; json: any }>;
     started = now();
+    account.dispatchedAt = started;
     observe('dispatch', started, 'started');
     try {
       response = await input.transport(body, signal, projectId, deadlineAt);
+      account.providerMs = now() - started;
       observe('provider_completion', started, signal.aborted || now() >= deadlineAt ? 'returned_late' : 'received');
     } catch (error) {
+      account.providerMs = now() - started;
       observe('provider_completion', started, signal.aborted ? 'aborted'
         : error instanceof Error && error.name === 'APIConnectionTimeoutError' ? 'sdk_timeout' : 'failed');
       await retain(hold.id);
@@ -321,6 +389,11 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     const valid = response.status === 200 && typeof response.json?.id === 'string' && /^resp_[A-Za-z0-9_-]+$/u.test(response.json.id) &&
       Object.values(core).every(Number.isFinite) && core.inputTokens <= quote.inputTokenProxy && core.outputTokens <= quote.outputTokenLimit &&
       core.cachedTokens + core.cacheWriteTokens <= core.inputTokens && core.reasoningTokens <= core.outputTokens;
+    // Content-free usage diagnostics (numbers and a language code only; never text, ids or keys).
+    if (Object.values(core).every(Number.isFinite)) input.observe?.({ stage: request.role, phase: 'provider_usage', language,
+      inputTokens: core.inputTokens, cachedTokens: core.cachedTokens, cacheWriteTokens: core.cacheWriteTokens,
+      outputTokens: core.outputTokens, reasoningTokens: core.reasoningTokens, requestBytes: bytes(text),
+      responseStatus: response.json?.status === 'completed' ? 'completed' : 'incomplete' });
     if (!valid) { await retain(hold.id); throw new Error('reference_provider_failed'); }
     const usage: KnowledgeUsage = { model: 'gpt-6.1-sol', ownerId: owner.id, ratesVersion: KNOWLEDGE_SOL_RATES.version, requestSha256, ...core,
       estimatedNanoUsd: referenceReceiptNanoUsd(core), providerResponseId: response.json.id, ...(owner.providerProjectId ? { providerProjectId: owner.providerProjectId } : {}) };
@@ -343,6 +416,24 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     return { text: out, status: response.json.status === 'completed' ? 'completed' : 'incomplete', model: String(response.json.model ?? ''),
       usage: { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedTokens, cacheWriteTokens: usage.cacheWriteTokens,
         outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens }, requestSha256 };
+  };
+  // Per-stage accounting: provider time vs application overhead before and after the provider call (content-free).
+  const run = async (request: ProviderRequest): Promise<ProviderResult> => {
+    const account: StageAccount = { started: now(), checks: 0, checksMs: 0, reused: 0 };
+    let outcome = 'failed';
+    try {
+      const result = await runStage(request, account);
+      outcome = 'ok';
+      return result;
+    } finally {
+      try {
+        const end = now();
+        input.observe?.({ stage: request.role, phase: 'stage_accounting', outcome, language,
+          totalMs: end - account.started, ownershipChecks: account.checks, ownershipReused: account.reused, ownershipMs: account.checksMs,
+          preDispatchMs: (account.dispatchedAt ?? end) - account.started, providerMs: account.providerMs ?? 0,
+          postProviderMs: account.dispatchedAt === undefined || account.providerMs === undefined ? 0 : end - account.dispatchedAt - account.providerMs });
+      } catch { /* diagnostics never affect results */ }
+    }
   };
   return request => trackDurableProviderWork(metaOwnerCanarySpendActive()
     ? runMetaCanaryPaidStage(() => run(request)) : run(request));
@@ -376,6 +467,11 @@ export type ReferenceExecutorDeps = Readonly<{
   remainingMs: (task: KnowledgeTask) => number;
   now?: () => number;
   adaptiveExtraction?: (task: KnowledgeTask) => boolean;
+  /** Phase 7A shared answer/verifier budget (referenceSharedStageBudgetMs) for this task. Default OFF: exact owner conversation only. */
+  sharedBudget?: (task: KnowledgeTask) => boolean;
+  /** Phase 7A.1 owner-scoped waiting: report stage progress (and the extraction checkpoint the progress authority requires) for
+   * this task. Default OFF. Never awaited by a stage, never part of any model or verifier budget. */
+  progressReporting?: (task: KnowledgeTask) => boolean;
   /** True when the question (or its carried interpretation) belongs to a domain whose authority is the tenant's configured policy
    * (cancellation, configured catalog/prices, opening hours). Such tasks are never admitted: the existing engine answers them with the
    * configured policy as authoritative evidence, so an uploaded document cannot override it. */
@@ -516,7 +612,10 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     if (socialConduct) emit({ stage: 'preparation', phase: 'receptionist_conduct', protocol: 's1' });
     if (numberFree) emit({ stage: 'preparation', phase: 'number_free_restatement', protocol: 'q1' });
   }
-  const adaptive = deps.adaptiveExtraction?.(task) === true;
+  let shared = false;
+  try { shared = deps.sharedBudget?.(task) === true; } catch { shared = false; }
+  // The shared pool supersedes the older owner-only answer extension; never both.
+  const adaptive = !shared && deps.adaptiveExtraction?.(task) === true;
   let extractionExtended = false;
   let coverageRejection: MixedCoverageRejection | undefined;
   let typed: ConfiguredResult | null = null;
@@ -524,11 +623,33 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const attest = (execution:string, manifest:string, candidate:ConfiguredResult) =>
     sha(JSON.stringify(['candidate-i1',execution,manifest,envelopeDigest(candidate)]));
   let manifestId: string | undefined;
-  const result = await runReferenceAnswer({ businessId: task.scope.businessId, question: task.input.question, language: a.language!,
+  // Phase 7A.1: content-free stage progress for the acceptance-anchored waiting acknowledgement. The checkpoint is a monotone
+  // marker the progress authority requires; it authorizes no model work (recovery after any reserved attempt stays final-only,
+  // knowledge-runner priorAttempt). It runs beside execution and is never awaited before a stage or charged to its budget.
+  let reporting = false;
+  try { reporting = deps.progressReporting?.(task) === true; } catch { reporting = false; }
+  const report = (stage: 'extraction' | 'verification' | null) => {
+    if (!reporting) return;
+    try { context.progress?.(stage, []); } catch { /* waiting never affects Knowledge */ }
+  };
+  const checkpointing = reporting ? context.checkpoint('extraction').then(() => emit({ stage: 'progress', phase: 'checkpoint', outcome: 'recorded' }),
+    () => emit({ stage: 'progress', phase: 'checkpoint', outcome: 'refused' })) : undefined;
+  const observeTiming = (event: Readonly<Record<string, unknown>>) => {
+    emit(event);
+    if (event.phase === 'stage_prepared') report(event.stage === 'answer' ? 'extraction' : event.stage === 'verifier' ? 'verification' : null);
+  };
+  let result: Awaited<ReturnType<typeof runReferenceAnswer>>;
+  try {
+  result = await runReferenceAnswer({ businessId: task.scope.businessId, question: task.input.question, language: a.language!,
     history: task.input.history.map(h => ({ role: h.role, content: h.content })), sources: records,
     ...(task.input.interpretation ? { interpretation: task.input.interpretation } : {}) },
   { provider: moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
-      current: mixed ? async () => await current() && await mixedCurrent() : current, now, observe: emit }), revalidate, now, documentaryReliability: !mixed,
+      // Phase 7A canary only: the turn witness and the authority generation are independent reads; run them together (both must
+      // hold). Every other task keeps the existing sequential check.
+      current: mixed ? shared ? async () => { const [turn, generation] = await Promise.all([current(), mixedCurrent()]); return turn && generation; }
+        : async () => await current() && await mixedCurrent() : current,
+      now, observe: emit, language: a.language!,
+      ...(shared ? { reuseOwnershipWithinMs: REFERENCE_SHARED_BUDGET.ownershipReuseMs } : {}) }), revalidate, now, documentaryReliability: !mixed,
     ...(socialConduct ? { socialConduct: true } : {}),
     ...(numberFree ? { numberFreeRestatement: true } : {}),
     ...(mixed ? {mixedAuthority: { inventory:host, instructions: (host ? inventoryInstructions : MIXED_REFERENCE_INSTRUCTIONS) + selectionNote, scope: mixedScope!,
@@ -542,8 +663,16 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
           attestation = attest(host.executionId,manifestId,typed);
         }
       } }} : {}),
-    timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: emit, stageDeadline: (role, startedAt) => {
+    timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: observeTiming, stageDeadline: (role, startedAt) => {
       const remaining = deadlineAt - startedAt;
+      if (shared) {
+        // Phase 7A (owner-scoped canary): one bounded pool for both calls, computed from the real time left at each stage start.
+        const allowance = referenceSharedStageBudgetMs(role, remaining);
+        if (allowance === null) return null;
+        const cap = role === 'answer' ? REFERENCE_SHARED_BUDGET.answerCapMs : REFERENCE_SHARED_BUDGET.verifierCapMs;
+        emit({ stage: role, phase: 'shared_allocation', allowanceMs: allowance, remainingMs: remaining });
+        return { deadlineAt: startedAt + allowance, origin: allowance === cap ? 'stage_ceiling' : 'compute_headroom' };
+      }
       const baseline = referenceStageBudgetMs(role, remaining);
       const cap = role === 'answer' ? REFERENCE_ADMISSION.answerMs : REFERENCE_ADMISSION.verifierMs;
       // If unusually slow handoff work consumed the margin, never fund it by shortening verification.
@@ -560,6 +689,11 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       }
       return { deadlineAt: startedAt + baseline, origin: baseline === cap ? 'stage_ceiling' : 'compute_headroom' };
     } } });
+  } finally {
+    // Processing is over (published, refused or failed): no acknowledgement may start after this point.
+    report(null);
+    await checkpointing;
+  }
   emit({ stage: 'result', publication: result.publication, reasons: result.reasons.map(r => r.code), totalMs: result.metrics.totalMs });
   // Content-free outcome detail (first failing stage, positional reasons, obligation shapes, provider stage outcomes). Observability only.
   try { emit(referenceResultSummary(result)); } catch { /* diagnostics never affect results */ }

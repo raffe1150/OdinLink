@@ -2,7 +2,7 @@ import { configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } f
 import { knowledgeCycleTimeoutMs, knowledgeDatabaseRead, knowledgeOperation, knowledgeOperationSignal } from './knowledge-operation';
 import { durableTiming, emitDurableTiming, timeDurableWork } from './durable-knowledge-trace';
 import { preflightRejected } from './knowledge-preflight-diagnostic';
-import { SmartWaitingCoordinator, smartWaitingControls, type WaitingControls, type WaitingSchedule, type WaitingHandle } from './smart-waiting';
+import { ACCEPTED_TURN_WAITING_MS, SmartWaitingCoordinator, smartWaitingControls, type WaitingControls, type WaitingSchedule, type WaitingHandle } from './smart-waiting';
 import { NativeKnowledgeProgressAuthority } from './knowledge-progress-authority';
 import { randomUUID } from 'node:crypto';
 import { snapshot, type KnowledgeInput, type KnowledgeScope, type KnowledgeTask } from './knowledge-lifecycle';
@@ -92,6 +92,13 @@ export class NativeKnowledgeRuntime {
     brainV2Tenant?:(businessId:number)=>boolean;
     metaOwnerRollout?:()=>MetaRolloutConfiguration;
     waiting?:()=>WaitingControls;waitingSchedule?:WaitingSchedule;
+    /** Phase 7A canary: true selects the single-statement currency witness for this task. Absent, false or throwing → the
+     * existing resolve() + knowledgeTurnCurrent() path. Default OFF (owner conversation only, server-wired). */
+    singleReadOwnership?:(task:KnowledgeTask)=>boolean;
+    /** Phase 7A.1 canary: an acceptance-anchored waiting acknowledgement for this task, independent of ODINLINK_SMART_WAITING.
+     * waitingConfigured reports whether ANY such selection can be true (lets the progress authority serve it). Default OFF. */
+    waitingSelected?:(task:KnowledgeTask)=>boolean;
+    waitingConfigured?:()=>boolean;
     diagnostic?:(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>)=>unknown}) {
     const db=options.db;const fetcher=options.fetcher||fetch;
     this.bindings=new NativeKnowledgeBindings(db,options.secret,options.connections);
@@ -112,11 +119,16 @@ export class NativeKnowledgeRuntime {
         undefined,undefined,{allowLimitedWhatsAppReply:true})};
     const authority=options.sources?createKnowledgeAuthority(db,options.sources,provider):createDatabaseKnowledgeAuthority(db,provider);
     this.repository=new SupabaseOrderedKnowledgeRepository(db,s=>this.bindings.canonicalKey(s),authority,true);
-    const waitingControls=()=>{const c=(options.waiting||smartWaitingControls)();return {...c,enabled:c.enabled&&options.controls().processing&&options.controls().delivery&&!this.stopped};};
-    const progress=new NativeKnowledgeProgressAuthority({db,secret:options.secret,enabled:()=>waitingControls().enabled,
+    const waitingAllowed=()=>options.controls().processing&&options.controls().delivery&&!this.stopped;
+    const waitingControls=()=>{const c=(options.waiting||smartWaitingControls)();return {...c,enabled:c.enabled&&waitingAllowed()};};
+    const ownerWaitingConfigured=()=>{try{return options.waitingConfigured?.()===true;}catch{return false;}};
+    const ownerWaiting=(task:KnowledgeTask)=>{try{return options.waitingSelected?.(task)===true;}catch{return false;}};
+    const progress=new NativeKnowledgeProgressAuthority({db,secret:options.secret,enabled:()=>waitingControls().enabled||waitingAllowed()&&ownerWaitingConfigured(),
       connections:options.connections,fetcher});
     this.waiting=new SmartWaitingCoordinator({controls:waitingControls,authority:progress,schedule:options.waitingSchedule,
       send:(target,text,signal)=>sendNativeKnowledge(target.connection,target.recipient,text,signal,fetcher),diagnostic:event=>this.event(event)});
+    // Selection is fixed once per execution; any failure to decide keeps the existing path.
+    const singleRead=(task:KnowledgeTask)=>{try{return options.singleReadOwnership?.(task)===true;}catch{return false;}};
     this.runner=new KnowledgeRunner(this.repository,async(task,context)=>{
       if (!await ownerCurrent(task)) return null;
       const eligible = await timeDurableWork('execution_preflight', () => nativeProviderEligible(this.bindings, task, fetcher, context.signal, undefined,
@@ -125,9 +137,17 @@ export class NativeKnowledgeRuntime {
       durableTiming('execution_preflight_result', { eligible });
       if (!eligible) return null;
       let waiting:WaitingHandle={progress:()=>{},stop:()=>{}};
-      try{waiting=this.waiting.begin(task,context.signal);}catch{this.event({stage:'waiting_setup_failed',turnId:task.turnId,channel:task.scope.channel});}
+      try{waiting=ownerWaiting(task)
+        ? this.waiting.begin(task,context.signal,{anchorAt:task.acceptedAt,targetMs:ACCEPTED_TURN_WAITING_MS,enabled:()=>waitingAllowed()&&ownerWaitingConfigured()})
+        : this.waiting.begin(task,context.signal);}catch{this.event({stage:'waiting_setup_failed',turnId:task.turnId,channel:task.scope.channel});}
       try{return await options.execute(task,{...context,progress:(stage,labels)=>waiting.progress(stage,labels)},
-        async()=>Boolean(await this.bindings.resolve(task.scope)) && await knowledgeTurnCurrent(db,task,provider));}
+        singleRead(task)
+          // Phase 7A canary: one statement observes the signed binding, the conversation key, channel, account and sequence
+          // watermark and the live credential together: the same final gate every native send already passes (resolveDispatch).
+          // It replaces resolve() + knowledgeTurnCurrent() (five sequential reads, three of the same row, in separate snapshots)
+          // and is never weaker: several connected connections, an invalid binding or a superseded sequence read as not current.
+          ? async()=>Boolean(await this.bindings.resolveDispatch(task))
+          : async()=>Boolean(await this.bindings.resolve(task.scope)) && await knowledgeTurnCurrent(db,task,provider));}
       finally{try{waiting.stop();}catch{this.event({stage:'waiting_cancel_failed',turnId:task.turnId,channel:task.scope.channel});}}
     },
       `knowledge-${randomUUID()}`,2,event=>this.event(event));

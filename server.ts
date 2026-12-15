@@ -51,7 +51,7 @@ import { durableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace
 import { knowledgeEngineSelection, semanticAuthorityWiring } from './src/p2/knowledge-diagnostics';
 import { routingContractVersion } from './src/ai/understanding/routing/contract';
 import { captureVerified, type KnowledgeInput, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
-import { REFERENCE_ADMISSION, executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
+import { REFERENCE_ADMISSION, executeReferenceKnowledgeTask, referenceEngineConfig, referenceSharedBudgetSelected, referenceWaitingSelected, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
 import { brainV2ProductionWiring, CONVERSATION_TRANSPORT_TIMEOUT_MS } from './src/ai/brain-v2-production-wiring';
 import { assessGeneralReply, generalConversationBody, GENERAL_CLARIFICATION, supportedLanguage, SUPPORTED_LANGUAGES, type ConversationContextSource,
@@ -6320,6 +6320,11 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
   if (!supabase) throw new Error('knowledge_database_required');
   if (!hostedNativeKnowledge) hostedNativeKnowledge=new NativeKnowledgeRuntime({db:supabase,secret:process.env.P2_CONVERSATION_KEY_SECRET||'',controls:nativeAsyncControls,
     brainV2Tenant:brainV2DynamicTenant,metaOwnerRollout:metaRolloutConfiguration,
+    // Phase 7A canary (default OFF): the same exact owner conversation as the shared answer/verifier budget.
+    singleReadOwnership:task=>referenceSharedBudgetSelected(task,referenceEngineConfig()),
+    // Phase 7A.1 canary (default OFF): acceptance-anchored waiting for the exact owner conversation only.
+    waitingSelected:task=>referenceWaitingSelected(task,referenceEngineConfig()),
+    waitingConfigured:()=>referenceEngineConfig().waitingOwnerConversation!==undefined,
     diagnostic:event=>console.log('[AsyncKnowledge]',event),
     execute:async(task,context,current)=>{
       const execute = async () => {

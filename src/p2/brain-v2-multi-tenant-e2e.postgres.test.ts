@@ -11,6 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DisposableNativeKnowledgeDatabase } from '../../tests/helpers/disposable-native-knowledge-db';
 import { NativeKnowledgeRuntime, nativeAsyncControls } from './native-knowledge-runtime';
+import { approvedWaitingText } from './smart-waiting-presentation';
 import { deliverKnowledge } from './knowledge-runner';
 import { safeUnavailableKnowledge } from './knowledge-lifecycle';
 import { configureDurablePublicationScope } from './durable-publication-scope';
@@ -271,4 +272,75 @@ test('financial entitlement never replaces the channel lifecycle boundary: an en
     await assert.rejects(message(101, 'instagram', 30), /knowledge_native_binding_refused/u, 'durable binding refuses before routing or money');
     assert.deepEqual([reservations(101).length, sent.length, dispatches.length], [rows, sends, calls]);
   } finally { lifecycle.delete('101:instagram'); }
+});
+
+test('7A canary: only the owner-scoped task uses the single-read ownership witness; every other task keeps the existing reads', async () => {
+  let counting = false, reads = 0;
+  const db = pg.db as any;
+  const counted = new Proxy(db, { get: (target, key) => {
+    const value = target[key];
+    if (key === 'from' || key === 'rpc') return (...args: unknown[]) => { if (counting) reads++; return value.apply(target, args); };
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  const observed: { b: number; reads: number; current: boolean }[] = [];
+  const shared = runtime;
+  runtime = new NativeKnowledgeRuntime({ db: counted, secret: 'synthetic-binding-secret-0123456789abcdef', controls: () => nativeAsyncControls(ASYNC as any),
+    connections: async (b, c) => connection(b, c) as any, sources: sources as any, fetcher: fetchMock, brainV2Tenant,
+    waiting: () => ({ enabled: false }) as any, singleReadOwnership: task => task.scope.businessId === 101,
+    execute: async (task, _context, current) => {
+      counting = true; reads = 0;
+      try { observed.push({ b: task.scope.businessId, current: await current(), reads }); } finally { counting = false; }
+      return null;
+    } });
+  try {
+    await message(101, 'telegram', 40);
+    await message(202, 'telegram', 41);
+  } finally { runtime = shared; }
+  // Injected connections: the witness reads the conversation row once (canary) versus three times (existing path).
+  assert.deepEqual(observed, [{ b: 101, current: true, reads: 1 }, { b: 202, current: true, reads: 3 }]);
+});
+
+test('7A.1 owner-scoped waiting on every native channel: one localized acknowledgement while processing, then the verified answer; PostgreSQL refuses late and duplicate progress', async () => {
+  // The reviewed, unapplied progress-safety draft (the exact migration proposal) installed on top of durable publication v2.
+  pg.sql("SET odin.approved_knowledge_progress_safety_v1='yes';\n" + readFileSync('docs/designs/knowledge-progress-safety-v1/progress-safety-v1.sql.draft', 'utf8'));
+  const shared = runtime; const waitingRuns: string[] = [];
+  runtime = new NativeKnowledgeRuntime({ db: pg.db as any, secret: 'synthetic-binding-secret-0123456789abcdef', controls: () => nativeAsyncControls(ASYNC as any),
+    connections: async (b, c) => connection(b, c) as any, sources: sources as any, fetcher: fetchMock, brainV2Tenant,
+    // Global ODINLINK_SMART_WAITING stays OFF: only the owner-selected tenant 101 gets the anchored acknowledgement.
+    waiting: () => ({ enabled: false, delayMs: 5000 }), waitingSelected: task => task.scope.businessId === 101, waitingConfigured: () => true,
+    // The 15 s anchor is asserted in unit tests; here the anchored timer fires as soon as it is armed (as for a turn already past 15 s).
+    waitingSchedule: run => { waitingRuns.push('armed'); run(); return () => {}; },
+    execute: async (task, context, current) => {
+      if (wiring.referenceBinding && referenceEngineSelected(task, refConfig, b => !!wiring.referenceBinding!.owner(b))) {
+        const r = await executeReferenceKnowledgeTask(task, context, current, { ...wiring.referenceBinding, listSources: b => sources.list(b),
+          progressReporting: t => t.scope.businessId === 101, diagnostic: e => diagnostics.push(e) });
+        if (r.admitted) return r.result;
+      }
+      return null;
+    } });
+  try {
+    for (const [n, channel] of CHANNELS.entries()) {
+      const before = sent.length; const r = await message(101, channel, 50 + n);
+      if (r.duplicate) throw new Error('unexpected duplicate');
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const mine = sent.slice(before);
+      assert.equal(mine.length, 2, `${channel}: one acknowledgement + one final ` + JSON.stringify(mine));
+      assert.equal(approvedWaitingText('sv', mine[0].text), true, `${channel}: Swedish, reviewed, fact-free acknowledgement first`);
+      assert.deepEqual(mine.map(m => m.to), [recipient(101, channel, 50 + n), recipient(101, channel, 50 + n)], 'only the authenticated recipient');
+      assert.equal(mine[1].text, TEXT, `${channel}: the independently verified answer is unchanged`);
+      assert.equal(r.task.state, 'FINALIZED');
+      const progress = JSON.parse(pg.sql(`SET ROLE service_role; SELECT coalesce(jsonb_agg(jsonb_build_object('state',knowledge_state,'attempts',attempt_count)),'[]') FROM public.odin_outbox WHERE knowledge_task_id='${r.task.id}' AND knowledge_kind='progress';`).trim().split('\n').at(-1)!);
+      assert.deepEqual(progress, [{ state: 'SENT', attempts: 1 }], `${channel}: exactly one durable progress row`);
+      // Final-response race at the database: once the task is finalized, no progress claim can ever be granted again.
+      const late = await (pg.db as any).rpc('odin_claim_knowledge_progress_v1', { p_business: 101, p_conversation: r.task.scope.conversationId, p_task: r.task.id,
+        p_channel: channel, p_account: r.task.scope.providerAccount, p_key: 'any', p_owner: 'late-worker', p_task_fence: r.task.fence, p_text: mine[0].text,
+        p_receipt: { purpose: 'knowledge-progress-v1' }, p_lease_ms: 3000 });
+      assert.equal(late.data, null, `${channel}: late claim refused`);
+    }
+    // A non-selected tenant on the same runtime: no acknowledgement at all.
+    const before = sent.length; const other = await message(202, 'telegram', 60);
+    if (other.duplicate) throw new Error('unexpected duplicate');
+    assert.deepEqual(sent.slice(before).map(m => m.text), [TEXT]);
+  } finally { runtime = shared; }
+  assert.ok(waitingRuns.length >= 4);
 });

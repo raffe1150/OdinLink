@@ -5,7 +5,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask } from './knowledge-lifecycle';
 import { admit, documentComplete, executeReferenceKnowledgeTask, moneyBoundProvider, referenceEngineConfig, referenceEngineSelected, referenceReceiptNanoUsd,
-  referenceStageBudgetMs, toVerifiedKnowledge, REFERENCE_ADMISSION, type ReferenceTransport } from './reference-knowledge-executor';
+  referenceSharedBudgetSelected, referenceSharedStageBudgetMs, referenceStageBudgetMs, toVerifiedKnowledge, REFERENCE_ADMISSION, REFERENCE_SHARED_BUDGET,
+  type ReferenceTransport } from './reference-knowledge-executor';
+import { canonicalMessageSpendPolicy, configureCanonicalMessageSpend } from '../ai/knowledge-model-policy';
 import { knowledgeExecutionDeadline } from './knowledge-operation';
 import { pinCorpus } from '../experimental/knowledge-reference/corpus';
 import { loadFixtureSources } from '../experimental/knowledge-reference/eval/dataset';
@@ -823,4 +825,188 @@ test('documentary conflicts cannot turn into verified absence or suppress an unr
   assert.equal(result.result?.protocol, 'evidence-first-partial-v1');
   assert.ok(result.result?.text.startsWith(`${entrance}\n\n`));
   assert.ok(!result.result?.text.includes(arrival), 'the shared conflicting passage cannot supply another published claim');
+});
+
+// ---------------- Phase 7A: shared answer/verifier budget, ownership reuse, content-free diagnostics ----------------
+test('7A shared budget: hard caps, verifier reserve and floors, publication reserve; never more than the time left', () => {
+  const b = REFERENCE_SHARED_BUDGET;
+  const cases: [number, number | null, number | null][] = [
+    // remaining at stage start → answer allowance, verifier allowance
+    [60_000, 25_000, 20_000], [42_000, 21_000, 20_000], [40_000, 19_000, 20_000], [33_000, 12_000, 20_000], [32_999, null, 20_000],
+    [21_500, null, 16_000], [17_500, null, 12_000], [17_499, null, null], [0, null, null], [NaN, null, null],
+  ];
+  for (const [remaining, answer, verifier] of cases) {
+    assert.equal(referenceSharedStageBudgetMs('answer', remaining), answer, `answer @${remaining}`);
+    assert.equal(referenceSharedStageBudgetMs('verifier', remaining), verifier, `verifier @${remaining}`);
+    for (const ms of [answer, verifier]) if (ms !== null) assert.ok(ms <= remaining - b.publicationReserveMs - b.marginMs);
+    if (answer !== null) assert.ok(remaining - answer - b.publicationReserveMs - b.marginMs >= b.verifierReserveMs + b.marginMs,
+      'the answer never consumes the verifier reserve');
+  }
+  assert.ok(b.verifierReserveMs >= b.verifierFloorMs && b.answerCapMs === REFERENCE_ADMISSION.adaptiveAnswerMs && b.verifierCapMs === REFERENCE_ADMISSION.verifierMs);
+});
+
+test('7A shared budget is default OFF and selected only for the exact owner conversation of a canonical 75 s publication-v2 task', () => {
+  const base = { ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: '3',
+    ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: '3:telegram:0f8fad5b-d9cb-469f-a165-70867728950e' };
+  const scope = '3:telegram:0f8fad5b-d9cb-469f-a165-70867728950e';
+  const previous = canonicalMessageSpendPolicy();
+  configureCanonicalMessageSpend(3);
+  try {
+    const t = { ...task(), publicationV2: true } as KnowledgeTask;
+    assert.equal(referenceSharedBudgetSelected(t, referenceEngineConfig(base)), false, 'absent flag → OFF');
+    for (const bad of ['3:telegram:not-a-uuid', '3:sms:0f8fad5b-d9cb-469f-a165-70867728950e', '*', ' '])
+      assert.equal(referenceSharedBudgetSelected(t, referenceEngineConfig({ ...base, ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION: bad })), false, bad);
+    const on = referenceEngineConfig({ ...base, ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION: scope });
+    assert.equal(referenceSharedBudgetSelected(t, on), true);
+    assert.equal(referenceSharedBudgetSelected({ ...t, scope: { ...t.scope, conversationId: '9b2f6c1e-4d3a-4e8b-9c7d-1a2b3c4d5e6f' } }, on), false);
+    assert.equal(referenceSharedBudgetSelected({ ...t, publicationV2: false } as KnowledgeTask, on), false);
+    assert.equal(referenceSharedBudgetSelected({ ...t, expiresAt: 60_000 }, on), false);
+    assert.equal(referenceEngineConfig({ ...base, ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'off', ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION: scope })
+      .sharedBudgetOwnerConversation, undefined, 'never without the engine');
+  } finally { configureCanonicalMessageSpend(previous); }
+});
+
+/** A late turn (the 2026-12-15 production shape): the answer stage starts with 42 s left before the 60 s compute deadline. */
+async function lateTurn(opts: { shared: boolean; answer: number; verifier?: number; handoff?: number; start?: number }) {
+  let now = opts.start ?? 18_000;
+  const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now });
+  const dispatches: { role: string; timeoutMs: number }[] = [];
+  const diagnostics: Readonly<Record<string, unknown>>[] = [];
+  let currentCalls = 0;
+  const result = await executeReferenceKnowledgeTask(task(), { ...h.ctx(), deadlineAt: 60_000 } as any,
+    async () => { currentCalls++; now += 150; return true; }, {
+      ...h.deps, ...(opts.shared ? { sharedBudget: () => true } : {}),
+      diagnostic: event => { diagnostics.push(event); if (event.phase === 'manifest_prepared') now += opts.handoff ?? 0; },
+      transport: async (body, signal, project, deadlineAt) => {
+        const role = dispatches.length ? 'verifier' : 'answer';
+        dispatches.push({ role, timeoutMs: deadlineAt - now });
+        const duration = role === 'answer' ? opts.answer : opts.verifier ?? 8_500;
+        if (now + duration >= deadlineAt) { now = deadlineAt; throw new Error('Simulated deadline before receipt'); }
+        now += duration;
+        return h.deps.transport(body, signal, project, deadlineAt);
+      },
+    });
+  return { result, dispatches, diagnostics, currentCalls, money: h.log, end: now };
+}
+
+test('7A late turn: a 20.2 s answer fails the fixed 20 s ceiling but completes, independently verified, under the shared pool', async () => {
+  const fixed = await lateTurn({ shared: false, answer: 20_200 });
+  assert.deepEqual(fixed.result, { admitted: true, result: null });
+  assert.deepEqual(fixed.dispatches.map(d => d.role), ['answer'], 'no verifier, nothing published');
+  const shared = await lateTurn({ shared: true, answer: 20_200 });
+  assert.ok(shared.result.admitted && shared.result.result, 'published');
+  assert.equal(shared.result.result!.independentlyVerified, true);
+  assert.deepEqual(shared.dispatches.map(d => d.role), ['answer', 'verifier'], 'the verifier always runs before publication');
+  assert.ok(shared.dispatches[0].timeoutMs > 20_000 && shared.dispatches[0].timeoutMs <= REFERENCE_SHARED_BUDGET.answerCapMs);
+  assert.ok(shared.dispatches[1].timeoutMs >= REFERENCE_SHARED_BUDGET.verifierFloorMs - 1_000, 'verifier keeps its reserve');
+  assert.ok(shared.end <= 60_000 - REFERENCE_SHARED_BUDGET.marginMs, 'publication finished inside the compute deadline');
+  const allocations = shared.diagnostics.filter(e => e.phase === 'shared_allocation');
+  assert.deepEqual(allocations.map(e => e.stage), ['answer', 'verifier']);
+  assert.ok(!shared.diagnostics.some(e => e.phase === 'adaptive_allocation'), 'the shared pool supersedes the owner-only extension');
+});
+
+test('7A shared pool refuses a stage below its floor before any attempt, hold or dispatch; a too-slow answer is retained, never verified or published', async () => {
+  const tooLate = await lateTurn({ shared: true, answer: 5_000, start: 30_000 });
+  assert.deepEqual(tooLate.result, { admitted: true, result: null });
+  assert.deepEqual(tooLate.dispatches, []);
+  assert.ok(!tooLate.money.some(e => e === 'attempt' || e.startsWith('reserve')), 'no attempt or hold');
+  const slow = await lateTurn({ shared: true, answer: 30_000 });
+  assert.deepEqual(slow.result, { admitted: true, result: null });
+  assert.deepEqual(slow.dispatches.map(d => d.role), ['answer']);
+  assert.deepEqual(slow.money, ['attempt', 'reserve:extraction', 'retain:h-extraction']);
+});
+
+test('7A ownership: verifier before_attempt reuses only a confirmation ≤ 1 s old; before_dispatch and after_settlement always re-check', async () => {
+  const checks = (r: Awaited<ReturnType<typeof lateTurn>>) => r.diagnostics.filter(e => e.phase === 'ownership_check')
+    .map(e => `${e.stage}:${e.check}${e.outcome === 'reused' ? ':reused' : ''}`);
+  const fixed = await lateTurn({ shared: false, answer: 5_000 });
+  const shared = await lateTurn({ shared: true, answer: 5_000 });
+  assert.ok(fixed.result.admitted && fixed.result.result && shared.result.admitted && shared.result.result);
+  assert.deepEqual(checks(shared), ['answer:before_attempt', 'answer:before_dispatch', 'answer:after_settlement',
+    'verifier:before_attempt:reused', 'verifier:before_dispatch', 'verifier:after_settlement']);
+  assert.ok(checks(fixed).every(c => !c.endsWith(':reused')));
+  assert.equal(fixed.currentCalls - shared.currentCalls, 1, 'exactly one witness read saved');
+  const stale = await lateTurn({ shared: true, answer: 5_000, handoff: 1_500 });
+  assert.ok(checks(stale).every(c => !c.endsWith(':reused')), 'an older confirmation is never reused');
+  const lost = harness({ answer: COMPLETE, verifier: approve(true) });
+  let calls = 0;
+  // after_settlement of the answer reports the turn lost: the verifier never reuses anything and nothing is published.
+  const r = await executeReferenceKnowledgeTask(task(), lost.ctx() as any, async () => ++calls < 4, { ...lost.deps, sharedBudget: () => true });
+  assert.deepEqual(r, { admitted: true, result: null });
+  assert.equal(lost.log.filter(e => e === 'dispatch').length, 1);
+});
+
+test('7A diagnostics: token usage (with reasoning tokens) and stage accounting are numbers and codes only', async () => {
+  const r = await lateTurn({ shared: true, answer: 5_000 });
+  const usage = r.diagnostics.filter(e => e.phase === 'provider_usage');
+  assert.deepEqual(usage.map(e => e.stage), ['answer', 'verifier']);
+  for (const e of usage) {
+    assert.deepEqual(Object.keys(e).sort(), ['cacheWriteTokens', 'cachedTokens', 'inputTokens', 'language', 'outputTokens', 'phase',
+      'reasoningTokens', 'requestBytes', 'responseStatus', 'stage', 'turnId'].sort());
+    assert.equal(e.language, 'sv'); assert.equal(e.outputTokens, 200); assert.equal(e.reasoningTokens, 0);
+  }
+  const accounts = r.diagnostics.filter(e => e.phase === 'stage_accounting');
+  assert.deepEqual(accounts.map(e => [e.stage, e.outcome]), [['answer', 'ok'], ['verifier', 'ok']]);
+  for (const e of accounts) {
+    assert.ok(Object.entries(e).every(([k, v]) => k === 'turnId' || typeof v === 'number' || /^[a-z_]{1,24}$/u.test(String(v))), JSON.stringify(e));
+    assert.equal(e.totalMs, (e.preDispatchMs as number) + (e.providerMs as number) + (e.postProviderMs as number));
+  }
+  assert.equal(accounts[0].providerMs, 5_000);
+  assert.equal(accounts[1].ownershipReused, 1);
+  const failed = await lateTurn({ shared: false, answer: 30_000 });
+  assert.deepEqual(failed.diagnostics.filter(e => e.phase === 'stage_accounting').map(e => [e.stage, e.outcome]), [['answer', 'failed']]);
+  assert.ok(!failed.diagnostics.some(e => e.phase === 'provider_usage'), 'no receipt → no usage claimed');
+});
+
+// ---------------- Phase 7A.1: Reference stage progress for the owner-scoped waiting acknowledgement ----------------
+async function progressTurn(opts: { reporting: boolean; checkpoint?: 'held' | 'refused' }) {
+  let now = 18_000;
+  const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now });
+  const progress: (string | null)[] = []; const checkpoints: string[] = []; const dispatches: { role: string; timeoutMs: number; checkpointPending: boolean }[] = [];
+  let release!: () => void; let pending = false;
+  const held = new Promise<void>(r => { release = () => { pending = false; r(); }; });
+  const result = await executeReferenceKnowledgeTask(task(), { ...h.ctx(), deadlineAt: 60_000,
+    progress: (stage: 'extraction' | 'verification' | null) => { progress.push(stage); },
+    checkpoint: async (stage: string) => { checkpoints.push(stage);
+      if (opts.checkpoint === 'refused') throw new Error('knowledge_checkpoint_rejected');
+      if (opts.checkpoint === 'held') { pending = true; await held; } } } as any,
+    async () => true, { ...h.deps, ...(opts.reporting ? { progressReporting: () => true } : {}),
+      transport: async (body, signal, project, deadlineAt) => {
+        const role = dispatches.length ? 'verifier' : 'answer';
+        dispatches.push({ role, timeoutMs: deadlineAt - now, checkpointPending: pending });
+        now += 4_000;
+        if (role === 'verifier') release();
+        return h.deps.transport(body, signal, project, deadlineAt);
+      } });
+  return { result, progress, checkpoints, dispatches };
+}
+
+test('7A.1 Reference reports extraction → verification → done, owner-scoped; never otherwise', async () => {
+  const on = await progressTurn({ reporting: true });
+  assert.ok(on.result.admitted && on.result.result?.independentlyVerified);
+  assert.deepEqual(on.progress, ['extraction', 'verification', null]);
+  assert.deepEqual(on.checkpoints, ['extraction'], 'one monotone checkpoint for the progress authority');
+  const off = await progressTurn({ reporting: false });
+  assert.deepEqual([off.progress, off.checkpoints], [[], []], 'default OFF: unchanged behaviour');
+  assert.deepEqual(on.dispatches.map(d => d.timeoutMs), off.dispatches.map(d => d.timeoutMs), 'identical answer and verifier budgets');
+});
+
+test('7A.1 progress never blocks or consumes the Answerer or Verifier budget, and a refused checkpoint never alters the verified answer', async () => {
+  const held = await progressTurn({ reporting: true, checkpoint: 'held' });
+  assert.ok(held.result.admitted && held.result.result?.independentlyVerified);
+  assert.deepEqual(held.dispatches.map(d => d.checkpointPending), [true, true], 'both calls dispatched while the checkpoint was still pending');
+  const baseline = await progressTurn({ reporting: false });
+  assert.deepEqual(held.dispatches.map(d => d.timeoutMs), baseline.dispatches.map(d => d.timeoutMs));
+  const refused = await progressTurn({ reporting: true, checkpoint: 'refused' });
+  assert.deepEqual(refused.result, baseline.result, 'same verified result (the runner itself aborts on a lost lease)');
+  assert.deepEqual(refused.progress, ['extraction', 'verification', null]);
+});
+
+test('7A.1 progress ends before publication even when the answer fails; no acknowledgement can start afterwards', async () => {
+  let now = 18_000; const progress: (string | null)[] = [];
+  const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now, transportThrows: true });
+  const r = await executeReferenceKnowledgeTask(task(), { ...h.ctx(), deadlineAt: 60_000, progress: (s: any) => { progress.push(s); } } as any,
+    async () => true, { ...h.deps, progressReporting: () => true });
+  assert.deepEqual(r, { admitted: true, result: null });
+  assert.deepEqual(progress, ['extraction', null]);
 });

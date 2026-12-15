@@ -252,3 +252,29 @@ test('lease: after an uncertain renewal, a competing claim fences the old worker
   const task = (await r.f.repo.get(r.f.scope, a.task!.id))!;
   assert.equal(task.fence, 2); assert.equal(task.lease?.owner, 'new'); assert.equal(task.modelAttempts, 0);
 });
+
+test('7A.1 recovery: a progress checkpoint never authorizes repeated paid model execution', async () => {
+  for (const modelAttempts of [1, 0]) {
+    const f = fixture('telegram');
+    const task = (await f.repo.accept(f.scope, `progress-${modelAttempts}`, { ...input, language: 'sv' })).task!;
+    // A first worker reached the progress checkpoint (and, in the first case, reserved a paid attempt), then died.
+    f.db.rows.tasks.set(task.id, { ...f.db.rows.tasks.get(task.id)!, publicationV2: true, state: 'RUNNING', fence: 1, runAttempts: 1,
+      lease: { owner: 'dead-worker', fence: 1, until: Date.now() - 1 }, modelAttempts, checkpoint: 'extraction' } as any);
+    let executed = 0, checkpointWrites = 0;
+    const repo = f.repo as any; const checkpoint = repo.checkpoint.bind(repo);
+    repo.checkpoint = (...args: unknown[]) => { checkpointWrites++; return checkpoint(...args); };
+    const delivery = await new KnowledgeRunner(f.repo, async (_task, ctx) => {
+      executed++; await ctx.checkpoint('extraction'); await ctx.reserveModelAttempt(); return result;
+    }, 'recovering-worker').run(f.scope, task.id);
+    const after = (await f.repo.get(f.scope, task.id))!;
+    if (modelAttempts) {
+      assert.equal(executed, 0, 'final-only: the checkpoint does not re-open model execution');
+      assert.equal(delivery?.text, safeUnavailableKnowledge('sv').text);
+      assert.equal(after.modelAttempts, 1);
+    } else {
+      assert.equal(executed, 1, 'no paid attempt was reserved yet: the turn may run, under the database attempt bound');
+      assert.equal(checkpointWrites, 0, 'the recovered checkpoint is not rewritten');
+      assert.equal(after.modelAttempts, 1);
+    }
+  }
+});

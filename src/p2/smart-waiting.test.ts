@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SmartWaitingCoordinator,smartWaitingControls } from './smart-waiting';
+import { ACCEPTED_TURN_WAITING_MS,SmartWaitingCoordinator,smartWaitingControls } from './smart-waiting';
 import { waitingText,waitingTopic,approvedWaitingText } from './smart-waiting-presentation';
 import type { NativeKnowledgeProgressAuthority } from './knowledge-progress-authority';
 import type { KnowledgeTask } from './knowledge-lifecycle';
@@ -112,4 +112,74 @@ test('settlement faults preserve known raw outcomes and never repeat the provide
     const c=new SmartWaitingCoordinator({controls:()=>({enabled:true,delayMs:5000}),authority,schedule:r=>{fire=r;return()=>{};},send:async()=>{sends++;return outcome;}});
     const h=c.begin(task(),new AbortController().signal);h.progress('extraction');fire();await c.drain();h.stop();assert.equal(sends,1);assert.equal(attempts.length,2);assert.ok(attempts.every(value=>value.kind===outcome.kind));
   }
+});
+
+// ---------------- Phase 7A.1: owner-scoped waiting anchored to the accepted customer turn ----------------
+/** Durable-claim double: one progress row per task (the database's unique progress key); a sent row is never claimed again. */
+function anchoredFixture(globalEnabled=false){
+  const delays:number[]=[];const timers=new Set<()=>void>();const sent:{task:string;text:string}[]=[];const rows=new Map<string,{text:string;state:string}>();
+  let ownerEnabled=true,claims=0;
+  const authority={existingText:async(_s:any,id:string)=>rows.get(id)?.text??null,
+    claim:async(_s:any,t:any,text:string)=>{claims++;const row=rows.get(t.taskId);if(row&&(row.state!=='PENDING'||row.text!==text))return null;
+      rows.set(t.taskId,{text,state:'SENDING'});return {taskId:t.taskId,text,until:Date.now()+3000};},
+    dispatchTarget:async()=>({recipient:'trusted'}),
+    settle:async(_s:any,c:any,outcome:any)=>{rows.set(c.taskId,{text:c.text,state:outcome.kind==='API_ACCEPTED'?'SENT':'UNCERTAIN'});return true;}};
+  const coordinator=new SmartWaitingCoordinator({controls:()=>({enabled:globalEnabled,delayMs:5000}),authority:authority as unknown as NativeKnowledgeProgressAuthority,
+    schedule:(run,ms)=>{delays.push(ms);timers.add(run);return()=>timers.delete(run);},
+    send:async(target:any,text)=>{sent.push({task:target.task??'',text});return {kind:'API_ACCEPTED',providerMessageId:'synthetic'};}});
+  const anchor=(t:KnowledgeTask)=>({anchorAt:t.acceptedAt,targetMs:ACCEPTED_TURN_WAITING_MS,enabled:()=>ownerEnabled});
+  return {coordinator,delays,timers,sent,rows,anchor,get claims(){return claims;},disable:()=>{ownerEnabled=false;},
+    fire:async()=>{for(const run of [...timers]){timers.delete(run);run();}await coordinator.drain();}};
+}
+const accepted=(ageMs:number,over:Partial<KnowledgeTask>={},language='sv')=>{const t=task('turn-'+ageMs+'-'+language);const at=Date.now()-ageMs;
+  return {...t,acceptedAt:at,expiresAt:at+75_000,input:{...t.input,language},...over} as KnowledgeTask;};
+
+test('7A.1 timing: due 15 s after the ORIGINAL accepted turn, not after the stage or a worker restart; the global delay is not used',async()=>{
+  const f=anchoredFixture();
+  for(const [age,expected] of [[0,15_000],[6_000,9_000],[14_000,1_000],[15_000,0],[22_000,0]] as const){
+    const t=accepted(age);const h=f.coordinator.begin(t,new AbortController().signal,f.anchor(t));h.progress('extraction');
+    const ms=f.delays.at(-1)!;assert.ok(Math.abs(ms-expected)<=50,`age ${age}: ${ms}`);h.stop();
+  }
+  assert.equal(f.timers.size,0,'stopped handles leave no timer');assert.equal(f.claims,0);
+  // Owner-scoped activation works with the global ODINLINK_SMART_WAITING flag off; disabling the owner selection disables it.
+  f.disable();const t=accepted(16_000);f.coordinator.begin(t,new AbortController().signal,f.anchor(t)).progress('extraction');
+  assert.equal(f.timers.size,0);
+});
+
+test('7A.1 a final response ready before the threshold sends nothing; ongoing processing past it sends exactly one message',async()=>{
+  const f=anchoredFixture();const fast=accepted(2_000);const h=f.coordinator.begin(fast,new AbortController().signal,f.anchor(fast));
+  h.progress('extraction');h.progress('verification');h.progress(null);h.stop();await f.fire();
+  assert.equal(f.claims,0);assert.deepEqual(f.sent,[]);
+  const slow=accepted(16_000);const s=f.coordinator.begin(slow,new AbortController().signal,f.anchor(slow));
+  s.progress('extraction');await f.fire();s.progress('verification');await f.fire();s.stop();
+  assert.equal(f.sent.length,1);assert.equal(approvedWaitingText('sv',f.sent[0].text,'extraction'),true);
+});
+
+for(const language of langs)test(`7A.1 ${language}: the acknowledgement uses the customer's language`,async()=>{
+  const f=anchoredFixture();const t=accepted(16_000,{},language);const h=f.coordinator.begin(t,new AbortController().signal,f.anchor(t));
+  h.progress('verification');await f.fire();h.stop();
+  assert.equal(f.sent.length,1);assert.equal(approvedWaitingText(language,f.sent[0].text,'verification'),true);
+  for(const other of langs.filter(l=>l!==language))assert.equal(approvedWaitingText(other,f.sent[0].text),false,`${language} text is not ${other}`);
+});
+
+test('7A.1 worker recovery and duplicates: a recovered worker never sends a second acknowledgement for the same turn',async()=>{
+  const f=anchoredFixture();const first=accepted(16_000);
+  const a=f.coordinator.begin(first,new AbortController().signal,f.anchor(first));a.progress('extraction');await f.fire();a.stop();
+  assert.equal(f.sent.length,1);
+  // New fence, same task and turn, past the anchor: attempts at once, the durable row (SENT) refuses a second send.
+  const recovered={...first,fence:2,lease:{owner:'worker-2',fence:2,until:Date.now()+15000},runAttempts:2} as KnowledgeTask;
+  const b=f.coordinator.begin(recovered,new AbortController().signal,f.anchor(recovered));b.progress('verification');
+  assert.equal(f.delays.at(-1),0);await f.fire();b.stop();
+  assert.equal(f.sent.length,1,'exactly one acknowledgement per turn');
+});
+
+test('7A.1 cancellation, supersession and completion stop the acknowledgement before any claim',async()=>{
+  const f=anchoredFixture();
+  const cancelled=accepted(16_000);const abort=new AbortController();const h=f.coordinator.begin(cancelled,abort.signal,f.anchor(cancelled));
+  h.progress('extraction');abort.abort();await f.fire();
+  const done=accepted(16_000,{state:'VERIFIED'});f.coordinator.begin(done,new AbortController().signal,f.anchor(done)).progress('verification');
+  const nolease=accepted(16_000,{lease:null});f.coordinator.begin(nolease,new AbortController().signal,f.anchor(nolease)).progress('verification');
+  const late=accepted(72_000);const l=f.coordinator.begin(late,new AbortController().signal,f.anchor(late));l.progress('verification');await f.fire();l.stop();
+  const bad=accepted(16_000);assert.equal(f.coordinator.begin(bad,new AbortController().signal,{...f.anchor(bad),targetMs:60_000}).progress('extraction'),undefined);
+  assert.equal(f.claims,0);assert.deepEqual(f.sent,[]);
 });
