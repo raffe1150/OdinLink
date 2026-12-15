@@ -13,6 +13,7 @@ import { DisposableNativeKnowledgeDatabase } from '../../tests/helpers/disposabl
 import { NativeKnowledgeRuntime, nativeAsyncControls } from './native-knowledge-runtime';
 import { approvedWaitingText } from './smart-waiting-presentation';
 import { deliverKnowledge } from './knowledge-runner';
+import { knowledgeExecutionDeadline } from './knowledge-operation';
 import { safeUnavailableKnowledge } from './knowledge-lifecycle';
 import { configureDurablePublicationScope } from './durable-publication-scope';
 import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, referenceWaitingSelected, referenceSharedBudgetSelected } from './reference-knowledge-executor';
@@ -432,4 +433,51 @@ test('7B PostgreSQL admission is exact-owner only, original deadlines and paid-a
     assert.equal(after?.expiresAt,task.acceptedAt+120_000);
     assert.equal(after?.modelAttempts,1);
   } finally { runtime=shared; }
+});
+
+test('7D PostgreSQL: the C = 93 s pool is selected by acceptedAt; rollback (UNTIL) reverts only later admissions; v1 tasks keep 87 s', async () => {
+  const b = 202, channel = 'telegram', n = 90;
+  const scope = await runtime.bindings.ensure(b,channel,account(b,channel),recipient(b,channel,n));
+  const owner = [b,channel,scope.conversationId].join(':');
+  const controls = { ...ASYNC, ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_OWNER_CONVERSATION: owner, ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_EXECUTION_MS: '120000' };
+  const FROM = 'ODINLINK_KNOWLEDGE_CORRECTNESS_POOL_FROM', UNTIL = 'ODINLINK_KNOWLEDGE_CORRECTNESS_POOL_UNTIL';
+  const saved = [process.env[FROM], process.env[UNTIL]];
+  const shared = runtime;
+  const deadlines: number[] = [], allocations: unknown[][] = [];
+  runtime = new NativeKnowledgeRuntime({ db: pg.db as any, secret: 'synthetic-binding-secret-0123456789abcdef',
+    controls: () => nativeAsyncControls(controls), connections: async (b, c) => connection(b, c) as any, sources: sources as any, brainV2Tenant,
+    fetcher: fetchMock, waiting: () => ({ enabled: false, delayMs: 5000 }),
+    execute: async (task, context, current) => {
+      deadlines.push(context.deadlineAt! - task.acceptedAt);
+      const binding = wiring.referenceBinding!;
+      const r = await executeReferenceKnowledgeTask(task, context, current, { ...binding, listSources: b => sources.list(b),
+        diagnostic: e => { if (e.phase === 'correctness_allocation') allocations.push([e.stage, e.policy]); } });
+      return r.admitted ? r.result : null;
+    } });
+  try {
+    // Deploy: FROM is a past instant here (in production: after the deploy completed). Every new 120 s admission is a pool task.
+    process.env[FROM] = new Date(Date.now() - 60_000).toISOString().replace(/\.\d+Z$/u, 'Z'); delete process.env[UNTIL];
+    const pool = await message(b, channel, n);
+    if (pool.duplicate) throw new Error('duplicate');
+    assert.equal(pool.task.expiresAt - pool.task.acceptedAt, 120_000);
+    assert.equal(pool.delivery?.text, TEXT); assert.equal(pool.out?.outcome.kind, 'API_ACCEPTED');
+    assert.equal(pool.task.result?.independentlyVerified, true);
+    assert.deepEqual(deadlines, [93_000]);
+    assert.deepEqual(allocations, [['answer', 'pool'], ['verifier', 'pool']]);
+    // Rollback: UNTIL is set after the pool task's acceptance. A later admission is v1; the accepted pool task keeps its 93 s on recovery.
+    process.env[UNTIL] = new Date(Date.now() + 1_000).toISOString().replace(/\.(\d)\d*Z$/u, '.$1Z');
+    await new Promise(resolve => setTimeout(resolve, 1_200));
+    const v1 = await message(b, channel, n);
+    if (v1.duplicate) throw new Error('duplicate');
+    assert.equal(v1.task.expiresAt - v1.task.acceptedAt, 120_000);
+    assert.equal(v1.delivery?.text, TEXT);
+    assert.deepEqual(deadlines, [93_000, 87_000]);
+    assert.deepEqual(allocations.slice(2), [['answer', 'v1'], ['verifier', 'v1']]);
+    const reread = (await runtime.repository.get(pool.task.scope, pool.task.id))!;
+    assert.equal(knowledgeExecutionDeadline(reread) - reread.acceptedAt, 93_000, 'a recovered pool task keeps 93 s after rollback');
+  } finally {
+    runtime = shared;
+    if (saved[0] === undefined) delete process.env[FROM]; else process.env[FROM] = saved[0];
+    if (saved[1] === undefined) delete process.env[UNTIL]; else process.env[UNTIL] = saved[1];
+  }
 });

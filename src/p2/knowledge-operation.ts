@@ -1,4 +1,4 @@
-import { CORRECTNESS_FIRST, correctnessTask } from './correctness-first';
+import { correctnessComputeMs, correctnessPolicy } from './correctness-first';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { KnowledgeTask } from './knowledge-lifecycle';
 import { timeDurableWork } from './durable-knowledge-trace';
@@ -14,7 +14,9 @@ export function knowledgeCycleTimeoutMs(maxExecutionMs:number):number {
   return Math.max(KNOWLEDGE_OPERATION_LIMITS.cycleMs,maxExecutionMs+2*KNOWLEDGE_OPERATION_LIMITS.databaseMs+1000);
 }
 export function knowledgeExecutionDeadline(task:Pick<KnowledgeTask,'acceptedAt'|'expiresAt'|'publicationV2'>):number {
-  if (correctnessTask(task)) return task.acceptedAt + CORRECTNESS_FIRST.computeMs;
+  // Phase 7D: both 120 s policies derive the compute end from persisted acceptedAt only (v1 87 s, pool 93 s).
+  const policy = correctnessPolicy(task);
+  if (policy) return task.acceptedAt + correctnessComputeMs(policy);
   // Candidate allowance for final source checks, eligibility, send and
   // settlement, each separately bounded below. This is a scheduling reserve,
   // not a production latency percentile or a guarantee of successful delivery.

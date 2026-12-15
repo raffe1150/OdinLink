@@ -1,4 +1,4 @@
-import { CORRECTNESS_FIRST } from '../../../p2/correctness-first';
+import { CORRECTNESS_FIRST, correctnessSpan } from '../../../p2/correctness-first';
 import type { SolRoutingMilestone } from '../accounted-sol-stage';
 import { createHash } from 'node:crypto';
 import { abortKnowledgeWork } from '../../knowledge-timing-policy';
@@ -37,10 +37,11 @@ type MixedTiming = Readonly<{
   reference: Pick<typeof import('../../../p2/reference-knowledge-executor').REFERENCE_ADMISSION,
     'answerMs' | 'verifierMs' | 'answerFloorMs' | 'verifierFloorMs' | 'marginMs'>;
 }>;
-function mixedWindowMs(timing: MixedTiming, now: number, ordinary: number) {
+export function mixedWindowMs(timing: MixedTiming, now: number, ordinary: number) {
   const { acceptedAt, computeDeadlineAt, reference } = timing;
   if (!Number.isSafeInteger(acceptedAt) || acceptedAt > now) return 0;
-  if (computeDeadlineAt - acceptedAt === CORRECTNESS_FIRST.computeMs) {
+  // Either 120 s policy (v1 87 s or Phase 7D pool 93 s compute): both keep the same 18 s routing allotment from acceptance.
+  if (correctnessSpan(computeDeadlineAt - acceptedAt)) {
     const available = acceptedAt + CORRECTNESS_FIRST.routingMs - now - COMPLETION_ALLOWANCE_MS - HANDOFF_MS;
     return available >= ordinary ? Math.min(MIXED_TRANSPORT_MAX_MS, available) : 0;
   }

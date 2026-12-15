@@ -200,14 +200,18 @@ export class KnowledgeRunner {
         current();
         // Repository invokes its trusted live authority dependency anew here,
         // including for recovered VERIFIED tasks. Stored flags grant no authority.
+        // Phase 7D: the finalization deadline is absolute (expiry − delivery slice) for both 120 s policies; only its start moves.
+        const finalizeBy = correctnessTask(claimed) ? claimed.expiresAt - CORRECTNESS_FIRST.deliveryMs : claimed.expiresAt;
+        const finalizeStarted = Date.now();
         const outcome = await timeDurableWork('finalize', () =>
           knowledgeOperation(async (): Promise<KnowledgeFinalizationOutcome> => {
             if (claimed.finalizationOutcomeV1 && this.repository.finalizeWithOutcome) return this.repository.finalizeWithOutcome(scope, token);
             const delivery = await this.repository.finalize(scope, token);
             return delivery ? { kind: 'COMMITTED', delivery } : { kind: 'REFUSED', reason: 'LEGACY_UNCLASSIFIED' };
-          }, { signal, deadlineAt: correctnessTask(claimed) ? claimed.expiresAt - CORRECTNESS_FIRST.deliveryMs : claimed.expiresAt, timeoutMs: 15000 }));
+          }, { signal, deadlineAt: finalizeBy, timeoutMs: 15000 }));
         emitDurableTiming(claimedTrace.turn, 'finalization_outcome', {
           outcome: outcome.kind, ...(outcome.kind === 'REFUSED' ? { reason: outcome.reason } : {}),
+          durationMs: Date.now() - finalizeStarted, sliceRemainingMs: finalizeBy - Date.now(),
         });
         if (outcome.kind === 'COMMITTED') {
           this.event(claimed, 'finalized');

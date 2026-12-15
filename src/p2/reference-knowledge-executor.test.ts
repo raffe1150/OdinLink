@@ -1,6 +1,7 @@
 /** Reference adapter — offline integration tests (SYNTHETIC scripted model outputs; no provider, no database, no money). */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { APIConnectionTimeoutError } from 'openai';
 import { existsSync, readFileSync } from 'node:fs';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask } from './knowledge-lifecycle';
@@ -428,19 +429,23 @@ test('one absolute deadline includes attempts, reservation and settlement', asyn
       ambiguous_reserve: ['attempt', 'reserve:extraction', 'retain:null'],
       settle: ['attempt', 'reserve:extraction', 'dispatch', 'settle:h-extraction'],
     }[delay], delay);
-    assert.ok(diagnostics.some(e => e.phase === 'stage_stopped' && e.origin === 'stage_ceiling'), delay);
-    assert.ok(diagnostics.some(e => Array.isArray(e.reasons) && e.reasons.includes('ANSWER_PROVIDER_TIMEOUT')), delay);
+    // Phase 7D: the owned deadline checks are typed timeouts. An ambiguous reservation RPC failure stays an accounting error even
+    // though the clock is past the deadline: proximity alone never makes a timeout.
+    const reason = delay === 'ambiguous_reserve' ? 'ANSWER_PROVIDER_ERROR' : 'ANSWER_PROVIDER_TIMEOUT';
+    assert.ok(diagnostics.some(e => e.phase === 'stage_stopped' &&
+      e.origin === (delay === 'ambiguous_reserve' ? 'provider_or_accounting_error' : 'stage_ceiling')), delay);
+    assert.ok(diagnostics.some(e => Array.isArray(e.reasons) && e.reasons.includes(reason)), delay);
     // Work Package A: the content-free summary follows the result and names the failing stage.
     const summary = diagnostics.find(e => e.stage === 'summary') as any;
     assert.ok(summary, delay);
-    assert.equal(summary.failingStage, 'answer', delay); assert.equal(summary.failingReason, 'ANSWER_PROVIDER_TIMEOUT', delay);
+    assert.equal(summary.failingStage, 'answer', delay); assert.equal(summary.failingReason, reason, delay);
     assert.equal(summary.publication, 'fallback', delay);
     assert.ok(diagnostics.indexOf(summary) > diagnostics.findIndex(e => e.stage === 'result'), delay);
   }
 });
 
-test('stage diagnostics distinguish headroom, worker abort and early SDK timeout', async () => {
-  for (const end of ['headroom', 'worker', 'sdk'] as const) {
+test('stage diagnostics distinguish headroom, worker abort, early SDK timeout and an unrelated error at the deadline', async () => {
+  for (const end of ['headroom', 'worker', 'sdk', 'unrelated'] as const) {
     let now = end === 'headroom' ? 30_000 : 0;
     const abort = new AbortController();
     const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now });
@@ -451,14 +456,20 @@ test('stage diagnostics distinguish headroom, worker abort and early SDK timeout
         h.log.push('dispatch');
         assert.equal(deadlineAt, end === 'headroom' ? 45_000 : 20_000);
         if (end === 'worker') abort.abort();
-        if (end === 'headroom') now = deadlineAt;
-        throw Object.assign(new Error('scripted'), { name: end === 'sdk' ? 'APIConnectionTimeoutError' : 'Error' });
+        if (end === 'headroom' || end === 'unrelated') now = deadlineAt - 1;
+        // The real SDK class: its `name` is plain 'Error', so only the instance type identifies the SDK's own timeout.
+        throw end === 'sdk' || end === 'headroom' ? new APIConnectionTimeoutError() : new Error('scripted');
       },
     });
     assert.deepEqual(result, { admitted: true, result: null });
-    const expected = end === 'headroom' ? 'compute_headroom' : end === 'worker' ? 'worker_cancelled' : 'provider_or_accounting_error';
+    // Phase 7D (incident 8160e29b): the SDK times out 500 ms before a correctness stage deadline, or at any time for another stage. That
+    // is a timeout from typed evidence. A plain error 1 ms before the deadline is not.
+    const expected = end === 'headroom' ? 'compute_headroom' : end === 'worker' ? 'worker_cancelled' : end === 'sdk' ? 'stage_ceiling' : 'provider_or_accounting_error';
     assert.ok(diagnostics.some(e => e.phase === 'stage_stopped' && e.origin === expected), end);
-    if (end === 'sdk') assert.ok(diagnostics.some(e => e.phase === 'provider_completion' && e.outcome === 'sdk_timeout'));
+    assert.ok(diagnostics.some(e => Array.isArray(e.reasons) && e.reasons.includes(end === 'sdk' || end === 'headroom' ? 'ANSWER_PROVIDER_TIMEOUT' : 'ANSWER_PROVIDER_ERROR')), end);
+    if (end === 'sdk' || end === 'headroom') assert.ok(diagnostics.some(e => e.phase === 'provider_completion' && e.outcome === 'sdk_timeout'), end);
+    if (end === 'unrelated') assert.ok(diagnostics.some(e => e.phase === 'provider_completion' && e.outcome === 'failed'), end);
+    if (end !== 'worker') assert.ok(diagnostics.some(e => e.phase === 'provider_failure' && Number.isSafeInteger(e.sdkTimeoutMs) && Number.isSafeInteger(e.requestBytes)), end);
     assert.deepEqual(h.log, ['attempt', 'reserve:extraction', 'dispatch', 'retain:h-extraction']);
   }
 });
@@ -524,7 +535,7 @@ test('adaptive extraction through the durable executor protects verification and
           const duration = role === 'answer' ? answer : verifier;
           if (!lateReceipt && now + duration >= deadlineAt) {
             now = deadlineAt;
-            throw new Error('Simulated deadline before receipt');
+            throw new APIConnectionTimeoutError();
           }
           now += duration;
           if (cancel) {
@@ -1034,4 +1045,101 @@ test('7B refuses depleted admission and insufficient dispatch time, retains a ti
   assert.ok(late.result.admitted && !late.result.result);
   assert.equal(late.dispatches.length, 2);
   assert.ok(late.money.includes('retain:h-verification'));
+});
+
+// ---------------- Phase 7D: the C = 93 s correctness pool (same 120 s window) ----------------
+const POOL_FROM = 'ODINLINK_KNOWLEDGE_CORRECTNESS_POOL_FROM';
+async function withPool<T>(from: string | undefined, work: () => Promise<T>): Promise<T> {
+  const old = process.env[POOL_FROM];
+  if (from === undefined) delete process.env[POOL_FROM]; else process.env[POOL_FROM] = from;
+  try { return await work(); } finally { if (old === undefined) delete process.env[POOL_FROM]; else process.env[POOL_FROM] = old; }
+}
+/** A 120 s task accepted at 0 whose answer stage starts at `start` (production: 16.8 s in 712980d7, ~15-18 s in 8160e29b). The provider
+ * either returns after its scripted duration or, like the real SDK, throws its own APIConnectionTimeoutError at the transport deadline. */
+async function poolTurn(opts: { pool: boolean; start?: number; answer: number; verifier?: number }) {
+  return withPool(opts.pool ? '1970-01-01T00:00:00Z' : undefined, async () => {
+    let now = opts.start ?? 16_800;
+    const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now });
+    const dispatches: { role: string; timeoutMs: number; deadlineAt: number; at: number }[] = [];
+    const diagnostics: Readonly<Record<string, unknown>>[] = [];
+    const t = { ...task(), publicationV2: true, expiresAt: 120_000 } as KnowledgeTask;
+    const compute = knowledgeExecutionDeadline(t);
+    const ctx = h.ctx();
+    const result = await executeReferenceKnowledgeTask(t, { ...ctx, expiresAt: t.expiresAt, deadlineAt: compute } as any,
+      async () => { now += 150; return true; }, {
+        ...h.deps, remainingMs: () => compute - now, diagnostic: event => diagnostics.push(event),
+        transport: async (body, signal, project, deadlineAt) => {
+          const role = dispatches.length ? 'verifier' : 'answer';
+          dispatches.push({ role, timeoutMs: deadlineAt - now, deadlineAt, at: now });
+          const duration = role === 'answer' ? opts.answer : opts.verifier ?? 8_500;
+          if (now + duration >= deadlineAt) { now = deadlineAt; throw new APIConnectionTimeoutError(); }
+          now += duration;
+          return h.deps.transport(body, signal, project, deadlineAt);
+        },
+      });
+    return { result, dispatches, diagnostics, compute, end: now, money: h.log };
+  });
+}
+
+test('7D the pool is selected from persisted acceptedAt only; v1 tasks keep 87 s and the exact 7B allocation', async () => {
+  const v1 = await poolTurn({ pool: false, answer: 5_000 });
+  const pool = await poolTurn({ pool: true, answer: 5_000 });
+  assert.equal(v1.compute, 87_000); assert.equal(pool.compute, 93_000);
+  const alloc = (r: typeof v1) => r.diagnostics.filter(e => e.phase === 'correctness_allocation').map(e => [e.stage, e.policy, e.allowanceMs]);
+  assert.deepEqual(alloc(v1)[0], ['answer', 'v1', 30_000]);
+  assert.equal(alloc(pool)[0][1], 'pool');
+  assert.ok(v1.result.admitted && v1.result.result && pool.result.admitted && pool.result.result);
+});
+
+test('7D incident 8160e29b: a full-length 32 s answer is cut at 28.3 s under v1, completes under the pool, and the verifier keeps ≥ 30 s', async () => {
+  const v1 = await poolTurn({ pool: false, answer: 32_000 });
+  assert.deepEqual(v1.result, { admitted: true, result: null });
+  assert.deepEqual(v1.dispatches.map(d => d.role), ['answer']);
+  assert.ok(v1.diagnostics.some(e => Array.isArray(e.reasons) && e.reasons.includes('ANSWER_PROVIDER_TIMEOUT')), 'typed SDK timeout, not PROVIDER_ERROR');
+  assert.ok(v1.diagnostics.some(e => e.phase === 'provider_completion' && e.outcome === 'sdk_timeout'));
+  const pool = await poolTurn({ pool: true, answer: 32_000 });
+  assert.ok(pool.result.admitted && pool.result.result, 'published');
+  assert.equal(pool.result.result!.independentlyVerified, true);
+  assert.deepEqual(pool.dispatches.map(d => d.role), ['answer', 'verifier']);
+  const [answer, verifier] = pool.dispatches;
+  // Answer stage: min(40 s, 93 − 16.8 − 6 − 3 − 30) = 37.2 s; the provider gets that minus pre-dispatch work and the 0.5 s margin.
+  assert.ok(answer.timeoutMs > 32_000 && answer.deadlineAt <= 16_800 + 37_200 - 500, JSON.stringify(answer));
+  assert.ok(verifier.timeoutMs >= 30_000 - 1_000, 'verifier keeps its 30 s guarantee (minus its own pre-dispatch work)');
+  assert.ok(pool.end <= 93_000 - 6_000, 'verification ends before the grounding reserve');
+  assert.equal(pool.money.filter(e => e.startsWith('reserve')).length, 2, 'one reservation per stage');
+});
+
+test('7D the answer can never take the verifier guarantee: an answer that uses its whole allowance still leaves ≥ 30 s', async () => {
+  for (const start of [12_000, 15_000, 16_800, 18_000]) {
+    const r = await poolTurn({ pool: true, start, answer: 60_000 });
+    const [answer] = r.dispatches;
+    const answerStageEnd = answer.deadlineAt + 500; // the stage deadline; the SDK stops 0.5 s earlier
+    assert.ok(93_000 - 6_000 - 3_000 - answerStageEnd >= 30_000, `start ${start}: ${answerStageEnd}`);
+    const a = r.diagnostics.find(e => e.phase === 'correctness_allocation' && e.stage === 'answer') as any;
+    assert.equal(a.policy, 'pool'); assert.ok(a.allowanceMs <= 40_000, 'answer cap');
+    if (start === 12_000) assert.equal(a.allowanceMs, 40_000, 'an early start is capped at 40 s, the rest stays with the verifier');
+    assert.deepEqual(r.result, { admitted: true, result: null }, 'nothing published without a verifier');
+  }
+});
+
+test('7D incident 712980d7: a 23.4 s verifier passes either way; a cap-length 32 s verifier only fits the pool', async () => {
+  for (const verifier of [23_404, 32_000]) {
+    const v1 = await poolTurn({ pool: false, answer: 18_000, verifier });
+    const pool = await poolTurn({ pool: true, answer: 18_000, verifier });
+    assert.ok(pool.result.admitted && pool.result.result, `pool ${verifier}`);
+    assert.ok(pool.dispatches[1].timeoutMs > 40_000, 'the verifier receives everything left (≈ 49 s here), not a 30 s ceiling');
+    if (verifier === 23_404) assert.ok(v1.result.admitted && v1.result.result);
+    else {
+      assert.deepEqual(v1.result, { admitted: true, result: null });
+      assert.ok(v1.diagnostics.some(e => Array.isArray(e.reasons) && e.reasons.includes('VERIFIER_PROVIDER_TIMEOUT')));
+    }
+    assert.ok(pool.end <= 87_000, 'grounding reserve intact');
+  }
+});
+
+test('7D a late start is refused before any attempt or hold when the pool cannot give the answer its floor and the verifier 30 s', async () => {
+  const late = await poolTurn({ pool: true, start: 28_600, answer: 5_000 });
+  assert.deepEqual(late.result, { admitted: true, result: null });
+  assert.deepEqual(late.dispatches, []);
+  assert.ok(!late.money.some(e => e === 'attempt' || e.startsWith('reserve')));
 });

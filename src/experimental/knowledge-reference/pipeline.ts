@@ -38,6 +38,7 @@ import { FALLBACK, NOT_IN_SOURCES, REMAINING, VERIFICATION_REMAINING } from './l
 import { ANSWER_INSTRUCTIONS, VERIFIER_INSTRUCTIONS, DOCUMENTARY_ANSWER_INSTRUCTIONS, DOCUMENTARY_VERIFIER_INSTRUCTIONS, SOCIAL_ANSWER_INSTRUCTIONS,
   SOCIAL_VERIFIER_INSTRUCTIONS, QUANTITY_ANSWER_INSTRUCTIONS, QUANTITY_VERIFIER_INSTRUCTIONS, answerInput, verifierInput } from './prompts';
 import { inventoryContract, inventoryIssueSummary, type HostInventory } from './inventory-contract';
+import { ReferenceStageTimeout } from './timeouts';
 import { bindVerdicts, buildManifest, manifestIntact } from './manifest';
 import { assembleReply, assembleSubset, coupleSegments } from './reply';
 import { evidenceMapMatches, resolveEvidence } from './evidence';
@@ -102,11 +103,11 @@ async function call(role: 'answer' | 'verifier', request: Omit<ProviderRequest, 
   const signal = timing ? AbortSignal.any([controller.signal, timing.signal]) : controller.signal;
   const bytes = requestBytes(request);
   timing?.observe({ stage: role, phase: 'stage_prepared', deadlineAt, origin, requestBytes: bytes, durationMs: now() - started });
-  const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - now()));
+  const timer = setTimeout(() => controller.abort(new ReferenceStageTimeout('stage_deadline')), Math.max(0, deadlineAt - now()));
   let onAbort: (() => void) | undefined;
   try {
     signal.throwIfAborted();
-    if (now() >= deadlineAt) throw new Error('reference_stage_deadline');
+    if (now() >= deadlineAt) throw new ReferenceStageTimeout('stage_deadline');
     const stopped = new Promise<never>((_, reject) => {
       onAbort = () => reject(signal.reason);
       signal.addEventListener('abort', onAbort, { once: true });
@@ -114,13 +115,13 @@ async function call(role: 'answer' | 'verifier', request: Omit<ProviderRequest, 
     const result = await Promise.race([
       Promise.resolve().then(() => {
         signal.throwIfAborted();
-        if (now() >= deadlineAt) throw new Error('reference_stage_deadline');
+        if (now() >= deadlineAt) throw new ReferenceStageTimeout('stage_deadline');
         return options.provider({ ...request, signal, deadlineAt });
       }),
       stopped,
     ]);
     signal.throwIfAborted();
-    if (now() >= deadlineAt) throw new Error('reference_stage_deadline');
+    if (now() >= deadlineAt) throw new ReferenceStageTimeout('stage_deadline');
     const usage = result.usage;
     // Software-owned correlation: the result must belong to the exact request this call constructed.
     if (result.requestSha256 !== requestSha256(request)) {
@@ -131,10 +132,12 @@ async function call(role: 'answer' | 'verifier', request: Omit<ProviderRequest, 
     metrics.push({ role, model: result.model, latencyMs: now() - started, requestBytes: bytes, outcome: truncated ? 'truncated' : 'ok',
       ...(usage ? { usage, costUsd: costUsd(usage) } : {}) });
     return truncated ? { ok: false, code: `${prefix}_TRUNCATED` as ReasonCode } : { ok: true, result };
-  } catch {
+  } catch (error) {
     const workerStopped = timing?.signal.aborted && !controller.signal.aborted;
     const computeTimedOut = workerStopped && now() >= timing.computeDeadlineAt;
-    const stageTimedOut = !workerStopped && (controller.signal.aborted || now() >= deadlineAt);
+    // Phase 7D: a stage timeout needs typed evidence: this stage's own deadline abort, or a ReferenceStageTimeout (the SDK's own
+    // timeout, or an owned deadline check). An unrelated provider error close to the deadline stays a provider error.
+    const stageTimedOut = !workerStopped && (controller.signal.aborted || error instanceof ReferenceStageTimeout);
     const timedOut = computeTimedOut || stageTimedOut;
     timing?.observe({ stage: role, phase: 'stage_stopped', durationMs: now() - started,
       origin: computeTimedOut ? 'worker_compute_deadline' : stageTimedOut ? origin

@@ -1,4 +1,6 @@
-import { CORRECTNESS_FIRST, correctnessAllowance, correctnessTask } from './correctness-first';
+import { CORRECTNESS_FIRST, CORRECTNESS_POOL, correctnessAllowance, correctnessPolicy, correctnessTask } from './correctness-first';
+import { APIConnectionTimeoutError } from 'openai';
+import { ReferenceStageTimeout } from '../experimental/knowledge-reference/timeouts';
 /**
  * Reference Knowledge Engine — production adapter (Production Integration Phase 1). DEFAULT OFF.
  *
@@ -261,7 +263,7 @@ export function referenceStageBudgetMs(role: 'answer' | 'verifier', remainingMs:
 /** Convert the authoritative absolute deadline to the SDK's remaining timeout at dispatch. */
 export function referenceTransportTimeout(deadlineAt: number | undefined, now: () => number): number {
   const ms = Math.floor((deadlineAt ?? NaN) - now());
-  if (!Number.isSafeInteger(ms) || ms < 1) throw new Error('reference_stage_deadline');
+  if (!Number.isSafeInteger(ms) || ms < 1) throw new ReferenceStageTimeout('stage_deadline');
   return ms;
 }
 
@@ -383,10 +385,16 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
       observe('provider_completion', started, signal.aborted || now() >= deadlineAt ? 'returned_late' : 'received');
     } catch (error) {
       account.providerMs = now() - started;
-      observe('provider_completion', started, signal.aborted ? 'aborted'
-        : error instanceof Error && error.name === 'APIConnectionTimeoutError' ? 'sdk_timeout' : 'failed');
+      // Phase 7D: typed SDK evidence only. The SDK's own timeout is an APIConnectionTimeoutError instance (its `name` is plain
+      // 'Error', so a name check never matched in production). Nothing is inferred from how close the failure was to a deadline.
+      // The exact constructor name covers a second copy of the SDK module (dual ESM/CJS load); it is still the error's type, not timing.
+      const sdkTimeout = !signal.aborted && (error instanceof APIConnectionTimeoutError ||
+        (error as { constructor?: { name?: unknown } } | null)?.constructor?.name === 'APIConnectionTimeoutError');
+      observe('provider_completion', started, signal.aborted ? 'aborted' : sdkTimeout ? 'sdk_timeout' : 'failed');
+      input.observe?.({ stage: request.role, phase: 'provider_failure', elapsedMs: account.providerMs, sdkTimeoutMs: transportDeadline - started,
+        requestBytes: bytes(text), outcome: signal.aborted ? 'aborted' : sdkTimeout ? 'sdk_timeout' : 'failed' });
       await retain(hold.id);
-      throw error;
+      throw sdkTimeout ? new ReferenceStageTimeout('sdk', { cause: error }) : error;
     }
     const u = response.json?.usage;
     const n = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : NaN);
@@ -518,6 +526,8 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const now = deps.now ?? Date.now;
   const preparationStarted = now();
   const strict = correctnessTask(task);
+  // Phase 7D: the 120 s policy is fixed from persisted acceptedAt; the same value sizes admission and both stages.
+  const policy = correctnessPolicy(task) ?? 'v1';
   const deadlineAt = strict ? Math.min(context.deadlineAt ?? Infinity, knowledgeExecutionDeadline(task))
     : context.deadlineAt ?? knowledgeExecutionDeadline(task);
   emit({ stage: 'preparation', phase: 'sources_started' });
@@ -543,7 +553,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   if (mixed && (context.signal.aborted || after !== mixed.generation || listed.some(s => s.status !== 'deleted' && s.status !== 'ready'))) return refused('AUTHORITY_SNAPSHOT_FAILED');
   emit({ stage: 'preparation', phase: 'sources_listed', durationMs: now() - preparationStarted, remainingMs: deadlineAt - now() });
   const remainingMs = Math.min(deps.remainingMs(task), deadlineAt - now());
-  if (strict && correctnessAllowance('answer', remainingMs) === null) {
+  if (strict && correctnessAllowance('answer', remainingMs, policy) === null) {
     emit({ stage: 'admission', refusal: 'INSUFFICIENT_TIME' });
     return { admitted: true, result: null }; // No fallback inference on a depleted durable window.
   }
@@ -611,7 +621,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       emit({ stage: 'admission', refusal: 'COST_ABOVE_OWNER_LIMIT', mixedAdmission: 'REFERENCE_ADMISSION_REFUSED' });
       return { admitted: false, refusal: 'COST_ABOVE_OWNER_LIMIT' };
     }
-    emit({ stage: 'admission', outcome: 'mixed_admitted', mixedAdmission: 'ADMITTED', additionalBytes: added,
+    emit({ stage: 'admission', outcome: 'mixed_admitted', mixedAdmission: 'ADMITTED', additionalBytes: added, inventoryContract: contract?.version ?? 'none',
       requirements: { configured: mixed.facts.length, documentary: mixed.regions.length } });
   }
   const revalidate = async (businessId: number, ids: readonly string[]) => {
@@ -690,10 +700,11 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: observeTiming, stageDeadline: (role, startedAt) => {
       const remaining = deadlineAt - startedAt;
       if (strict) {
-        const allowance = correctnessAllowance(role, remaining);
+        const allowance = correctnessAllowance(role, remaining, policy);
         if (allowance === null) return null;
-        const cap = role === 'answer' ? CORRECTNESS_FIRST.answerMs : CORRECTNESS_FIRST.verifierMs;
-        emit({ stage: role, phase: 'correctness_allocation', allowanceMs: allowance, remainingMs: remaining });
+        const cap = policy === 'pool' ? (role === 'answer' ? CORRECTNESS_POOL.answerCapMs : Infinity)
+          : role === 'answer' ? CORRECTNESS_FIRST.answerMs : CORRECTNESS_FIRST.verifierMs;
+        emit({ stage: role, phase: 'correctness_allocation', allowanceMs: allowance, remainingMs: remaining, policy });
         return { deadlineAt: startedAt + allowance, origin: allowance === cap ? 'stage_ceiling' : 'compute_headroom' };
       }
       if (shared) {
