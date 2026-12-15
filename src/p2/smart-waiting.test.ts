@@ -123,6 +123,8 @@ function anchoredFixture(globalEnabled=false){
     claim:async(_s:any,t:any,text:string)=>{claims++;const row=rows.get(t.taskId);if(row&&(row.state!=='PENDING'||row.text!==text))return null;
       rows.set(t.taskId,{text,state:'SENDING'});return {taskId:t.taskId,text,until:Date.now()+3000};},
     dispatchTarget:async()=>({recipient:'trusted'}),
+    // Phase 7C: the anchored path authorizes through the consolidated post-claim check.
+    authorizeDispatch:async(_s:any,c:any)=>({ok:true,target:{recipient:'trusted'},transportBy:c.until-500,elapsedMs:0,ageMs:0,remainingMs:c.until-Date.now(),operations:5}),
     settle:async(_s:any,c:any,outcome:any)=>{rows.set(c.taskId,{text:c.text,state:outcome.kind==='API_ACCEPTED'?'SENT':'UNCERTAIN'});return true;}};
   const coordinator=new SmartWaitingCoordinator({controls:()=>({enabled:globalEnabled,delayMs:5000}),authority:authority as unknown as NativeKnowledgeProgressAuthority,
     schedule:(run,ms)=>{delays.push(ms);timers.add(run);return()=>timers.delete(run);},

@@ -37,7 +37,7 @@ import { socialSegmentRejection, type SocialRejection } from '../../ai/understan
 import { FALLBACK, NOT_IN_SOURCES, REMAINING, VERIFICATION_REMAINING } from './localization';
 import { ANSWER_INSTRUCTIONS, VERIFIER_INSTRUCTIONS, DOCUMENTARY_ANSWER_INSTRUCTIONS, DOCUMENTARY_VERIFIER_INSTRUCTIONS, SOCIAL_ANSWER_INSTRUCTIONS,
   SOCIAL_VERIFIER_INSTRUCTIONS, QUANTITY_ANSWER_INSTRUCTIONS, QUANTITY_VERIFIER_INSTRUCTIONS, answerInput, verifierInput } from './prompts';
-import { inventoryContract, type HostInventory } from './inventory-contract';
+import { inventoryContract, inventoryIssueSummary, type HostInventory } from './inventory-contract';
 import { bindVerdicts, buildManifest, manifestIntact } from './manifest';
 import { assembleReply, assembleSubset, coupleSegments } from './reply';
 import { evidenceMapMatches, resolveEvidence } from './evidence';
@@ -419,7 +419,7 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
   // ---- Call 1: grounded answer ----
   const answerCall = await call('answer', { role: 'answer', instructions: options.mixedAuthority ? ANSWER_INSTRUCTIONS + "\n\n" + options.mixedAuthority.instructions : documentary ? ANSWER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_ANSWER_INSTRUCTIONS + (social ? '\n\n' + SOCIAL_ANSWER_INSTRUCTIONS : '') + (quantity ? '\n\n' + QUANTITY_ANSWER_INSTRUCTIONS : '') : ANSWER_INSTRUCTIONS,
     input: answerInput({ question, language, history: input.history, corpus, ...(interpretation ? { interpretation } : {}) }) + scopedInput,
-    schemaName: inventory ? 'odinlink_reference_answer_i1' : answerSchema.name, schema: inventory?.answer ?? answerSchema.schema,
+    schemaName: inventory ? inventory.answerSchemaName : answerSchema.name, schema: inventory?.answer ?? answerSchema.schema,
     maxOutputTokens: REFERENCE_MAX_OUTPUT.answer }, options, metrics);
   // Explicit narrowing: the repository tsconfig is not strict, where `!x.ok` does not narrow the union.
   if (answerCall.ok === false) return fail((answerCall as Extract<CallOutcome, { ok: false }>).code, 'answer');
@@ -508,11 +508,28 @@ export async function runReferenceAnswer(input: ReferenceInput, options: Referen
       documentary ? VERIFIER_INSTRUCTIONS + '\n\n' + DOCUMENTARY_VERIFIER_INSTRUCTIONS + (social ? '\n\n' + SOCIAL_VERIFIER_INSTRUCTIONS : '') + (quantity ? '\n\n' + QUANTITY_VERIFIER_INSTRUCTIONS : '') : VERIFIER_INSTRUCTIONS,
     input: verifierInput({ question, language, history: input.history, corpus, manifest, ...(interpretation ? { interpretation } : {}) }) + scopedInput +
       (attestCandidate ? '\n\nFixed notices for candidate publication: ' + JSON.stringify(notices) : ''),
-    schemaName: inventory ? 'odinlink_reference_verification_i1' : social ? SOCIAL_VERIFIER_SCHEMA_NAME : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
+    schemaName: inventory ? inventory.verifierSchemaName : social ? SOCIAL_VERIFIER_SCHEMA_NAME : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA_NAME : VERIFIER_SCHEMA_NAME,
     schema: inventory ? inventory.verifier : social ? SOCIAL_VERIFIER_SCHEMA : attestCandidate ? DOCUMENTARY_VERIFIER_SCHEMA : VERIFIER_SCHEMA, maxOutputTokens: REFERENCE_MAX_OUTPUT.verifier }, options, metrics);
   if (verifierCall.ok === false) return fail((verifierCall as Extract<CallOutcome, { ok: false }>).code, 'verification');
-  const wire = inventory ? inventory.parseVerifier(verifierCall.result.text,manifest,
-    code=>options.timing?.observe({stage:'verifier',phase:'inventory_veto',issue:code})) : parseVerifier(verifierCall.result.text, attestCandidate, social);
+  // Phase 7C: a typed review keeps an explicit semantic veto apart from a broken response. Every outcome but `accepted` still stops
+  // factual publication; none triggers another model call or reservation.
+  const review = inventory ? inventory.reviewVerifier(verifierCall.result.text,manifest) : undefined;
+  if (review) {
+    const observe = (event: Readonly<Record<string, string | number>>) => options.timing?.observe({ stage: 'verifier', ...event });
+    if (review.kind === 'veto') {
+      const summary = inventoryIssueSummary(review.issues);
+      observe({ phase: 'inventory_veto', issue: review.issues[0].code, ...summary, contract: inventory!.version });
+      return fail('VERIFIER_INVENTORY_VETO', 'verification', { detail: summary.issues });
+    }
+    observe({ phase: 'inventory_review', outcome: review.kind, contract: inventory!.version,
+      ...(review.kind !== 'accepted' ? { reason: review.reason } : {}),
+      ...(review.kind === 'malformed' && review.issues?.length ? inventoryIssueSummary(review.issues) : {}) });
+    if (review.kind === 'malformed' || review.kind === 'binding') (metrics.at(-1) as any).outcome = 'malformed';
+    if (review.kind === 'malformed') return fail('VERIFIER_INVENTORY_MALFORMED', 'verification', { detail: review.reason });
+    if (review.kind === 'binding') return fail('VERIFIER_INVENTORY_BINDING_FAILED', 'verification', { detail: review.reason });
+    if (review.kind === 'coverage') return fail('VERIFIER_COVERAGE_REJECTED', 'verification', { detail: review.reason });
+  }
+  const wire = review?.kind === 'accepted' ? review.wire : review ? undefined : parseVerifier(verifierCall.result.text, attestCandidate, social);
   if (!wire) { (metrics.at(-1) as any).outcome = 'malformed'; return fail('VERIFIER_MALFORMED', 'verification'); }
   evidence.verifier = wire;
   // Conflicting evidence is cited by reference too; an unknown reference resolves to nothing, so the conflict cannot be proven.

@@ -101,7 +101,7 @@ export class NativeKnowledgeRuntime {
      * waitingConfigured reports whether ANY such selection can be true (lets the progress authority serve it). Default OFF. */
     waitingSelected?:(task:KnowledgeTask)=>boolean;
     waitingConfigured?:()=>boolean;
-    diagnostic?:(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>)=>unknown}) {
+    diagnostic?:(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED';reason?:string;elapsedMs?:number;ageMs?:number;remainingMs?:number;operations?:number}>)=>unknown}) {
     const db=options.db;const fetcher=options.fetcher||fetch;
     this.bindings=new NativeKnowledgeBindings(db,options.secret,options.connections);
     const metaOwnerAllowed = (s: KnowledgeScope, recipient: string) =>
@@ -213,7 +213,8 @@ export class NativeKnowledgeRuntime {
       {processing:()=>options.controls().processing,delivery:()=>options.controls().delivery},event=>this.event(event),
       ()=>knowledgeCycleTimeoutMs(CORRECTNESS_FIRST.windowMs));
   }
-  private event(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>){runOptionalDiagnostic(()=>this.options.diagnostic?.(Object.freeze(event)));}
+  private event(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED';
+    reason?:string;elapsedMs?:number;ageMs?:number;remainingMs?:number;operations?:number}>){runOptionalDiagnostic(()=>this.options.diagnostic?.(Object.freeze(event)));}
   /** Witnessed during admission, after exact recipient verification. No extra binding round-trip before routing. */
   private readonly historyBindings = new WeakMap<NativeKnowledgeAdmission, { recipient: string; key: string }>();
   async accept(ingress:NativeKnowledgeIngress):Promise<NativeKnowledgeAdmission|null>{

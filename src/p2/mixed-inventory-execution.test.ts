@@ -27,7 +27,8 @@ const cases = {
   fa:['هزینه Video Consultation چقدر است؟','چقدر طول می‌کشد؟','از کدام ورودی بروم؟',
     'هزینه این مشاوره برابر با 300 SEK است.','مدت آن 60 دقیقه است.','از ورودی Aurora 7 بروید.'],
 };
-type Options={legacy?:boolean; language?:keyof typeof cases; channel?:'telegram'|'whatsapp'; repeat?:boolean;
+type Options={legacy?:boolean; language?:keyof typeof cases; channel?:'telegram'|'whatsapp'|'instagram'|'messenger'; repeat?:boolean;
+  i2?:boolean|'throw'|'other'; issues?:(refs:string[],question:string)=>unknown[];
   turnId?:string; businessId?:number; doc?:string; fault?:string; issue?:string;
   edit?:(wire:any,stage:'answer'|'verifier')=>void};
 async function run(opts:Options={}) {
@@ -67,7 +68,7 @@ async function run(opts:Options={}) {
     trace.push('dispatch');
     if (fault==='timeout') throw new DOMException('timeout','AbortError');
     const refs=opts.legacy ? [...plan!.configuredIdentities,JSON.stringify([0,doc,'location',[]])].map((description,i)=>({id:'o'+i,description})) :
-      JSON.parse(body.input.split('Proposed requirements i1: ')[1].split('\n')[0]).map(({id,authority}:any)=>({id,authority,attribute:authority==='documentary'?'location':'configured'}));
+      JSON.parse(body.input.split(opts.i2===true?'Proposed requirements i2: ':'Proposed requirements i1: ')[1].split('\n')[0]).map(({id,authority}:any)=>({id,authority,attribute:authority==='documentary'?'location':'configured'}));
     const passages=body.input.split('\n').filter((s:string)=>s.startsWith('[E'));
     const units=refs.map(({id}:any,i:number)=>({id:'u'+i,text:texts[i],kind:'claim',modality:'descriptive',conditions:[],
       newParagraph:i>1,evidence:[passages.find((s:string)=>s.includes(['price:', 'duration:'][i]??'Aurora'))?.split(']')[0].slice(1)],addresses:[id]}));
@@ -77,7 +78,7 @@ async function run(opts:Options={}) {
         conflictingEvidence:[],status:'complete',coveredByUnits:[keys[i]],missingInformation:[]})),
       units:keys.map((unitKey:string)=>({unitKey,verdict:'ENTAILED',modalityCorrect:true,conditionsPreserved:true,languageCorrect:true,
         unsupportedAdditions:[],independentOfConflicts:true})),reply:{misleadingAsWhole:false},
-      candidate:{unitKeys:[...keys],notice:'none',coherentAndSafe:true},...(opts.legacy?{}:{issues:opts.issue?[opts.issue]:[]})};
+      candidate:{unitKeys:[...keys],notice:'none',coherentAndSafe:true},...(opts.legacy?{}:{issues:opts.issues?opts.issues(refs.map((r:any)=>r.id),question):opts.issue?[opts.issue]:[]})};
     opts.edit?.(wire,answer?'answer':'verifier');
     return {status:200,json:{id:'resp_'+bodies.length,status:'completed',model:'gpt-6.1-sol',
       output:[{content:[{type:'output_text',text:JSON.stringify(wire)}]}],
@@ -94,7 +95,9 @@ async function run(opts:Options={}) {
     reserveModelAttempt:async()=>{trace.push('attempt');},checkpoint:async()=>{}},async()=>fault!=='lost'||bodies.length<2,
     {listSources:async()=>assert.fail(),mixedAuthority:reader,configuredPolicyAuthority:()=>true,owner:()=>owner,
       transport,remainingMs:()=>60000,now:()=>0,diagnostic:e=>diagnostics.push(e),
-      ...(opts.legacy?{}:{inventoryKey:fault==='seal'?'bad':key})});
+      ...(opts.legacy?{}:{inventoryKey:fault==='seal'?'bad':key}),
+      ...(opts.i2===true?{inventoryVersion:()=>'i2' as const}:opts.i2==='throw'?{inventoryVersion:()=>{throw new Error('selector');}}:
+        opts.i2==='other'?{inventoryVersion:()=>'i3' as any}:{})});
   const sizes=bodies.map((body,i)=>{
     const bytes=Buffer.byteLength(JSON.stringify(body));
     assert.equal(hashes[i],createHash('sha256').update(JSON.stringify(body)).digest('hex'));
@@ -159,16 +162,22 @@ test('cross-tenant and cross-turn answer replay rejected before verification',as
 });
 
 for (const issue of ['omitted','misclassified','grouped','scope','ambiguous','condition','negation','exception','service','unsupported'])
-test('independent veto despite all IDs and positive candidate: '+issue,async()=>{
+test('independent veto despite all IDs: '+issue+' (Phase 7C: a positive candidate beside it is a contradiction, not a veto)',async()=>{
   const doc=issue==='grouped'?'Which entrance and which floor?':issue==='ambiguous'?'Which entrance should they use for it?':
     'Which entrance if I do not arrive before closing, unless staff approve?';
-  const x=await run({doc,issue,edit:(w,s)=>{
-    if (s==='answer' && issue==='service') w.reply[0].text='Haircut costs 300 SEK.';
-    if (s==='answer' && issue==='unsupported') w.reply[2].text='Use Aurora 7 beside the blue signs.';
-  }});
-  assert.equal(x.bodies.length,2);
-  assert.ok(x.diagnostics.some(d=>d.phase==='inventory_veto' && d.issue===issue));
-  assert.equal(x.result,null);
+  for (const safe of [false,true]) {
+    const x=await run({doc,issue,edit:(w,s)=>{
+      if (s==='answer' && issue==='service') w.reply[0].text='Haircut costs 300 SEK.';
+      if (s==='answer' && issue==='unsupported') w.reply[2].text='Use Aurora 7 beside the blue signs.';
+      if (s==='verifier') w.candidate.coherentAndSafe=safe;
+    }});
+    assert.equal(x.bodies.length,2,'no further model call after any rejection');
+    assert.equal(x.result,null);
+    if (!safe) assert.ok(x.diagnostics.some(d=>d.phase==='inventory_veto' && d.issue===issue && d.issues===issue && d.issueCount===1 &&
+      d.contract==='i1'),JSON.stringify(x.diagnostics.filter(d=>d.stage==='verifier')));
+    else assert.ok(x.diagnostics.some(d=>d.phase==='inventory_review' && d.outcome==='malformed' && d.reason==='contradiction' && d.issues===issue) &&
+      !x.diagnostics.some(d=>d.phase==='inventory_veto'));
+  }
 });
 
 test('claim, evidence, numbers and exact candidate vetoes survive correctly-shaped inventories',async()=>{
@@ -230,5 +239,147 @@ test('existing finalize and send authority rejects mutated bytes, revoked eligib
     assert.equal(await gate(stored,phase),false);
     eligible=true;allowed=false;
     assert.equal(await gate(stored,phase),false);
+  }
+});
+
+// ---------- Phase 7C: typed inventory review and the structured disagreement contract i2 (owner-selected; i1 stays default) ----------
+const reasonsOf = (x: { diagnostics: any[] }) => x.diagnostics.find(d => d.stage === 'result')?.reasons ?? [];
+const review = (x: { diagnostics: any[] }) => x.diagnostics.find(d => d.phase === 'inventory_review' || d.phase === 'inventory_veto');
+/** Every object node of a strict structured-output schema must close its properties and require all of them. */
+function strict(node: any, path = '$'): void {
+  if (!node || typeof node !== 'object') return;
+  if (node.type === 'object') {
+    assert.equal(node.additionalProperties, false, path);
+    assert.deepEqual([...node.required].sort(), Object.keys(node.properties).sort(), path);
+  }
+  for (const [k, v] of Object.entries(node)) if (v && typeof v === 'object') strict(v, path + '.' + k);
+}
+const docRange = (q: string, doc: string) => [q.indexOf(doc), q.indexOf(doc) + doc.length];
+
+for (const language of Object.keys(cases) as (keyof typeof cases)[]) for (const channel of ['telegram','whatsapp','instagram','messenger'] as const)
+test('7C i2 accepted: '+language+' '+channel+' — exact schema names, strict wire, two accounted calls',async()=>{
+  const x=await run({i2:true,language,channel,edit:(v,s)=>{if(s==='verifier') v.obligations.reverse();}});
+  assert.ok(x.result?.completeRequiredFacts,JSON.stringify(x.diagnostics.slice(-3)));
+  for (const text of cases[language].slice(3)) assert.ok(x.result.text.includes(text));
+  assert.deepEqual(x.bodies.map(b=>b.text.format.name),['odinlink_reference_answer_i2','odinlink_reference_verification_i2']);
+  for (const b of x.bodies) { strict(b.text.format.schema); assert.equal(b.text.format.strict,true); assert.equal(b.max_output_tokens,2048);
+    assert.match(b.text.format.name,/^[a-zA-Z0-9_-]{1,64}$/u); assert.ok(b.instructions.includes('Mixed-source authority contract i2'));
+    assert.ok(!b.instructions.includes('contract i1')); }
+  const items=x.bodies[1].text.format.schema.properties.issues.items;
+  assert.deepEqual(Object.keys(items.properties),['code','location','inventoryRef','start','end','category']);
+  assert.equal(items.properties.inventoryRef.enum.at(-1),'none');
+  assert.equal(items.properties.inventoryRef.enum.length,4,'three host rows plus none: no foreign reference can be expressed');
+  assert.deepEqual(x.trace,['attempt','reserve','dispatch','settle','attempt','reserve','dispatch','settle']);
+  assert.ok(x.diagnostics.some(d=>d.phase==='inventory_review' && d.outcome==='accepted' && d.contract==='i2'));
+});
+
+test('7C i2 cost estimate covers the larger wire; reservations stay byte-exact; instructions stay generic',async()=>{
+  const one=await run(), two=await run({i2:true});
+  const added=(x:any)=>x.diagnostics.find((d:any)=>d.stage==='admission' && d.outcome==='mixed_admitted').additionalBytes;
+  for (const i of [0,1]) assert.ok(two.sizes[i]-one.sizes[i] <= added(two)-added(one),`body ${i}: ${two.sizes[i]-one.sizes[i]} > ${added(two)-added(one)}`);
+  console.info('7C i1→i2 request bytes',one.sizes,two.sizes,'estimate',added(one),added(two),'quotes',one.quotes,two.quotes);
+  for (const b of two.bodies) for (const banned of ['TikTok','tiktok','funderar','boka en video','Hej!','Aurora'])
+    assert.ok(!b.instructions.includes(banned),banned);
+});
+
+test('7C default-off and fail-closed selection: absent, throwing or unknown revision keeps the exact i1 wire',async()=>{
+  const base=await run();
+  for (const i2 of [undefined,'throw','other'] as const) {
+    const x=await run({...(i2?{i2}:{})});
+    assert.ok(x.result,i2);
+    assert.deepEqual(x.bodies.map(b=>b.text.format.name),['odinlink_reference_answer_i1','odinlink_reference_verification_i1']);
+    assert.deepEqual(x.sizes,base.sizes,'byte-identical i1 requests');
+    assert.deepEqual(x.bodies.map(b=>b.instructions),base.bodies.map(b=>b.instructions));
+  }
+});
+
+test('7C missing issues field is malformed, never a veto and never approval (i1 and i2)',async()=>{
+  for (const i2 of [false,true]) {
+    const x=await run({i2,edit:(w,s)=>{if(s==='verifier') delete w.issues;}});
+    assert.equal(x.result,null); assert.equal(x.bodies.length,2);
+    assert.equal(review(x)?.outcome,'malformed'); assert.equal(review(x)?.reason,'issues_missing');
+    assert.ok(reasonsOf(x).includes('VERIFIER_INVENTORY_MALFORMED') && !reasonsOf(x).includes('VERIFIER_INVENTORY_VETO'));
+  }
+});
+
+test('7C i2 genuine omission: a structured veto with range and category; publication prohibited; no extra paid call',async()=>{
+  const doc='I am thinking of booking it. Is there anything I should bring for Zephyrine?';
+  const x=await run({i2:true,doc,issues:(_refs,q)=>{const [start,end]=docRange(q,doc);
+    return [{code:'omitted',location:'question',inventoryRef:'none',start,end,category:'preparation'}];},
+    edit:(w,s)=>{if(s==='verifier') w.candidate.coherentAndSafe=false;}});
+  assert.equal(x.result,null);
+  assert.deepEqual(x.trace,['attempt','reserve','dispatch','settle','attempt','reserve','dispatch','settle'],'semantic rejection reserves nothing more');
+  const v=review(x); const [start,end]=docRange(x.question,doc);
+  assert.equal(v.phase,'inventory_veto'); assert.equal(v.issues,'omitted'); assert.equal(v.issueCount,1);
+  assert.equal(v.issueDetails,`omitted:question:::${start}-${end}:preparation`);
+  assert.ok(reasonsOf(x).includes('VERIFIER_INVENTORY_VETO') && !reasonsOf(x).includes('VERIFIER_MALFORMED'));
+  assert.ok(!JSON.stringify(x.diagnostics).includes('Zephyrine'),'content-free');
+});
+
+test('7C i2 multiple simultaneous issues stay observable, with host row positions instead of wire references',async()=>{
+  const x=await run({i2:true,issues:(refs,q)=>[
+    {code:'scope',location:'inventory',inventoryRef:refs[1],start:-1,end:-1,category:'total_time'},
+    {code:'omitted',location:'question',inventoryRef:'none',start:0,end:3,category:'booking'},
+    {code:'unsupported',location:'candidate',inventoryRef:refs[2],start:-1,end:-1,category:'none'},
+    {code:'service',location:'service',inventoryRef:'none',start:0,end:q.length,category:'none'}],
+    edit:(w,s)=>{if(s==='verifier') w.candidate.coherentAndSafe=false;}});
+  const v=review(x);
+  assert.equal(v.issues,'scope,omitted,unsupported,service'); assert.equal(v.issueCount,4);
+  assert.equal(v.issueDetails.split('|')[0],'scope:inventory:r1:duration::total_time');
+  assert.equal(v.issueDetails.split('|')[2],'unsupported:candidate:r2:documentary::none');
+  assert.ok(!JSON.stringify(x.diagnostics).includes(x.bodies[1].text.format.schema.properties.issues.items.properties.inventoryRef.enum[0]));
+});
+
+test('7C i2 rejects unknown references, invalid ranges, invalid associations, unknown vocabularies and contradictions',async()=>{
+  const ok={code:'omitted',location:'question',inventoryRef:'none',start:0,end:5,category:'booking'};
+  const cases7c:[string,(refs:string[],q:string)=>unknown[]][]=[
+    ['issue_reference',()=>[{...ok,code:'scope',location:'inventory',inventoryRef:'R000000000000000000000000',start:-1,end:-1}]],
+    ['issue_reference',refs=>[{...ok,inventoryRef:refs[0]}]],                                   // omitted needs have no id
+    ['issue_reference',()=>[{...ok,code:'grouped',location:'inventory',start:-1,end:-1}]],      // an inventory defect needs its id
+    ['issue_reference',()=>[{...ok,location:'inventory',start:-1,end:-1}]],                     // omitted must locate the question
+    ['issue_reference',()=>[{...ok,category:'none'}]],                                          // omitted must name its kind
+    ['issue_reference',refs=>[{...ok,code:'scope',location:'inventory',inventoryRef:refs[0]}]],  // inventory defect with a range
+    ['issue_range',(_r,q)=>[{...ok,end:q.length+1}]],
+    ['issue_range',()=>[{...ok,start:5,end:5}]],
+    ['issue_range',()=>[{...ok,start:-1,end:4}]],
+    ['issue_range',()=>[{...ok,start:1.5}]],
+    ['issue_invalid',()=>[{...ok,code:'missing'}]],
+    ['issue_invalid',()=>[{...ok,category:'tiktok'}]],
+    ['issue_invalid',()=>[{...ok,location:'history'}]],
+    ['issue_invalid',()=>[{...ok,extra:1}]],
+    ['issue_invalid',()=>['omitted']],                                                          // the i1 shape is not i2
+    ['issue_count',()=>Array.from({length:9},()=>ok)],
+  ];
+  for (const [reason,issues] of cases7c) {
+    const x=await run({i2:true,issues,edit:(w,s)=>{if(s==='verifier') w.candidate.coherentAndSafe=false;}});
+    assert.equal(x.result,null); assert.equal(x.bodies.length,2);
+    assert.deepEqual([review(x)?.outcome,review(x)?.reason],['malformed',reason],JSON.stringify(issues(['a','b','c'],'q')));
+  }
+  const contradiction=await run({i2:true,issues:()=>[ok]});                                     // positive attestation beside a defect
+  assert.deepEqual([review(contradiction).outcome,review(contradiction).reason,review(contradiction).issues],['malformed','contradiction','omitted']);
+});
+
+test('7C binding and coverage failures are classified apart from malformed responses',async()=>{
+  const expect=async(edit:(w:any)=>void,outcome:string,reason:string,code:string)=>{
+    const x=await run({i2:true,edit:(w,s)=>{if(s==='verifier') edit(w);}});
+    assert.equal(x.result,null); assert.deepEqual([review(x)?.outcome,review(x)?.reason],[outcome,reason]); assert.ok(reasonsOf(x).includes(code));
+  };
+  await expect(w=>w.obligations.pop(),'binding','obligation_count','VERIFIER_INVENTORY_BINDING_FAILED');
+  await expect(w=>w.obligations[1]=structuredClone(w.obligations[0]),'binding','obligation_reference','VERIFIER_INVENTORY_BINDING_FAILED');
+  await expect(w=>w.obligations[1].authority='price','binding','obligation_authority','VERIFIER_INVENTORY_BINDING_FAILED');
+  await expect(w=>w.obligations[2].attribute='configured','binding','obligation_attribute','VERIFIER_INVENTORY_BINDING_FAILED');
+  await expect(w=>w.obligations[0].attribute='location','binding','configured_identity','VERIFIER_INVENTORY_BINDING_FAILED');
+  await expect(w=>w.obligations[1].coveredByUnits=['U1'],'binding','unit_association','VERIFIER_INVENTORY_BINDING_FAILED');
+  await expect(w=>w.obligations[2].coveredByUnits=[],'coverage','obligation_uncovered','VERIFIER_COVERAGE_REJECTED');
+  await expect(w=>w.obligations[2].coveredByUnits=['U3','U3'],'coverage','duplicate_coverage','VERIFIER_COVERAGE_REJECTED');
+  await expect(w=>{w.units[0].verdict=7;},'malformed','verifier_shape','VERIFIER_INVENTORY_MALFORMED');
+});
+
+test('7C broad mixed request with greeting, service context and a tentative booking intention: accepted when the verifier agrees',async()=>{
+  for (const language of ['en','sv'] as const) {
+    const x=await run({i2:true,language,doc:language==='en'?'I am thinking of booking. Is there anything I should know before my first visit?':
+      'Jag funderar på att boka. Finns det något jag behöver veta inför mitt första besök?'});
+    assert.ok(x.result?.completeRequiredFacts,JSON.stringify(x.diagnostics.slice(-3)));
+    assert.equal((x.result as any).coverage.length,3);
   }
 });

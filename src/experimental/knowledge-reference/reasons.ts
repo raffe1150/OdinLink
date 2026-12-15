@@ -42,6 +42,11 @@ export const REASON_CODES = [
   'SEGMENTS_COUPLED',
   // Call 2 contract and binding
   'VERIFIER_MALFORMED',
+  // Phase 7C inventory review (mixed i1/i2): an explicit, valid semantic veto is not a malformed response.
+  'VERIFIER_INVENTORY_VETO',
+  'VERIFIER_INVENTORY_MALFORMED',
+  'VERIFIER_INVENTORY_BINDING_FAILED',
+  'VERIFIER_COVERAGE_REJECTED',
   'VERIFIER_BINDING_MISMATCH',
   'VERIFIER_NO_OBLIGATIONS',
   'VERIFIER_OBLIGATION_UNIT_UNKNOWN',

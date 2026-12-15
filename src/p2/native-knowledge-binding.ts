@@ -101,6 +101,14 @@ export class NativeKnowledgeBindings {
    * credential together. A credential lookup completed earlier cannot certify
    * a turn that was superseded while awaiting that lookup. */
   async resolveDispatch(task: KnowledgeTask) {
+    const read = await this.dispatchRead(task);
+    return read.kind === 'ok' ? read.value : null;
+  }
+  /** The same single witness as resolveDispatch, with a content-free classification of a refusal (Phase 7C diagnostics only;
+   * every non-ok kind refuses exactly where resolveDispatch returns null). */
+  async dispatchRead(task: KnowledgeTask): Promise<
+    | { kind: 'ok'; value: NonNullable<ReturnType<NativeKnowledgeBindings['currentConnection']>> }
+    | { kind: 'binding' | 'turn' | 'connection' }> {
     const s = task.scope;
     const read = this.db.from('odin_conversations');
     let row: any;
@@ -117,14 +125,16 @@ export class NativeKnowledgeBindings {
         .eq('tenant.connections.provider',s.channel).eq('tenant.connections.status','connected')
         .eq('tenant.connections.reconnect_required',false).maybeSingle());
       const tenant = row?.tenant;
-      if (Number(tenant?.id) !== s.businessId || !Array.isArray(tenant?.connections) || tenant.connections.length > 1) return null;
+      if (Number(tenant?.id) !== s.businessId || !Array.isArray(tenant?.connections) || tenant.connections.length > 1) return { kind: 'connection' };
       c = tenant.connections.length === 1 ? resolveStoredChannelConnection(tenant.connections[0])
         : s.channel === 'telegram' ? legacyTelegramConnection(s.businessId, tenant) : null;
     }
     const stored = this.boundRow(s, row);
-    if (!stored || Number(row.knowledge_sequence) !== task.sequence || row.knowledge_account !== s.providerAccount ||
-      row.knowledge_channel !== s.channel) return null;
-    return this.currentConnection(stored.binding, c);
+    if (!stored) return { kind: 'binding' };
+    if (Number(row.knowledge_sequence) !== task.sequence || row.knowledge_account !== s.providerAccount ||
+      row.knowledge_channel !== s.channel) return { kind: 'turn' };
+    const value = this.currentConnection(stored.binding, c);
+    return value ? { kind: 'ok', value } : { kind: 'connection' };
   }
   async canonicalKey(scope:KnowledgeScope):Promise<string> { return (await this.stored(scope))?.key || ''; }
   async eventTime(task:KnowledgeTask):Promise<number|null> {

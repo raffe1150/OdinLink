@@ -18,6 +18,10 @@ export type WaitingHandle={checkpoint?(ok:boolean):void;progress(stage:WaitingSt
 export type WaitingSchedule=(run:()=>void,delayMs:number)=>()=>void;
 const schedule:WaitingSchedule=(run,ms)=>{const timer=setTimeout(run,ms);timer.unref();return ()=>clearTimeout(timer);};
 const idle:WaitingHandle={progress:()=>{},stop:()=>{}};
+/** One content-free diagnostic line. Timing fields are integers in milliseconds; `reason` is a fixed vocabulary. */
+export type WaitingEvent={stage:string;turnId:string;channel:string;outcome?:string;durationMs?:number;
+  reason?:string;elapsedMs?:number;ageMs?:number;remainingMs?:number;operations?:number};
+type WaitingTiming=Partial<Pick<WaitingEvent,'reason'|'elapsedMs'|'ageMs'|'remainingMs'|'operations'>>;
 /** Small bounded side task, not a queue. All claim/dedup authority stays durable.
  * No promise from this module is awaited by execution or final publication. */
 export class SmartWaitingCoordinator {
@@ -25,9 +29,9 @@ export class SmartWaitingCoordinator {
   private variants=new Map<string,number>();
   constructor(private readonly options:{controls:()=>WaitingControls;authority:NativeKnowledgeProgressAuthority;
     send:(target:NonNullable<Awaited<ReturnType<NativeKnowledgeProgressAuthority['dispatchTarget']>>>,text:string,signal:AbortSignal)=>Promise<DeliveryOutcome>;
-    schedule?:WaitingSchedule;diagnostic?:(event:{stage:string;turnId:string;channel:string;outcome?:string;durationMs?:number})=>unknown}){}
+    schedule?:WaitingSchedule;diagnostic?:(event:WaitingEvent)=>unknown}){}
   private controls(){try{const c=this.options.controls();return Number.isSafeInteger(c.delayMs)&&c.delayMs>=1000&&c.delayMs<=10000?c:{enabled:false,delayMs:5000};}catch{return {enabled:false,delayMs:5000};}}
-  private event(task:KnowledgeTask,stage:string,outcome?:string){runOptionalDiagnostic(()=>this.options.diagnostic?.({stage,turnId:task.turnId,channel:task.scope.channel,durationMs:Math.max(0,Date.now()-task.acceptedAt),...(outcome?{outcome}:{})}));}
+  private event(task:KnowledgeTask,stage:string,outcome?:string,timing:WaitingTiming={}){runOptionalDiagnostic(()=>this.options.diagnostic?.({stage,turnId:task.turnId,channel:task.scope.channel,durationMs:Math.max(0,Date.now()-task.acceptedAt),...(outcome?{outcome}:{}),...timing}));}
   /** Without an anchor: the existing globally configured behaviour (delay from the first reported stage). With an anchor: the
    * acknowledgement is due at anchorAt + targetMs (a recovered worker past that time attempts at once), gated by the anchor's own
    * enabled() instead of the global flag. Durable claim, authority and dedup rules are identical for both. */
@@ -69,6 +73,34 @@ export class SmartWaitingCoordinator {
           anchor ? { active, observe: name => this.event(task,name) } : undefined);
         if(!claim)return;
         this.event(task,'waiting_claimed');
+        if(anchor){
+          // Phase 7C: consolidated post-claim authorization with an explicit transport reserve inside the same lease.
+          const lease=claim.until;
+          this.event(task,'waiting_claim_returned',undefined,{remainingMs:lease-Date.now()});
+          const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(Math.max(1,lease-Date.now()))]);
+          this.event(task,'waiting_reauthorization_started',undefined,{remainingMs:lease-Date.now()});
+          const authorized=await this.options.authority.authorizeDispatch(task.scope,claim,task,signal);
+          const timing={elapsedMs:authorized.elapsedMs,remainingMs:authorized.remainingMs,operations:authorized.operations,
+            ...(authorized.ageMs===undefined?{}:{ageMs:authorized.ageMs})};
+          this.event(task,'waiting_reauthorization_completed',authorized.ok?'authorized':'refused',
+            {...timing,...(authorized.ok?{}:{reason:(authorized as Extract<typeof authorized,{ok:false}>).reason})});
+          const refusal=!authorized.ok?(authorized as Extract<typeof authorized,{ok:false}>).reason:
+            stage!==phase?'stage_changed':signal.aborted?'aborted':!enabled()?'disabled':Date.now()>=lease?'lease_expired':
+            authorized.transportBy-Date.now()<1?'transport_budget_insufficient':undefined;
+          if(refusal){
+            this.event(task,'waiting_'+refusal,undefined,{...timing,reason:refusal});
+            this.event(task,'waiting_dispatch_refused',refusal,{reason:refusal,remainingMs:lease-Date.now()});
+            deliveredOutcome={kind:'DEFINITIVELY_UNSENT',retryable:false};
+          } else {
+            const ok=authorized as Extract<typeof authorized,{ok:true}>;
+            const transport=AbortSignal.any([abort.signal,AbortSignal.timeout(Math.max(1,ok.transportBy-Date.now()))]);
+            const sentAt=Date.now();
+            enteredTransport=true;
+            this.event(task,'waiting_transport_started',undefined,{remainingMs:lease-sentAt});
+            deliveredOutcome=await this.options.send(ok.target,claim.text,transport);
+            this.event(task,'waiting_transport_result',deliveredOutcome.kind,{elapsedMs:Date.now()-sentAt,remainingMs:lease-Date.now()});
+          }
+        } else {
         const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(Math.max(1,claim.until-Date.now()))]);
         const target=await this.options.authority.dispatchTarget(task.scope,claim,signal,!!anchor);
         if(!target||stage!==phase||signal.aborted||!enabled()||Date.now()>=claim.until){
@@ -78,6 +110,7 @@ export class SmartWaitingCoordinator {
           enteredTransport=true;
           deliveredOutcome=await this.options.send(target,claim.text,signal);
           this.event(task,'waiting_transport_result',deliveredOutcome.kind);
+        }
         }
         const settled=await this.options.authority.settle(task.scope,claim,deliveredOutcome);
         this.event(task,'waiting_settlement_result',settled?'confirmed':'unconfirmed');

@@ -6326,7 +6326,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
     // Phase 7A.1 canary (default OFF): acceptance-anchored waiting for the exact owner conversation only.
     waitingSelected:task=>referenceWaitingSelected(task,referenceEngineConfig()),
     waitingConfigured:()=>referenceEngineConfig().waitingOwnerConversation!==undefined,
-    diagnostic:event=>console.log('[AsyncKnowledge]',event),
+    // Phase 7C: one JSON line per content-free event (an inspected object can wrap across log lines).
+    diagnostic:event=>console.log('[AsyncKnowledge]',JSON.stringify(event)),
     execute:async(task,context,current)=>{
       const execute = async () => {
       const {data,error}=await knowledgeDatabaseRead(supabase!.from('businesses').select('*').eq('id',task.scope.businessId).maybeSingle());
@@ -6343,6 +6344,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
         const tenantConfig=normalizeBusinessConfig(data);
         const mixedSelected = mixedReferenceSelected(task, process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
         const inventorySelected = mixedSelected && mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_INVENTORY_I1_OWNER_CONVERSATION);
+        // Phase 7C: structured disagreement contract i2, exact owner conversation only and only on top of i1 (default OFF).
+        const inventoryI2Selected = inventorySelected && mixedReferenceSelected(task,process.env.ODINLINK_KNOWLEDGE_INVENTORY_I2_OWNER_CONVERSATION);
         runOptionalDiagnostic(() => durableTiming('executor_invoked', { engine: 'reference' }));
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
@@ -6353,6 +6356,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           ...(mixedSelected ? {
             ...(inventorySelected ? {
               inventoryKey: process.env.P2_CONVERSATION_KEY_SECRET || '',
+              ...(inventoryI2Selected ? { inventoryVersion: (t: typeof task) =>
+                mixedReferenceSelected(t,process.env.ODINLINK_KNOWLEDGE_INVENTORY_I2_OWNER_CONVERSATION) ? 'i2' as const : 'i1' as const } : {}),
             } : {}),
             mixedAuthority: {
               requirePartition: true,

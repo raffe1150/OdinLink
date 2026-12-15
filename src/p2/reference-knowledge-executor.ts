@@ -20,7 +20,7 @@ import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, metaOwnerCan
 import { createHash } from 'node:crypto';
 import { MIXED_REFERENCE_INSTRUCTIONS, mixedReferenceResult, prepareMixedAuthority, type MixedAuthorityReader, type MixedCoverageRejection } from './mixed-reference-authority';
 import { buildRequirementInventory, INVENTORY_PROTOCOL, referencesMatchInventory } from './mixed-requirement-inventory';
-import { inventoryContract, inventoryInstructions, type HostInventory } from '../experimental/knowledge-reference/inventory-contract';
+import { inventoryContract, type HostInventory, type InventoryVersion } from '../experimental/knowledge-reference/inventory-contract';
 import { SERVICE_SELECTION_VERIFIER_INSTRUCTION } from '../ai/service-selection';
 import { envelopeDigest, inventoryRevision, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
@@ -478,6 +478,8 @@ export type ReferenceExecutorDeps = Readonly<{
   /** Phase 7A.1 owner-scoped waiting: report stage progress (and the extraction checkpoint the progress authority requires) for
    * this task. Default OFF. Never awaited by a stage, never part of any model or verifier budget. */
   progressReporting?: (task: KnowledgeTask) => boolean;
+  /** Phase 7C: inventory contract revision for this execution (owner-selected i2; anything else, absence or a throw keeps i1). */
+  inventoryVersion?: (task: KnowledgeTask) => InventoryVersion;
   /** True when the question (or its carried interpretation) belongs to a domain whose authority is the tenant's configured policy
    * (cancellation, configured catalog/prices, opening hours). Such tasks are never admitted: the existing engine answers them with the
    * configured policy as authoritative evidence, so an uploaded document cannot override it. */
@@ -572,7 +574,11 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       JSON.stringify(inventory.evidence.configured.map(r=>r.pin)) !== JSON.stringify(mixed.facts)))
     return refused('AUTHORITY_SNAPSHOT_FAILED');
   let region = 0;
-  const host: HostInventory | undefined = inventory && mixed ? {executionId:inventory.executionId,rows:inventory.meaning.requirements.map(r=>({
+  // Fixed once per execution: the estimate below and the pipeline's wire describe the same revision.
+  let inventoryVersion: InventoryVersion = 'i1';
+  try { inventoryVersion = deps.inventoryVersion?.(task) === 'i2' ? 'i2' : 'i1'; } catch { inventoryVersion = 'i1'; }
+  const host: HostInventory | undefined = inventory && mixed ? {executionId:inventory.executionId,
+    ...(inventoryVersion === 'i2' ? {version:'i2' as const,questionLength:task.input.question.length} : {}),rows:inventory.meaning.requirements.map(r=>({
     id:r.id,authority:r.kind,start:r.start,end:r.end,text:r.text,
     // These are server-only compatibility locators. The exact span retains all qualifiers.
     ...(r.kind==='documentary' ? {region:region++} : {
@@ -582,14 +588,20 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   // Unrepresentable legacy coverage must fail before spend.
   if (host?.rows.some(r=>r.authority==='documentary' ? r.text.length>145 || r.text.trim()!==r.text :
       !r.configuredIdentity || r.configuredIdentity.length>300)) return refused('CONFIGURED_POLICY_REFUSED');
-  const contract = host && inventoryContract(host);
+  let contract: ReturnType<typeof inventoryContract> | undefined;
+  if (host?.version === 'i2') {
+    // An i2 inventory whose ranges do not index the exact question is refused before any spend (the existing engine answers).
+    try { contract = inventoryContract(host); } catch { return refused('AUTHORITY_SNAPSHOT_FAILED'); }
+  } else contract = host && inventoryContract(host);
   const records = mixed ? [...a.records, ...mixed.sources] : a.records;
   const mixedScope = mixed ? { configuredIdentities: mixed.configuredIdentities, documentaryRegions: mixed.regions,
     ...(mixed.configuredRequirements ? { configuredRequirements: mixed.configuredRequirements } : {}) } : undefined;
   // Closed-set selection only; absent → instructions and the conservative cost estimate are exactly as before.
   const selectionNote = mixed?.serviceSelected ? '\n' + SERVICE_SELECTION_VERIFIER_INSTRUCTION : '';
   if (mixed) {
-    const added = bytes(selectionNote) + (contract ? bytes(JSON.stringify(mixed.sources)) + bytes(inventoryInstructions) +
+    const added = bytes(selectionNote) + (contract ? bytes(JSON.stringify(mixed.sources)) +
+      // i2 counts its instructions as sent (JSON-escaped); i1 keeps its exact previous estimate.
+      (contract.version === 'i2' ? bytes(JSON.stringify(contract.instructions)) : bytes(contract.instructions)) +
       bytes(JSON.stringify(contract.projection)) + Math.max(bytes(JSON.stringify(contract.answer)),bytes(JSON.stringify(contract.verifier))) + 1024 :
       bytes(JSON.stringify(mixed.sources)) + bytes(MIXED_REFERENCE_INSTRUCTIONS) + bytes(JSON.stringify(mixedScope)) + (mixed.configuredRequirements ? 1024 : 0));
     const extra = worstNano(added) - worstNano(0);
@@ -664,7 +676,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       ...(shared ? { reuseOwnershipWithinMs: REFERENCE_SHARED_BUDGET.ownershipReuseMs } : {}) }), revalidate, now, documentaryReliability: !mixed,
     ...(socialConduct ? { socialConduct: true } : {}),
     ...(numberFree ? { numberFreeRestatement: true } : {}),
-    ...(mixed ? {mixedAuthority: { inventory:host, instructions: (host ? inventoryInstructions : MIXED_REFERENCE_INSTRUCTIONS) + selectionNote, scope: mixedScope!,
+    ...(mixed ? {mixedAuthority: { inventory:host, instructions: (contract ? contract.instructions : MIXED_REFERENCE_INSTRUCTIONS) + selectionNote, scope: mixedScope!,
       review: (published, evidence) => {
         typed = mixedReferenceResult(task,mixed,pinned,published,evidence,(text,value,exact) => {
           const numbers = numbersIn(text, [a.language!]);
