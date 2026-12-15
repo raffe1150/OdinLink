@@ -54,7 +54,7 @@ export type KnowledgeDelivery = Readonly<{
   state: DeliveryState; fence: number; lease: Lease | null; attempts: number; maxAttempts: number;
   providerMessageId: string | null; customerDelivery: 'UNCONFIRMED';
 }>;
-export type TurnIdentity = Readonly<{ turnId: string; eventId: string; sequence: number; acceptedAt: number; expiresAt: number; taskId: string | null }>;
+export type TurnIdentity = Readonly<{ publicationV2?: boolean; turnId: string; eventId: string; sequence: number; acceptedAt: number; expiresAt: number; taskId: string | null }>;
 export type Acceptance = Readonly<{ identity: TurnIdentity; task: KnowledgeTask | null; inserted: boolean }>;
 export type TaskToken = Readonly<{ taskId: string; owner: string; fence: number }>;
 export type DeliveryToken = Readonly<{ deliveryId: string; owner: string; fence: number }>;

@@ -337,7 +337,7 @@ test('managed general conversation installs only with the installed routing stag
 for (const scenario of [
   'ordinary', 'disabled', 'above six', 'ten second cutoff', 'delayed intake', 'ordinary headroom', 'insufficient',
   'late receipt', 'completion grace', 'settlement timeout', 'parent cancellation', 'lost before dispatch',
-  'lost after settlement', 'slow ownership', 'slow client',
+  'lost after settlement', 'slow ownership', 'slow client', '7B',
 ]) test('adaptive routing — '+scenario, async t => {
   const { readSemanticRoutingConfig, SemanticRoutingRuntime } = await import('./understanding/routing/runtime');
   const previous = process.env.ODINLINK_SEMANTIC_ROUTING_CONTRACT;
@@ -394,13 +394,13 @@ for (const scenario of [
   const result = await runtime.route({businessId:3,channel:'telegram',conversationId:'1',turnKey:'one',spendKey:ident.requestKey,
     message:input.message,signal:controller.signal,context:{activeBooking:null},legacy:{knowledgeAdmitted:true,explicitAction:false},
     ...(scenario === 'ordinary' ? {} : {mixedRequirements:true,mixedOwnerScope:'selected'}),
-    ...(scenario === 'disabled' ? {} : {mixedTiming:{reference:REFERENCE_ADMISSION,acceptedAt,computeDeadlineAt:acceptedAt+60000,current:async()=>{
+    ...(scenario === 'disabled' ? {} : {mixedTiming:{reference:REFERENCE_ADMISSION,acceptedAt,computeDeadlineAt:acceptedAt+(scenario === '7B' ? 87000 : 60000),current:async()=>{
       ++checks;
       if (checks === 1) tick(scenario === 'slow ownership' ? 9900 : 100);
       return scenario !== 'lost before dispatch' && !(scenario === 'lost after settlement' && checks === 2);
     }}}),
   });
-  const success = ['above six','delayed intake','completion grace'].includes(scenario);
+  const success = ['7B','above six','delayed intake','completion grace'].includes(scenario);
   assert.equal(result.outcome,success?'ok':'unavailable');
   assert.equal(observations[0].mixedTransportMs,adaptive ? scenario === 'insufficient' ? 0 : budget : undefined);
   if (scenario === 'insufficient') return assert.deepEqual(events,[]);

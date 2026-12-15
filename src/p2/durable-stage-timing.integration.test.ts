@@ -96,7 +96,7 @@ async function harness(t: TestContext, plan: Plan) {
     const stage = wire.text?.format?.name === 'odinlink_knowledge_source_exhaustive_v2' || /ENTAILMENT/u.test(instructions) ? 'verification' : 'extraction';
     assert.equal(wire.model, 'gpt-6.1-sol'); assert.ok(options.signal instanceof AbortSignal && !options.signal.aborted);
     const task = db.rows.tasks.get(taskId)!;
-    const record = { stage, timeoutMs: options.timeout, generationRemainingMs: knowledgeExecutionDeadline(task) - 1_500 - Date.now(), outcome: 'pending' };
+    const record = { stage, timeoutMs: options.timeout, generationRemainingMs: knowledgeExecutionDeadline(task) - (plan.windowMs === 120_000 ? 6_000 : 1_500) - Date.now(), outcome: 'pending' };
     calls.push(record);
     const data = JSON.parse(wire.input[0].content);
     if (stage === 'extraction') {
@@ -404,4 +404,13 @@ test('regression: a non-v2 durable task never selects Sol and gets no durable st
   const h = await harness(t, { publicationV2: false, extractionMs: 25_000 });
   await h.run().catch(() => null);
   assert.deepEqual(h.calls, []); assert.equal(h.owner.reservations.size, 0);
+});
+
+test('7B durable managed permit and SDK share the 30s cap through both slow stages', async t => {
+  const h = await harness(t, {windowMs:120_000, preMs:17_000, extractionMs:29_000, betweenStagesMs:3_000, verificationMs:29_000});
+  const delivery = await h.run();
+  assert.deepEqual(h.calls.map(c=>[c.stage,c.outcome]),[['extraction','completed'],['verification','completed']]);
+  assert.ok(h.calls.every(c=>c.timeoutMs>29_000 && c.timeoutMs<=29_500));
+  assert.equal(delivery?.text,FACT);
+  assert.deepEqual(h.owner.events,['reserve','settle','reserve','settle']);
 });

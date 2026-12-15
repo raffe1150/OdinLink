@@ -867,15 +867,18 @@ test('7A shared budget is default OFF and selected only for the exact owner conv
 });
 
 /** A late turn (the 2026-12-15 production shape): the answer stage starts with 42 s left before the 60 s compute deadline. */
-async function lateTurn(opts: { shared: boolean; answer: number; verifier?: number; handoff?: number; start?: number }) {
+async function lateTurn(opts: { strict?: boolean; reserveDelay?: number; shared: boolean; answer: number; verifier?: number; handoff?: number; start?: number }) {
   let now = opts.start ?? 18_000;
   const h = harness({ answer: COMPLETE, verifier: approve(true) }, { now: () => now });
   const dispatches: { role: string; timeoutMs: number }[] = [];
   const diagnostics: Readonly<Record<string, unknown>>[] = [];
   let currentCalls = 0;
-  const result = await executeReferenceKnowledgeTask(task(), { ...h.ctx(), deadlineAt: 60_000 } as any,
+  const t = opts.strict ? { ...task(), publicationV2: true, expiresAt: 120_000 } : task();
+  const ctx = h.ctx();
+  const result = await executeReferenceKnowledgeTask(t, { ...ctx, expiresAt: t.expiresAt, deadlineAt: opts.strict ? 105_000 : 60_000,
+    reserveModelAttempt: async () => { now += opts.reserveDelay ?? 0; await ctx.reserveModelAttempt(); } } as any,
     async () => { currentCalls++; now += 150; return true; }, {
-      ...h.deps, ...(opts.shared ? { sharedBudget: () => true } : {}),
+      ...h.deps, ...(opts.strict ? { remainingMs: () => 87_000 - now } : {}), ...(opts.shared ? { sharedBudget: () => true } : {}),
       diagnostic: event => { diagnostics.push(event); if (event.phase === 'manifest_prepared') now += opts.handoff ?? 0; },
       transport: async (body, signal, project, deadlineAt) => {
         const role = dispatches.length ? 'verifier' : 'answer';
@@ -1009,4 +1012,26 @@ test('7A.1 progress ends before publication even when the answer fails; no ackno
     async () => true, { ...h.deps, progressReporting: () => true });
   assert.deepEqual(r, { admitted: true, result: null });
   assert.deepEqual(progress, ['extraction', null]);
+});
+
+for (const duration of [23_000, 29_000]) test('7B independently verified slow stages at ' + duration + 'ms, including after flag rollback', async () => {
+  const r = await lateTurn({ strict: true, shared: duration === 23_000, answer: duration, verifier: duration, handoff: 3_000, start: 17_850 });
+  assert.ok(r.result.admitted && r.result.result?.independentlyVerified);
+  assert.deepEqual(r.dispatches.map(d => d.role), ['answer', 'verifier']);
+  for (const d of r.dispatches) assert.ok(d.timeoutMs > duration && d.timeoutMs <= 29_500);
+  assert.ok(r.end <= 81_000);
+  assert.equal(r.money.filter(e => e.startsWith('settle:')).length, 2);
+});
+
+test('7B refuses depleted admission and insufficient dispatch time, retains a timed-out verifier, never publishes', async () => {
+  const depleted = await lateTurn({ strict: true, shared: true, start: 23_000, answer: 100 });
+  assert.deepEqual(depleted.dispatches, []);
+  assert.deepEqual(depleted.money, []);
+  const stalled = await lateTurn({ strict: true, shared: false, answer: 100, reserveDelay: 5000 });
+  assert.deepEqual(stalled.dispatches, []);
+  assert.deepEqual(stalled.money, ['attempt']);
+  const late = await lateTurn({ strict: true, shared: true, answer: 22_575, verifier: 30_000 });
+  assert.ok(late.result.admitted && !late.result.result);
+  assert.equal(late.dispatches.length, 2);
+  assert.ok(late.money.includes('retain:h-verification'));
 });

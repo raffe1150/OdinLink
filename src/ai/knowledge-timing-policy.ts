@@ -1,3 +1,4 @@
+import { CORRECTNESS_FIRST as cf } from '../p2/correctness-first';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { AiRequestQueue } from './request-queue';
@@ -104,7 +105,10 @@ export const accuracyFirstExtractionAllowance = (generationMs: number, policy: K
 export const DURABLE_EXTENDED_STAGE_TIMING = Object.freeze({
   version: 'durable-extended-stages-v1', windowMs: 75_000, extractionMs: 30_000, verificationReserveMs: 22_000,
   betweenStagesMs: 2_000, extractionDispatchMs: 12_000 });
-export type DurableStageTiming = typeof DURABLE_EXTENDED_STAGE_TIMING;
+export const CORRECTNESS_STAGE_TIMING = Object.freeze({
+  version: 'correctness-first-v1', windowMs: cf.windowMs, extractionMs: cf.answerMs,
+  verificationReserveMs: cf.verifierMs, betweenStagesMs: cf.handoffMs, extractionDispatchMs: cf.dispatchFloorMs });
+export type DurableStageTiming = typeof DURABLE_EXTENDED_STAGE_TIMING | typeof CORRECTNESS_STAGE_TIMING;
 /** Per-request cap of a managed Sol stage under the durable policy (re_extraction is an extraction). */
 export const durableStageCapMs = (stage: string, timing: DurableStageTiming = DURABLE_EXTENDED_STAGE_TIMING): number =>
   stage === 'verification' ? timing.verificationReserveMs : timing.extractionMs;

@@ -1,3 +1,4 @@
+import { CORRECTNESS_FIRST, correctnessTask } from './correctness-first';
 import { configuredResultProtocol, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeOperation, knowledgeOperationSignal, knowledgeExecutionDeadline, KNOWLEDGE_OPERATION_LIMITS } from './knowledge-operation';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
@@ -131,6 +132,7 @@ export class KnowledgeRunner {
       this.event(claimed, 'claimed');
       return await inDurableTrace(claimedTrace, async () => {
         if (claimed.state !== 'VERIFIED') {
+          let executing = true;
           let checkpoint = claimed.checkpoint;
           const order: Checkpoint[] = ['planning', 'retrieval', 'extraction'];
           const deadlineAt = knowledgeExecutionDeadline(claimed);
@@ -172,7 +174,9 @@ export class KnowledgeRunner {
                   if (order.indexOf(stage) <= order.indexOf(checkpoint!)) return;
                   if (!await timeDurableWork('checkpoint', () =>
                     knowledgeOperation(()=>this.repository.checkpoint(scope, token, stage),{signal:executionSignal}), { stage })) {
-                    abort.abort(); throw new Error('knowledge_checkpoint_rejected');
+                    // A detached optional checkpoint may race a completed execution's VERIFIED transition.
+                    if (executing) abort.abort();
+                    throw new Error('knowledge_checkpoint_rejected');
                   }
                   checkpoint = stage; current();
                 },
@@ -181,7 +185,7 @@ export class KnowledgeRunner {
             if (!claimed.publicationV2 || signal.aborted) throw error;
             this.event(claimed, 'execution_error');
             result = fallback();
-          }
+          } finally { executing = false; }
           result ??= fallback();
           current();
           if (!result) { this.event(claimed, await knowledgeOperation(()=>this.repository.fail(scope, token),{signal}) ? 'failed' : 'lease_lost'); return null; }
@@ -201,7 +205,7 @@ export class KnowledgeRunner {
             if (claimed.finalizationOutcomeV1 && this.repository.finalizeWithOutcome) return this.repository.finalizeWithOutcome(scope, token);
             const delivery = await this.repository.finalize(scope, token);
             return delivery ? { kind: 'COMMITTED', delivery } : { kind: 'REFUSED', reason: 'LEGACY_UNCLASSIFIED' };
-          }, { signal, deadlineAt: claimed.expiresAt, timeoutMs: 15000 }));
+          }, { signal, deadlineAt: correctnessTask(claimed) ? claimed.expiresAt - CORRECTNESS_FIRST.deliveryMs : claimed.expiresAt, timeoutMs: 15000 }));
         emitDurableTiming(claimedTrace.turn, 'finalization_outcome', {
           outcome: outcome.kind, ...(outcome.kind === 'REFUSED' ? { reason: outcome.reason } : {}),
         });

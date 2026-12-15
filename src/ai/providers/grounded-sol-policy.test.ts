@@ -1,3 +1,4 @@
+import { CORRECTNESS_STAGE_TIMING, type DurableStageTiming } from '../knowledge-timing-policy';
 /** Brain V2 Phase 2: the Sol spend policy binds the Phase 2 schema variants to the request's own wire data.
  * MOCKED SDK and SCRIPTED budget owner only: no real model call, no real accounting. */
 import test, { beforeEach, afterEach } from 'node:test';
@@ -16,10 +17,10 @@ beforeEach(() => { savedEnv = { ...process.env }; process.env.OPENAI_API_KEY = '
 afterEach(() => { configureKnowledgeBudgetOwner(); for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k]; Object.assign(process.env, savedEnv); });
 
 const grounded = { version: 'grounded-reasoning-v1', facts: [], premises: [], conclusions: [{ id: 'c1' }] };
-function captureProfile() {
+function captureProfile(durableTiming?: DurableStageTiming) {
   // The managed production profile is the Sol selection that serves source-exhaustive verification (durable publication v2).
   const profile = captureKnowledgeModelProfile({ ...binding, provider: 'openai', nativeForeground: false, natural: false, durable: true,
-    durablePublicationV2: true, extractionProtocol: 'v2', verificationProtocol: 'source-exhaustive-v2', documentary: true, operational: false,
+    durablePublicationV2: true, durableTiming, extractionProtocol: 'v2', verificationProtocol: 'source-exhaustive-v2', documentary: true, operational: false,
     current: async () => true }, env);
   assert.equal(profile.id, 'sol-knowledge-v2');
   return profile;
@@ -128,4 +129,12 @@ test('a schema that does not match the wire data (added, removed or widened) is 
   ];
   for (const [name, stage, data, schemaFrom] of cases) await assert.rejects(generateWithOpenAi(request(stage, data, schemaFrom)), /strict_schema/u, name);
   assert.equal(calls, 0); assert.deepEqual(owner.events, []);
+});
+
+test('7B only the captured durable profile can issue a 30s verifier permit', () => {
+  const permit = (timing?: DurableStageTiming) =>
+    knowledgeStageOptions(captureProfile(timing),'verification',binding,Date.now()+30_000,30_000);
+  assert.throws(() => permit(), /stage_cap/);
+  assert.throws(() => permit({...CORRECTNESS_STAGE_TIMING}), /stage_cap/);
+  assert.ok(permit(CORRECTNESS_STAGE_TIMING).knowledgeExecution);
 });

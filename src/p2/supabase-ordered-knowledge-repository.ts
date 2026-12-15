@@ -54,7 +54,7 @@ export class SupabaseOrderedKnowledgeRepository extends SupabaseKnowledgeLifecyc
       (['STALE', 'BLOCKED'].includes(data.disposition) && (data.inbox || data.task))) throw new Error('knowledge_invalid_ordered_response');
     const i = data.inbox;
     const time = (v: unknown) => { const n = Date.parse(String(v)); if (!Number.isFinite(n)) throw new Error('knowledge_invalid_database_time'); return n; };
-    const acceptance: Acceptance | null = i ? snapshot({ identity: { turnId: i.knowledge_turn_id, eventId: i.provider_event_id,
+    const acceptance: Acceptance | null = i ? snapshot({ identity: { ...(i.knowledge_publication_v2 === true ? { publicationV2: true } : {}), turnId: i.knowledge_turn_id, eventId: i.provider_event_id,
       sequence: Number(i.knowledge_sequence), acceptedAt: time(i.knowledge_accepted_at), expiresAt: time(i.knowledge_expires_at), taskId: data.task?.id ?? null },
       task: await this.task(scope, data.task), inserted: data.inserted }) : null;
     return snapshot({ disposition: data.disposition, mayAttach: data.mayAttach, acceptance });

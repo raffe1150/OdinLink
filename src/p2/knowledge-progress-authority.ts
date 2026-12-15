@@ -1,3 +1,4 @@
+import { knowledgeOperation } from './knowledge-operation';
 import { boundedInteger, requireId, snapshot, type DeliveryOutcome, type KnowledgeScope, type TaskToken } from './knowledge-lifecycle';
 import { NativeKnowledgeBindings, databaseNativeConnections, type NativeConnectionResolver } from './native-knowledge-binding';
 import { messengerReplyWindowOpen, nativeProviderEligible } from './native-knowledge-transport';
@@ -39,17 +40,47 @@ export class NativeKnowledgeProgressAuthority {
       account:scope.providerAccount,key:current.key,taskId:after!.id,turnId:after!.turnId,sequence:after!.sequence,
       owner:token.owner,fence:token.fence,checkpoint:after!.checkpoint!,bindingMac:current.binding.mac,checkedAt:new Date().toISOString()};
   }
-  async claim(scope:KnowledgeScope,token:TaskToken,text:string,signal:AbortSignal,leaseMs=3000):Promise<ProgressClaim|null>{
+  async claim(scope:KnowledgeScope,token:TaskToken,text:string,signal:AbortSignal,leaseMs=3000,
+    owner?: { active: () => boolean; observe: (stage: string) => void }):Promise<ProgressClaim|null>{
     if(!this.enabled()||signal.aborted)return null;
     scope=snapshot(scope);token=snapshot(token);requireId(token.owner);boundedInteger(token.fence,1,Number.MAX_SAFE_INTEGER);boundedInteger(leaseMs,1,5000);
     if(typeof text!=='string'||!text.trim()||text.length>240)throw new Error('knowledge_progress_bounds');
-    const bounded=AbortSignal.any([signal,AbortSignal.timeout(1000)]);
-    const authority=await this.receipt(scope,token,bounded);if(!authority)return null;
+    // Only collect eligibility again after a local timeout BEFORE the RPC and a
+    // fresh, scoped negative outbox read. No claim/transport promise is retried.
+    let authority: Awaited<ReturnType<NativeKnowledgeProgressAuthority['receipt']>> = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal.aborted || !this.enabled() || (owner && !owner.active())) return null;
+      const limit = owner ? 5000 : 1000;
+      const until = Date.now() + limit;
+      const timeout = AbortSignal.timeout(limit);
+      const bounded = AbortSignal.any([signal, timeout]);
+      try {
+        authority = await knowledgeOperation(s => this.receipt(scope, token, s), {signal: bounded, timeoutMs: limit});
+      } catch (error) {
+        if (!timeout.aborted && Date.now() < until) { owner?.observe('waiting_authority_refused'); throw error; }
+      }
+      if (signal.aborted || !this.enabled() || (owner && !owner.active())) return null;
+      const expired = timeout.aborted || Date.now() >= until;
+      if (authority && !expired) break;
+      owner?.observe(expired ? 'waiting_authority_timeout' : 'waiting_authority_refused');
+      if (!owner || attempt || !expired) return null;
+      const absent = await knowledgeOperation(async () => {
+        const {data,error} = await this.options.db.from('odin_outbox').select('id').eq('business_id',scope.businessId)
+          .eq('conversation_id',scope.conversationId).eq('channel',scope.channel).eq('knowledge_task_id',token.taskId)
+          .eq('knowledge_kind','progress').maybeSingle();
+        return !error && data === null;
+      }, {signal, timeoutMs: 1000});
+      if (!absent || !owner.active()) return null;
+      owner.observe('waiting_preclaim_retry');
+      authority = null;
+    }
+    // checkedAt is minted after all reads. PostgreSQL still enforces the original one-second freshness bound.
+    if (!authority || signal.aborted || (owner && !owner.active())) return null;
     const {data,error}=await this.options.db.rpc('odin_claim_knowledge_progress_v1',{p_business:scope.businessId,p_conversation:scope.conversationId,
       p_task:token.taskId,p_channel:scope.channel,p_account:scope.providerAccount,p_key:authority.key,p_owner:token.owner,
       p_task_fence:token.fence,p_text:text,p_receipt:authority,p_lease_ms:leaseMs});
     if(error)throw new Error('knowledge_progress_claim_failed');
-    if(!data)return null;
+    if(!data){owner?.observe('waiting_claim_refused');return null;}
     if(data.knowledge_kind!=='progress'||data.knowledge_state!=='SENDING'||data.business_id!==scope.businessId||data.conversation_id!==scope.conversationId||
       data.channel!==scope.channel||data.knowledge_task_id!==token.taskId||data.knowledge_owner!==token.owner||
       data.artifact?.progress_execution_v1?.fence!==token.fence||data.artifact?.progress_execution_v1?.owner!==token.owner||
@@ -68,11 +99,12 @@ export class NativeKnowledgeProgressAuthority {
   /** Fresh check immediately before guarded progress transport. Not a remote send
    * guarantee: a request already transmitted cannot be recalled on finalization.
    */
-  async dispatchTarget(scope:KnowledgeScope,claim:ProgressClaim,signal:AbortSignal){
+  async dispatchTarget(scope:KnowledgeScope,claim:ProgressClaim,signal:AbortSignal,owner=false){
     if(!this.enabled()||signal.aborted||claim.until<=Date.now())return null;
     scope=snapshot(scope);claim=snapshot(claim);
     const before=await this.bindings.resolve(scope);if(!before)return null;
-    const receipt=await this.receipt(scope,{taskId:claim.taskId,owner:claim.owner,fence:claim.taskFence},AbortSignal.any([signal,AbortSignal.timeout(1000)]));
+    const receipt=await this.receipt(scope,{taskId:claim.taskId,owner:claim.owner,fence:claim.taskFence},
+      AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,Math.min(owner ? 5000 : 1000,claim.until-Date.now())))]));
     if(!receipt||receipt.checkpoint!==claim.checkpoint)return null;
     const {data,error}=await this.options.db.from('odin_outbox').select('knowledge_state,knowledge_owner,knowledge_fence,knowledge_lease_until,artifact')
       .eq('business_id',scope.businessId).eq('conversation_id',scope.conversationId).eq('channel',scope.channel)
@@ -83,6 +115,8 @@ export class NativeKnowledgeProgressAuthority {
     const binding=await this.bindings.resolve(scope);
     const task=await this.repository.get(scope,claim.taskId);
     if (scope.channel === 'messenger' && (!task || !messengerReplyWindowOpen(await this.bindings.eventTime(task)))) return null;
+    const receiptAge = Date.now() - Date.parse(receipt.checkedAt);
+    if (owner && !(receiptAge >= 0 && receiptAge <= 1000)) return null;
     return binding&&binding.binding.mac===receipt.bindingMac && binding.connection.id===before.connection.id &&
       binding.connection.credential.accessToken===before.connection.credential.accessToken && task?.state==='RUNNING' && !task.result &&
       task.fence===claim.taskFence && task.lease?.owner===claim.owner && task.lease.until>Date.now() && task.expiresAt>Date.now() &&

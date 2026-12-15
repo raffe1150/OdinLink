@@ -1,3 +1,4 @@
+import { CORRECTNESS_FIRST, correctnessTask } from './correctness-first';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { KnowledgeTask } from './knowledge-lifecycle';
 import { timeDurableWork } from './durable-knowledge-trace';
@@ -12,7 +13,8 @@ export function knowledgeCycleTimeoutMs(maxExecutionMs:number):number {
   if(!Number.isSafeInteger(maxExecutionMs)||maxExecutionMs<1000||maxExecutionMs>120000)throw new Error('knowledge_invalid_execution_limit');
   return Math.max(KNOWLEDGE_OPERATION_LIMITS.cycleMs,maxExecutionMs+2*KNOWLEDGE_OPERATION_LIMITS.databaseMs+1000);
 }
-export function knowledgeExecutionDeadline(task:Pick<KnowledgeTask,'acceptedAt'|'expiresAt'>):number {
+export function knowledgeExecutionDeadline(task:Pick<KnowledgeTask,'acceptedAt'|'expiresAt'|'publicationV2'>):number {
+  if (correctnessTask(task)) return task.acceptedAt + CORRECTNESS_FIRST.computeMs;
   // Candidate allowance for final source checks, eligibility, send and
   // settlement, each separately bounded below. This is a scheduling reserve,
   // not a production latency percentile or a guarantee of successful delivery.

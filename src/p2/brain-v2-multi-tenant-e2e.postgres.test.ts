@@ -15,7 +15,7 @@ import { approvedWaitingText } from './smart-waiting-presentation';
 import { deliverKnowledge } from './knowledge-runner';
 import { safeUnavailableKnowledge } from './knowledge-lifecycle';
 import { configureDurablePublicationScope } from './durable-publication-scope';
-import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected } from './reference-knowledge-executor';
+import { executeReferenceKnowledgeTask, referenceEngineConfig, referenceEngineSelected, referenceWaitingSelected, referenceSharedBudgetSelected } from './reference-knowledge-executor';
 import { brainV2ProductionWiring, MANAGED_OPENAI_BASE_URL } from '../ai/brain-v2-production-wiring';
 import { SemanticRoutingRuntime, readSemanticRoutingConfig } from '../ai/understanding/routing/runtime';
 import { canonicalInboundSpendKey, canonicalMessageSpendPossible, configureCanonicalMessageSpend, configureKnowledgeBudgetOwner,
@@ -150,8 +150,12 @@ const entitle = (b: number, status = 'active') => pg.sql(`insert into ai_money.e
 
 before(async () => {
   Object.assign(process.env, { META_WHATSAPP_APP_ID: WA_APP, META_APP_ID: WA_APP, META_APP_SECRET: 'synthetic-messenger-app' });
-  pg = new DisposableNativeKnowledgeDatabase();
-  pg.sql('insert into public.businesses values (3),(101),(202),(303) on conflict do nothing;');
+  const baseline = readFileSync('tests/security/production-shaped-fixture.sql','utf8')
+    .replace(/^CREATE TABLE public\.(?:knowledge_sources|channel_connections)\b.*;$/gmu, '');
+  pg = new DisposableNativeKnowledgeDatabase(baseline);
+  pg.sql("insert into public.businesses(id,business_name) values (101,'A'),(202,'B'),(303,'C');");
+  for (const f of ['supabase/migrations/20260908212500_create_tenant_safe_knowledge_sources.sql',
+    'supabase/migrations/20260908220200_harden_knowledge_sources_grants.sql']) pg.sql(readFileSync(f,'utf8'));
   pg.sql(readFileSync('docs/designs/durable-knowledge-publication-migration-package/durable-publication-v2.sql', 'utf8'));
   pg.sql(`alter table public.businesses add column if not exists telegram_bot_token text;
     create table if not exists public.channel_connections(business_id bigint,provider text,provider_account_id text,status text,reconnect_required boolean,token_expires_at timestamptz);`);
@@ -159,6 +163,13 @@ before(async () => {
     'supabase/migrations/20261112123601_knowledge_re_extraction_stage.sql', 'docs/designs/tierb-natural-ai-money-migration-package/tierb-natural-stages-v1.sql',
     'docs/designs/sol-understanding-ai-money-migration-package/sol-routing-stage-v1.sql',
     'docs/designs/publication-v2-tenant-general-migration-package/publication-v2-tenant-general-v1.sql']) pg.sql(readFileSync(f, 'utf8'));
+  assert.equal(pg.sql("SELECT md5(prosrc) FROM pg_proc WHERE oid='ai_money.transition_core_v2(text,text,text,jsonb,jsonb)'::regprocedure;"),
+    '0a3fdc69c18452b1795ac68b80393141');
+  for (const f of ['docs/designs/configured-semantic-carriage-package/forward.sql',
+    'supabase/migrations/20261202191534_odin_authority_readers.sql',
+    'supabase/migrations/20261203090000_odin_mixed_reference_producer.sql',
+    'docs/designs/verified-finalization-outcome-v1/forward.sql']) pg.sql(readFileSync(f,'utf8'));
+  pg.sql("SET odin.approved_knowledge_progress_safety_v1='yes';\n" + readFileSync('docs/designs/knowledge-progress-safety-v1/progress-safety-v1.sql.draft', 'utf8'));
   pg.sql(`insert into ai_money.operators(account_id,owner_id,approval_ref,provider_account_ref,rates_version,billing_profile,input_bound_approved,enabled,valid_until,
      monthly_nano_usd,emergency_nano_usd,request_nano_usd,turn_nano_usd,warning_bps)
    values('${ACCOUNT}','owned-durable-test','${APPROVAL}','${PROJECT}','${KNOWLEDGE_SOL_RATES.version}','openai-standard-nonregional-30m-v1',true,true,
@@ -301,8 +312,6 @@ test('7A canary: only the owner-scoped task uses the single-read ownership witne
 });
 
 test('7A.1 owner-scoped waiting on every native channel: one localized acknowledgement while processing, then the verified answer; PostgreSQL refuses late and duplicate progress', async () => {
-  // The reviewed, unapplied progress-safety draft (the exact migration proposal) installed on top of durable publication v2.
-  pg.sql("SET odin.approved_knowledge_progress_safety_v1='yes';\n" + readFileSync('docs/designs/knowledge-progress-safety-v1/progress-safety-v1.sql.draft', 'utf8'));
   const shared = runtime; const waitingRuns: string[] = [];
   runtime = new NativeKnowledgeRuntime({ db: pg.db as any, secret: 'synthetic-binding-secret-0123456789abcdef', controls: () => nativeAsyncControls(ASYNC as any),
     connections: async (b, c) => connection(b, c) as any, sources: sources as any, fetcher: fetchMock, brainV2Tenant,
@@ -343,4 +352,84 @@ test('7A.1 owner-scoped waiting on every native channel: one localized acknowled
     assert.deepEqual(sent.slice(before).map(m => m.text), [TEXT]);
   } finally { runtime = shared; }
   assert.ok(waitingRuns.length >= 4);
+});
+
+test('7B PostgreSQL admission is exact-owner only, original deadlines and paid-attempt fences survive rollback', async () => {
+  const b = 101, channel = 'telegram', n = 75;
+  const scope = await runtime.bindings.ensure(b,channel,account(b,channel),recipient(b,channel,n));
+  const owner = [b,channel,scope.conversationId].join(':');
+  const controls = { ...ASYNC, ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_OWNER_CONVERSATION: owner,
+    ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_EXECUTION_MS: '120000' };
+  const shared = runtime;
+  const deadlines:number[]=[], events:string[]=[];
+  const config=referenceEngineConfig({...BRAIN,ODINLINK_KNOWLEDGE_REFERENCE_WAITING_OWNER_CONVERSATION:owner,
+    ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION:owner});
+  const selectedWaiting=(task:Parameters<typeof referenceWaitingSelected>[0])=>referenceWaitingSelected(task,config);
+  let delayEligibility=false;
+  const beforeMessages=sent.length;
+  runtime = new NativeKnowledgeRuntime({db:pg.db as any,secret:'synthetic-binding-secret-0123456789abcdef',
+    controls:()=>nativeAsyncControls(controls),connections:async (b,c)=>connection(b,c) as any,
+    sources:sources as any,brainV2Tenant,
+    fetcher:async(input,init)=>{
+      if(delayEligibility && String(input).endsWith('/getMe')){
+        delayEligibility=false;
+        await new Promise(resolve=>setTimeout(resolve,2100));
+      }
+      return fetchMock(input,init);
+    },
+    waiting:()=>({enabled:false,delayMs:5000}),waitingSelected:selectedWaiting,waitingConfigured:()=>true,
+    waitingSchedule:run=>{run();return ()=>{};},
+    singleReadOwnership:t=>referenceSharedBudgetSelected(t,config),
+    diagnostic:e=>{events.push(e.stage);if(e.stage==='waiting_attempt')delayEligibility=true;},
+    execute:async(task,context,current)=>{
+      deadlines.push(context.deadlineAt!-task.acceptedAt);
+      const binding=wiring.referenceBinding!;
+      const r=await executeReferenceKnowledgeTask(task,context,current,{...binding,listSources:b=>sources.list(b),
+        progressReporting:selectedWaiting,sharedBudget:t=>referenceSharedBudgetSelected(t,config),
+        transport:async(...args)=>{
+          if(selectedWaiting(task) && !events.includes('waiting_transport_result'))await new Promise(resolve=>setTimeout(resolve,3300));
+          return binding.transport(...args);
+        }});
+      return r.admitted ? r.result : null;
+    }});
+  try {
+    const other=await message(b,channel,n+1);
+    if(other.duplicate)throw new Error('duplicate');
+    assert.equal(other.task.expiresAt-other.task.acceptedAt,75_000);
+    const selected=await message(b,channel,n);
+    if(selected.duplicate)throw new Error('duplicate');
+    assert.equal(selected.task.expiresAt-selected.task.acceptedAt,120_000);
+    assert.deepEqual(deadlines,[60_000,87_000]);
+    assert.equal(selected.task.result?.independentlyVerified,true);
+    assert.equal(selected.task.modelAttempts,2);
+    assert.equal(selected.task.maxModelAttempts,4);
+    assert.deepEqual(sent.slice(beforeMessages).map(m=>m.text===TEXT?'final':approvedWaitingText('sv',m.text)?'waiting':'unexpected'),
+      ['final','waiting','final']);
+    for(const name of ['waiting_selected','waiting_timer_armed','waiting_due','waiting_attempt','waiting_claimed',
+      'waiting_transport_result','waiting_settlement_result'])assert.equal(events.filter(e=>e===name).length,1,name);
+    assert.equal(delayEligibility,false);
+    const duplicate=await shared.beginIntake(selected.ingress,QUESTION);
+    assert.equal(duplicate?.run,false);
+    assert.equal(duplicate?.admission.result.acceptance?.identity.publicationV2,true);
+    assert.equal(duplicate?.admission.result.acceptance?.identity.expiresAt,selected.task.expiresAt);
+    const ingress={...selected.ingress,eventId:'recovery-'+randomUUID(),order:{atMs:selected.order.atMs+1000,sequence:selected.order.sequence!+1}};
+    const intake=await runtime.beginIntake(ingress,QUESTION);
+    assert.ok(intake?.run);
+    const task=(await runtime.attach(intake.admission,{question:QUESTION,language:'sv',history:[]}))!.acceptance!.task!;
+    await runtime.finishIntake(intake.admission,'reconcile');
+    const claimed=await runtime.repository.claim(scope,task.id,'first-worker',15000);
+    assert.ok(claimed);
+    const token={taskId:task.id,owner:'first-worker',fence:claimed.fence};
+    assert.ok(await runtime.repository.reserveModelAttempt(scope,token));
+    assert.ok(await runtime.repository.interrupt!(scope,token));
+    assert.equal(await shared.runner.run(scope,task.id),null,'respects the database interruption backoff');
+    await new Promise(resolve=>setTimeout(resolve,1100));
+    const before=dispatches.length;
+    const delivery=await shared.runner.run(scope,task.id);
+    assert.equal(delivery?.text,safeUnavailableKnowledge('sv').text);
+    assert.equal(dispatches.length,before);
+    const after=await shared.repository.get(scope,task.id);
+    assert.equal(after?.expiresAt,task.acceptedAt+120_000);
+    assert.equal(after?.modelAttempts,1);
+  } finally { runtime=shared; }
 });

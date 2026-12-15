@@ -73,6 +73,25 @@ test('trusted progress authority: real signed bindings, new PostgreSQL claim RPC
     assert.equal(await authority.claim(f.scope,f.token,'No late waiting.',signal()),null);
     assert.equal(await authority.settle(f.scope,claim,{kind:'API_ACCEPTED',providerMessageId:'synthetic-inflight'}),true);
   });
+  await t.test('7B slow collection still mints a fresh receipt, timeout retries only before the sole claim',async()=>{
+    for (const delay of [2100, 5200]) {
+      const f=await fixture('telegram'), before=newRpcCalls, events:string[]=[];
+      let first=true;
+      const slow=new NativeKnowledgeProgressAuthority({db,secret,enabled:()=>true,connections:resolver,
+        fetcher:async(input,options)=>{
+          if (first) { first=false; await new Promise(resolve=>setTimeout(resolve,delay)); }
+          return fetcher(input,options);
+        }});
+      const claim=await slow.claim(f.scope,f.token,'Checking information.',signal(),5000,
+        {active:()=>true,observe:e=>events.push(e)});
+      assert.ok(claim,events.join(','));
+      assert.deepEqual(events,delay>5000?['waiting_authority_timeout','waiting_preclaim_retry']:[]);
+      assert.equal(newRpcCalls,before+1);
+      assert.equal((await slow.dispatchTarget(f.scope,claim,signal()))?.recipient,f.recipient);
+      assert.equal(await slow.settle(f.scope,claim,{kind:'AMBIGUOUS'}),true);
+      assert.equal(await authority.claim(f.scope,f.token,claim.text,signal()),null);
+    }
+  });
   await t.test('wrong fence, missing checkpoint and revoked connection cannot mint a progress receipt',async()=>{
     const missing=await fixture('telegram',false);const beforeMissing=newRpcCalls;
     assert.equal(await authority.claim(missing.scope,missing.token,'Check',signal()),null);assert.equal(newRpcCalls,beforeMissing);

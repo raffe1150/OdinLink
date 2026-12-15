@@ -183,3 +183,20 @@ test('7A.1 cancellation, supersession and completion stop the acknowledgement be
   const bad=accepted(16_000);assert.equal(f.coordinator.begin(bad,new AbortController().signal,{...f.anchor(bad),targetMs:60_000}).progress('extraction'),undefined);
   assert.equal(f.claims,0);assert.deepEqual(f.sent,[]);
 });
+
+test('7B due while checkpoint pending: only a live successful checkpoint may release one attempt', async () => {
+  for (const result of ['ok','refused','completed','superseded']) {
+    const f=anchoredFixture(), t=accepted(17_000,{checkpoint:null}), parent=new AbortController();
+    const h=f.coordinator.begin(t,parent.signal,{...f.anchor(t),requireCheckpoint:true});
+    h.progress('extraction'); await f.fire();
+    assert.equal(f.claims,0);
+    if(result==='completed')h.progress(null);
+    if(result==='superseded')parent.abort();
+    h.progress('verification');
+    h.checkpoint!(result!=='refused');
+    await f.fire();
+    assert.equal(f.claims,result==='ok'?1:0);
+    assert.equal(f.sent.length,result==='ok'?1:0);
+    h.stop();
+  }
+});

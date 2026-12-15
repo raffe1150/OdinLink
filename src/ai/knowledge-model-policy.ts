@@ -1,3 +1,4 @@
+import { CORRECTNESS_FIRST } from '../p2/correctness-first';
 import { assertMetaCanaryDispatchCurrent, assertMetaCanarySpendKey, failMetaCanaryPaidStage, metaOwnerCanarySpendActive } from './owner-canary-spend';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -5,7 +6,7 @@ import { knowledgeSchemaOptionsFromWire, knowledgeStructuredOutput } from './kno
 import { isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './source-exhaustive-coverage';
 import type { UnifiedAiGenerationRequest } from './providers/provider';
 import { managedKnowledgeDefault } from './model-routing';
-import { ACCURACY_FIRST_POLICY, durableStageCapMs, knowledgeStageCapMs } from './knowledge-timing-policy';
+import { ACCURACY_FIRST_POLICY, CORRECTNESS_STAGE_TIMING, type DurableStageTiming, durableStageCapMs, knowledgeStageCapMs } from './knowledge-timing-policy';
 import { durableTiming, timeDurableWork } from '../p2/durable-knowledge-trace';
 
 export const KNOWLEDGE_SOL_PROFILE = 'sol-low-v1' as const;
@@ -216,7 +217,7 @@ export function sentEvidenceCurrent(sent: readonly KnowledgeRequestEvidence[], c
 type Selection = { binding: KnowledgeModelBinding; owner?: Owner; current?: CurrentCheck; used: Set<Stage>; settled: Set<Stage>; failed: boolean;
   /** Stages this profile dispatches on Sol through owner permits; captured once. */ managed: ReadonlySet<Stage>;
   /** Captured verifier protocol; the Sol verifier schema must match it exactly. */ verificationProtocol: string;
-  /** Captured for the durable publication-v2 scope only: the sole selection that may carry a durable stage cap. */ durable?: true };
+  /** Captured for the durable publication-v2 scope only: the sole selection that may carry a durable stage cap. */ durable?: true; correctness?: true };
 const LEGACY_STAGES: ReadonlySet<Stage> = new Set(['extraction', 'verification']);
 const CANARY_STAGES: ReadonlySet<Stage> = new Set(['extraction', 're_extraction']);
 const profiles = new WeakMap<KnowledgeModelProfile, Selection>();
@@ -226,6 +227,7 @@ export function captureKnowledgeModelProfile(input: KnowledgeModelBinding & {
   extractionProtocol: string; verificationProtocol: string; documentary: boolean; operational: boolean;
   current?: CurrentCheck;
   durablePublicationV2?: boolean;
+  durableTiming?: DurableStageTiming;
 }, env: NodeJS.ProcessEnv = process.env): KnowledgeModelProfile {
   if (input.durablePublicationV2) return captureSolProduction(input);
   if ((!env.ODINLINK_KNOWLEDGE_MODEL_PROFILE || env.ODINLINK_KNOWLEDGE_MODEL_PROFILE === 'off') &&
@@ -311,7 +313,8 @@ function captureSolProduction(input: Parameters<typeof captureKnowledgeModelProf
   const profile: KnowledgeModelProfile = Object.freeze({ id: KNOWLEDGE_SOL_PRODUCTION_PROFILE });
   profiles.set(profile, { binding: Object.freeze({ businessId: input.businessId, turnId: input.turnId, requestKey: input.requestKey }), owner,
     current: input.current, used: new Set(), settled: new Set(), failed: false, managed: PRODUCTION_STAGES,
-    verificationProtocol: input.verificationProtocol, ...(durableEligible ? { durable: true as const } : {}) });
+    verificationProtocol: input.verificationProtocol, ...(durableEligible ? { durable: true as const } : {}),
+    ...(durableEligible && input.durableTiming === CORRECTNESS_STAGE_TIMING ? { correctness: true as const } : {}) });
   return profile;
 }
 /** Stages a captured profile dispatches on Sol (content-free diagnostics). */
@@ -357,7 +360,7 @@ export function knowledgeStageOptions(profile: KnowledgeModelProfile, stage: str
   check(stage !== 're_extraction' || selection.settled.has('extraction'), 're_extraction_without_extraction');
   const now = Date.now();
   check(Number.isFinite(deadlineAt) && deadlineAt > now, 'deadline');
-  check(stageCapMs === undefined || selection.durable === true && stageCapMs === durableStageCapMs(stage), 'stage_cap');
+  check(stageCapMs === undefined || selection.durable === true && stageCapMs === durableStageCapMs(stage, selection.correctness ? CORRECTNESS_STAGE_TIMING : undefined), 'stage_cap');
   const permitDeadlineAt = stageCapMs === undefined ? deadlineAt : Math.min(deadlineAt, now + stageCapMs);
   selection.used.add(stage as Stage);
   const permit = Object.freeze({ profile: profile.id, stage: stage as Stage });
@@ -447,7 +450,9 @@ export async function executeKnowledgeGeneration<T>(request: UnifiedAiGeneration
     // checks consume that same window before the SDK sees its remainder.
     const deadlineAt = durableManagedStageDeadline(request.knowledgeExecution) ??
       Math.min(state.deadlineAt, Date.now() + (state.stageCapMs ?? knowledgeStageCapMs(state.stage)));
-    const dispatchFloorMs = state.stage === 'verification' || state.stageCapMs !== undefined
+    const margin = state.selection.correctness ? CORRECTNESS_FIRST.settlementMarginMs : 0;
+    const dispatchFloorMs = state.selection.correctness ? CORRECTNESS_FIRST.dispatchFloorMs + margin
+      : state.stage === 'verification' || state.stageCapMs !== undefined
       ? ACCURACY_FIRST_POLICY.verificationDispatchMs : 1;
     check(deadlineAt - Date.now() >= dispatchFloorMs, 'dispatch_allowance');
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(1, deadlineAt - Date.now()))]);
@@ -494,7 +499,7 @@ export async function executeKnowledgeGeneration<T>(request: UnifiedAiGeneration
     check(sha256Wire(wire) === requestSha256, 'wire_mutated');
     const admittedQuote = quote, admittedReservationId = reservationId;
     const dispatchAt = Date.now();
-    const providerTimeoutMs = deadlineAt - dispatchAt;
+    const providerTimeoutMs = deadlineAt - dispatchAt - margin;
     durableTiming('provider_dispatch', { ...timing, deadlineAt, providerTimeoutMs,
       requestBytes: inputTokenProxy - 2048, outputTokenLimit: 8192 });
     const pendingResponse = send(wire, signal, providerTimeoutMs, owner.providerProjectId);

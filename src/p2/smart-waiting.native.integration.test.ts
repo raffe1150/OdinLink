@@ -25,7 +25,20 @@ const config={id:77,businessId:77,businessName:'Synthetic studio',language:'en',
 const secret='synthetic-p2-native-secret-at-least-32-bytes';
 
 test('Smart Waiting through four actual native entries, PostgreSQL safety and independent verified publication',async t=>{
-  const pg=new DisposableNativeKnowledgeDatabase();t.after(()=>pg.close());const oldFetch=globalThis.fetch;const oldFlags=[process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE,process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES,process.env.META_APP_ID,process.env.META_WHATSAPP_APP_ID,process.env.META_APP_SECRET];
+  // The runtime uses transition_v2 even for legacy admissions. Install it before the first inbound event.
+  const baseline = readFileSync('tests/security/production-shaped-fixture.sql','utf8')
+    .replace(/^CREATE TABLE public\.knowledge_sources\b.*;$/mu, '');
+  const pg=new DisposableNativeKnowledgeDatabase(baseline);
+  t.after(()=>pg.close());
+  pg.sql("INSERT INTO public.businesses(id,business_name) VALUES (77,'Synthetic studio'),(88,'Synthetic second tenant');");
+  for (const path of [
+    'supabase/migrations/20260908212500_create_tenant_safe_knowledge_sources.sql',
+    'supabase/migrations/20260908220200_harden_knowledge_sources_grants.sql',
+    'docs/designs/durable-knowledge-publication-migration-package/durable-publication-v2.sql',
+    'supabase/migrations/20261202191534_odin_authority_readers.sql',
+    'supabase/migrations/20261203090000_odin_mixed_reference_producer.sql',
+  ]) pg.sql(readFileSync(path,'utf8'));
+  const oldFetch=globalThis.fetch;const oldFlags=[process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE,process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES,process.env.META_APP_ID,process.env.META_WHATSAPP_APP_ID,process.env.META_APP_SECRET];
   t.after(()=>{globalThis.fetch=oldFetch;['ODINLINK_EVIDENCE_FIRST_KNOWLEDGE','ODINLINK_GROUNDED_NATURAL_RESPONSES','META_APP_ID','META_WHATSAPP_APP_ID','META_APP_SECRET'].forEach((k,i)=>{if(oldFlags[i]===undefined)delete process.env[k];else process.env[k]=oldFlags[i];});b.reset();});
   process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE='true';process.env.ODINLINK_GROUNDED_NATURAL_RESPONSES='false';process.env.META_APP_ID='789';process.env.META_APP_SECRET='synthetic-messenger-app';process.env.META_WHATSAPP_APP_ID='789';
   for(const level of ['log','warn','error','info'] as const)t.mock.method(console,level,()=>{});
@@ -247,8 +260,6 @@ test('Smart Waiting through four actual native entries, PostgreSQL safety and in
   });
 
   await t.test('opted-in verification failure and source revocation after waiting publish one safe final through each adapter', async () => {
-    pg.sql('insert into public.businesses values (3);');
-    pg.sql(readFileSync('docs/designs/durable-knowledge-publication-migration-package/durable-publication-v2.sql','utf8'));
     config.id = config.businessId = 3;
     for (const connection of connections.values()) (connection as { businessId: number }).businessId = 3;
     controls = {...controls, publicationV2:true, fiveAttempts:true, admissionTenants:new Set([3])};

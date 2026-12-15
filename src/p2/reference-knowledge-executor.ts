@@ -1,3 +1,4 @@
+import { CORRECTNESS_FIRST, correctnessAllowance, correctnessTask } from './correctness-first';
 /**
  * Reference Knowledge Engine — production adapter (Production Integration Phase 1). DEFAULT OFF.
  *
@@ -113,7 +114,7 @@ export function referenceAdaptiveExtractionSelected(task: KnowledgeTask, config:
 export function referenceSharedBudgetSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
   const { businessId, channel, conversationId } = task.scope;
   return config.sharedBudgetOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
-    task.publicationV2 === true && task.expiresAt - task.acceptedAt === 75_000 &&
+    task.publicationV2 === true && (task.expiresAt - task.acceptedAt === 75_000 || correctnessTask(task)) &&
     canonicalMessageSpendActive(businessId, task.acceptedAt);
 }
 
@@ -123,7 +124,7 @@ export function referenceSharedBudgetSelected(task: KnowledgeTask, config: Refer
 export function referenceWaitingSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
   const { businessId, channel, conversationId } = task.scope;
   return config.waitingOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
-    task.publicationV2 === true && task.expiresAt - task.acceptedAt === 75_000 &&
+    task.publicationV2 === true && (task.expiresAt - task.acceptedAt === 75_000 || correctnessTask(task)) &&
     canonicalMessageSpendActive(businessId, task.acceptedAt);
 }
 
@@ -283,9 +284,14 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     if (deadlineAt === undefined) throw new Error('reference_stage_deadline');
     const observe = (phase: string, since: number, outcome: string) =>
       input.observe?.({ stage: request.role, phase, durationMs: now() - since, outcome });
-    const checkDeadline = () => {
+    // Charge preflight against the same stage and leave settlement headroom.
+    const strict = correctnessTask(task);
+    const transportDeadline = deadlineAt - (strict ? CORRECTNESS_FIRST.settlementMarginMs : 0);
+    const checkDeadline = (beforeDispatch = true) => {
       signal.throwIfAborted();
       referenceTransportTimeout(deadlineAt, now);
+      if (strict && beforeDispatch && transportDeadline - now() < CORRECTNESS_FIRST.dispatchFloorMs)
+        throw new Error('reference_stage_headroom');
     };
     const checkOwnership = async (check: 'before_attempt' | 'before_dispatch' | 'after_settlement') => {
       const current = input.current;
@@ -372,7 +378,7 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
     account.dispatchedAt = started;
     observe('dispatch', started, 'started');
     try {
-      response = await input.transport(body, signal, projectId, deadlineAt);
+      response = await input.transport(body, signal, projectId, transportDeadline);
       account.providerMs = now() - started;
       observe('provider_completion', started, signal.aborted || now() >= deadlineAt ? 'returned_late' : 'received');
     } catch (error) {
@@ -409,9 +415,9 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
       throw error;
     }
     // A real receipt settles even after a timeout. It cannot authorize verification or publication.
-    checkDeadline();
+    checkDeadline(false);
     if (input.current) await checkOwnership('after_settlement');
-    checkDeadline();
+    checkDeadline(false);
     const out = (response.json.output ?? []).flatMap((o: any) => o.content ?? []).find((c: any) => c.type === 'output_text')?.text ?? '';
     return { text: out, status: response.json.status === 'completed' ? 'completed' : 'incomplete', model: String(response.json.model ?? ''),
       usage: { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedTokens, cacheWriteTokens: usage.cacheWriteTokens,
@@ -509,7 +515,9 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   }
   const now = deps.now ?? Date.now;
   const preparationStarted = now();
-  const deadlineAt = context.deadlineAt ?? knowledgeExecutionDeadline(task);
+  const strict = correctnessTask(task);
+  const deadlineAt = strict ? Math.min(context.deadlineAt ?? Infinity, knowledgeExecutionDeadline(task))
+    : context.deadlineAt ?? knowledgeExecutionDeadline(task);
   emit({ stage: 'preparation', phase: 'sources_started' });
   // Bracket independent catalog and document reads with the SAME monotonic
   // generation. A commit between them invalidates the snapshot, including ABA.
@@ -533,6 +541,10 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   if (mixed && (context.signal.aborted || after !== mixed.generation || listed.some(s => s.status !== 'deleted' && s.status !== 'ready'))) return refused('AUTHORITY_SNAPSHOT_FAILED');
   emit({ stage: 'preparation', phase: 'sources_listed', durationMs: now() - preparationStarted, remainingMs: deadlineAt - now() });
   const remainingMs = Math.min(deps.remainingMs(task), deadlineAt - now());
+  if (strict && correctnessAllowance('answer', remainingMs) === null) {
+    emit({ stage: 'admission', refusal: 'INSUFFICIENT_TIME' });
+    return { admitted: true, result: null }; // No fallback inference on a depleted durable window.
+  }
   const a = admit(task, listed, { remainingMs, maximumRequestNanoUsd: owner.maximumRequestNanoUsd, maximumTurnNanoUsd: owner.maximumTurnNanoUsd });
   if (!a.records) {
     emit({ stage: 'admission', refusal: a.refusal, estimate: a.estimate, ...(mixed ? { mixedAdmission: 'REFERENCE_ADMISSION_REFUSED' } : {}) });
@@ -615,7 +627,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   let shared = false;
   try { shared = deps.sharedBudget?.(task) === true; } catch { shared = false; }
   // The shared pool supersedes the older owner-only answer extension; never both.
-  const adaptive = !shared && deps.adaptiveExtraction?.(task) === true;
+  const adaptive = !strict && !shared && deps.adaptiveExtraction?.(task) === true;
   let extractionExtended = false;
   let coverageRejection: MixedCoverageRejection | undefined;
   let typed: ConfiguredResult | null = null;
@@ -632,8 +644,8 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
     if (!reporting) return;
     try { context.progress?.(stage, []); } catch { /* waiting never affects Knowledge */ }
   };
-  const checkpointing = reporting ? context.checkpoint('extraction').then(() => emit({ stage: 'progress', phase: 'checkpoint', outcome: 'recorded' }),
-    () => emit({ stage: 'progress', phase: 'checkpoint', outcome: 'refused' })) : undefined;
+  if (reporting) void context.checkpoint('extraction').then(() => emit({ stage: 'progress', phase: 'checkpoint', outcome: 'recorded' }),
+    () => emit({ stage: 'progress', phase: 'checkpoint', outcome: 'refused' }));
   const observeTiming = (event: Readonly<Record<string, unknown>>) => {
     emit(event);
     if (event.phase === 'stage_prepared') report(event.stage === 'answer' ? 'extraction' : event.stage === 'verifier' ? 'verification' : null);
@@ -665,6 +677,13 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       } }} : {}),
     timing: { signal: context.signal, computeDeadlineAt: deadlineAt, observe: observeTiming, stageDeadline: (role, startedAt) => {
       const remaining = deadlineAt - startedAt;
+      if (strict) {
+        const allowance = correctnessAllowance(role, remaining);
+        if (allowance === null) return null;
+        const cap = role === 'answer' ? CORRECTNESS_FIRST.answerMs : CORRECTNESS_FIRST.verifierMs;
+        emit({ stage: role, phase: 'correctness_allocation', allowanceMs: allowance, remainingMs: remaining });
+        return { deadlineAt: startedAt + allowance, origin: allowance === cap ? 'stage_ceiling' : 'compute_headroom' };
+      }
       if (shared) {
         // Phase 7A (owner-scoped canary): one bounded pool for both calls, computed from the real time left at each stage start.
         const allowance = referenceSharedStageBudgetMs(role, remaining);
@@ -692,7 +711,6 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   } finally {
     // Processing is over (published, refused or failed): no acknowledgement may start after this point.
     report(null);
-    await checkpointing;
   }
   emit({ stage: 'result', publication: result.publication, reasons: result.reasons.map(r => r.code), totalMs: result.metrics.totalMs });
   // Content-free outcome detail (first failing stage, positional reasons, obligation shapes, provider stage outcomes). Observability only.

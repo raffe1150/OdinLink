@@ -1,3 +1,4 @@
+import { CORRECTNESS_FIRST } from '../../../p2/correctness-first';
 import type { SolRoutingMilestone } from '../accounted-sol-stage';
 import { createHash } from 'node:crypto';
 import { abortKnowledgeWork } from '../../knowledge-timing-policy';
@@ -38,7 +39,12 @@ type MixedTiming = Readonly<{
 }>;
 function mixedWindowMs(timing: MixedTiming, now: number, ordinary: number) {
   const { acceptedAt, computeDeadlineAt, reference } = timing;
-  if (!Number.isSafeInteger(acceptedAt) || acceptedAt > now || computeDeadlineAt - acceptedAt !== 60_000) return 0;
+  if (!Number.isSafeInteger(acceptedAt) || acceptedAt > now) return 0;
+  if (computeDeadlineAt - acceptedAt === CORRECTNESS_FIRST.computeMs) {
+    const available = acceptedAt + CORRECTNESS_FIRST.routingMs - now - COMPLETION_ALLOWANCE_MS - HANDOFF_MS;
+    return available >= ordinary ? Math.min(MIXED_TRANSPORT_MAX_MS, available) : 0;
+  }
+  if (computeDeadlineAt - acceptedAt !== 60_000) return 0;
   const available = computeDeadlineAt - now - COMPLETION_ALLOWANCE_MS - HANDOFF_MS - 2 * reference.marginMs;
   // Do not extend at the expense of either full stage. Ordinary routing still needs both admission floors.
   if (available < ordinary + reference.answerFloorMs + reference.verifierFloorMs) return 0;

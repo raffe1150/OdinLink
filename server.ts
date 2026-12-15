@@ -51,6 +51,7 @@ import { durableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace
 import { knowledgeEngineSelection, semanticAuthorityWiring } from './src/p2/knowledge-diagnostics';
 import { routingContractVersion } from './src/ai/understanding/routing/contract';
 import { captureVerified, type KnowledgeInput, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
+import { correctnessTask } from './src/p2/correctness-first';
 import { REFERENCE_ADMISSION, executeReferenceKnowledgeTask, referenceEngineConfig, referenceSharedBudgetSelected, referenceWaitingSelected, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
 import { brainV2ProductionWiring, CONVERSATION_TRANSPORT_TIMEOUT_MS } from './src/ai/brain-v2-production-wiring';
@@ -6241,7 +6242,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
       `${businessId}:${channel}:${admitted.scope.conversationId}`;
   // The independent timing opt-in uses the durable UUID, never the channel recipient.
   const mixedTiming = mixedRequirements && routing.mode === 'owner' && intake && admitted?.intakeOwner &&
-    identity?.eventId === event.eventId && identity.expiresAt - identity.acceptedAt === 75_000 &&
+    identity?.eventId === event.eventId && (identity.expiresAt - identity.acceptedAt === 75_000 || correctnessTask(identity)) &&
     process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION ===
       `${businessId}:${channel}:${admitted.scope.conversationId}` ? {
     acceptedAt: identity.acceptedAt, computeDeadlineAt: knowledgeExecutionDeadline(identity), reference: REFERENCE_ADMISSION,
@@ -7135,7 +7136,7 @@ async function generateNativeKnowledgeContent(sessionId:string,options:any,suppo
         : [sessionId, state.nativeEvent?.eventId ?? null, support.question])).digest('hex') }) });
     const modelEvidenceSnapshot = state.snapshot?.evidence ?? [];
     if (state.modelProfile === undefined) Object.defineProperty(state, 'modelProfile', { enumerable: true, value: captureKnowledgeModelProfile({
-      ...modelBinding, durablePublicationV2: durablePublication, provider: getConfiguredAiProvider(), nativeForeground: !!nativeKnowledgeTiming() && !!state.nativeChannel && !!state.nativeEvent?.eventId,
+      ...modelBinding, durablePublicationV2: durablePublication, durableTiming: durableBudget?.stageTiming, provider: getConfiguredAiProvider(), nativeForeground: !!nativeKnowledgeTiming() && !!state.nativeChannel && !!state.nativeEvent?.eventId,
       natural: !!state.naturalEnabled, durable: state.budget instanceof DurableKnowledgeBudget, extractionProtocol: configuredExtractionProtocol, verificationProtocol,
       documentary: modelEvidenceSnapshot.some(e => !e.sourceId.startsWith('configured-services:') && !e.sourceId.startsWith('business-cancellation-configuration:')) &&
         (!directConfiguredServicePlan(support.question, support.businessConfig) || isMixedSourceInformationQuestion(support.question, support.businessConfig)),

@@ -1,3 +1,4 @@
+import { CORRECTNESS_FIRST, correctnessOwner } from './correctness-first';
 import { configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
 import { knowledgeCycleTimeoutMs, knowledgeDatabaseRead, knowledgeOperation, knowledgeOperationSignal } from './knowledge-operation';
 import { durableTiming, emitDurableTiming, timeDurableWork } from './durable-knowledge-trace';
@@ -28,7 +29,7 @@ export type NativeAsyncControls = Readonly<{admission:boolean;processing:boolean
   extended?:Readonly<{executionMs:number;tenants:ReadonlySet<number>}>;
   /** The configured extended window value itself (ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS), independent of the tenant list, so a
    * dynamically authorized AI Brain V2 tenant can be admitted with it without a per-tenant edit. Absent = not configured. */
-  extendedExecutionMs?:number}>;
+  extendedExecutionMs?:number;correctnessOwner?:string}>;
 export function nativeAsyncControls(env:NodeJS.ProcessEnv=process.env):NativeAsyncControls {
   const ms=env.ODINLINK_ASYNC_KNOWLEDGE_EXECUTION_MS;
   if(ms!==undefined && !['20000','30000','35000','40000'].includes(ms))throw new Error('knowledge_invalid_execution_limit');
@@ -40,7 +41,8 @@ export function nativeAsyncControls(env:NodeJS.ProcessEnv=process.env):NativeAsy
   const admissionChannels = channelText ? channelText.split(',').map(value => value.trim()) : ['telegram'];
   if (admissionChannels.some(value => !['telegram', 'whatsapp', 'messenger', 'instagram'].includes(value))) throw new Error('knowledge_invalid_admission_channels');
   const tenants=new Set((env.ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_TENANTS||'').split(',').map(s=>s.trim()).filter(s=>/^[1-9]\d{0,9}$/u.test(s)).map(Number));
-  return Object.freeze({admission:env.ODINLINK_ASYNC_KNOWLEDGE_ADMISSION==='true',processing:env.ODINLINK_ASYNC_KNOWLEDGE_PROCESSING==='true',
+  const owner = correctnessOwner(env);
+  return Object.freeze({...(owner ? { correctnessOwner: owner } : {}), admission:env.ODINLINK_ASYNC_KNOWLEDGE_ADMISSION==='true',processing:env.ODINLINK_ASYNC_KNOWLEDGE_PROCESSING==='true',
     delivery:env.ODINLINK_ASYNC_KNOWLEDGE_DELIVERY==='true',executionMs:ms?Number(ms):20000,
     ...(admissionTenants ? {admissionTenants:new Set(admissionTenants.map(Number))} : {}),
     admissionChannels:Object.freeze(new Set(admissionChannels as KnowledgeScope['channel'][])),
@@ -58,9 +60,9 @@ function intakeExecutionMs(controls:NativeAsyncControls,businessId:number,brainV
   if(controls.extended?.tenants.has(businessId))return controls.extended.executionMs;
   return brainV2&&controls.extendedExecutionMs?controls.extendedExecutionMs:controls.executionMs;
 }
-/** Longest window any task of this host can carry (bounds the host tick). */
+/** Longest window for new admissions. Recovery must also accommodate older policies. */
 export function nativeMaxExecutionMs(controls:NativeAsyncControls):number {
-  return Math.max(controls.executionMs,controls.extended?.executionMs??0,controls.extendedExecutionMs??0);
+  return Math.max(controls.correctnessOwner ? CORRECTNESS_FIRST.windowMs : 0,controls.executionMs,controls.extended?.executionMs??0,controls.extendedExecutionMs??0);
 }
 type BoundDispatch = NonNullable<Awaited<ReturnType<NativeKnowledgeBindings['resolve']>>>;
 /** The exact credential, connection and signed recipient binding a send was authorized under. */
@@ -138,9 +140,15 @@ export class NativeKnowledgeRuntime {
       if (!eligible) return null;
       let waiting:WaitingHandle={progress:()=>{},stop:()=>{}};
       try{waiting=ownerWaiting(task)
-        ? this.waiting.begin(task,context.signal,{anchorAt:task.acceptedAt,targetMs:ACCEPTED_TURN_WAITING_MS,enabled:()=>waitingAllowed()&&ownerWaitingConfigured()})
+        ? this.waiting.begin(task,context.signal,{anchorAt:task.acceptedAt,requireCheckpoint:true,targetMs:ACCEPTED_TURN_WAITING_MS,enabled:()=>waitingAllowed()&&ownerWaitingConfigured()&&ownerWaiting(task)})
         : this.waiting.begin(task,context.signal);}catch{this.event({stage:'waiting_setup_failed',turnId:task.turnId,channel:task.scope.channel});}
-      try{return await options.execute(task,{...context,progress:(stage,labels)=>waiting.progress(stage,labels)},
+      try{return await options.execute(task,{...context,
+        checkpoint: async stage => {
+          try { await context.checkpoint(stage); }
+          catch (error) { waiting.checkpoint?.(false); throw error; }
+          waiting.checkpoint?.(true);
+        },
+        progress:(stage,labels)=>waiting.progress(stage,labels)},
         singleRead(task)
           // Phase 7A canary: one statement observes the signed binding, the conversation key, channel, account and sequence
           // watermark and the live credential together: the same final gate every native send already passes (resolveDispatch).
@@ -200,9 +208,10 @@ export class NativeKnowledgeRuntime {
         this.event({stage:`native_${outcome.kind.toLowerCase()}`,turnId:task.turnId,channel:task.scope.channel});
         return outcome;
       }};
+    // The host must still drain 120 s rows after rollback. Each task retains its own shorter absolute deadline.
     this.cycle=new KnowledgeWorkerCycle(this.repository,this.runner,this.transport,`delivery-${randomUUID()}`,
       {processing:()=>options.controls().processing,delivery:()=>options.controls().delivery},event=>this.event(event),
-      ()=>knowledgeCycleTimeoutMs(nativeMaxExecutionMs(options.controls())));
+      ()=>knowledgeCycleTimeoutMs(CORRECTNESS_FIRST.windowMs));
   }
   private event(event:Readonly<{stage:string;turnId?:string;channel?:string;fence?:number;attempt?:number;outcome?:string;settled?:boolean;durationMs?:number;customerDelivery?:'UNCONFIRMED'}>){runOptionalDiagnostic(()=>this.options.diagnostic?.(Object.freeze(event)));}
   /** Witnessed during admission, after exact recipient verification. No extra binding round-trip before routing. */
@@ -249,8 +258,11 @@ export class NativeKnowledgeRuntime {
     // dynamically authorized Brain V2 tenant is tied to the same publication-v2 intake (the audited Reference deadline contract).
     const maxModels=controls.publicationV2 && durablePublicationAdmissible(scope.businessId) ? controls.fiveAttempts ? 5 : 4 : undefined;
     if (expectedConversationId !== undefined && maxModels === undefined) return null;
+    // Only the authenticated, signed durable scope can select the new window. Never change the tenant-wide extension.
+    const selected = maxModels !== undefined &&
+      controls.correctnessOwner === [scope.businessId, scope.channel, scope.conversationId].join(':');
     const accepted=await this.repository.intake(scope,ingress.eventId,ingress.order,'begin',owner,context.slice(0,4000),undefined,
-      intakeExecutionMs(controls,scope.businessId,maxModels!==undefined&&this.brainV2Tenant(scope.businessId)),maxModels);
+      selected ? CORRECTNESS_FIRST.windowMs : intakeExecutionMs(controls,scope.businessId,maxModels!==undefined&&this.brainV2Tenant(scope.businessId)),maxModels);
     const admission:NativeKnowledgeAdmission=snapshot({scope,eventId:ingress.eventId,order:ingress.order,result:accepted.result,intakeOwner:accepted.owner});
     this.historyBindings.set(admission, { recipient: ingress.recipient, key });
     const run=accepted.result.acceptance?.inserted===true && accepted.state==='ROUTING' && accepted.owner===owner;
@@ -358,7 +370,7 @@ export class NativeKnowledgeRuntime {
     const pending=knowledgeOperation(async()=>{
       if(this.options.controls().processing)await this.repository.recoverIntakes();
       return this.cycle.tick();
-    },{timeoutMs:knowledgeCycleTimeoutMs(nativeMaxExecutionMs(this.options.controls()))});this.pending=pending;
+    },{timeoutMs:knowledgeCycleTimeoutMs(CORRECTNESS_FIRST.windowMs)});this.pending=pending;
     try{this.lastReport=await pending;return this.lastReport;}catch(error){if(!this.stopped)this.lastFailure=error;throw error;}finally{if(this.pending===pending)this.pending=undefined;}
   }
   start(intervalMs=1000):void{

@@ -1,7 +1,8 @@
+import { CORRECTNESS_FIRST, correctnessTask } from './correctness-first';
 import { InformationBudget } from '../ai/business-information-answer-plan';
 import { boundedInteger, type KnowledgeTask } from './knowledge-lifecycle';
 import { knowledgeExecutionDeadline } from './knowledge-operation';
-import { DURABLE_EXTENDED_STAGE_TIMING, type DurableStageTiming } from '../ai/knowledge-timing-policy';
+import { CORRECTNESS_STAGE_TIMING, DURABLE_EXTENDED_STAGE_TIMING, type DurableStageTiming } from '../ai/knowledge-timing-policy';
 
 /** Explicit inactive task budget. The foreground InformationBudget stays 20s.
  * No queue/retry/recovery can reset acceptedAt or the original absolute expiry.
@@ -26,7 +27,11 @@ export class DurableKnowledgeBudget extends InformationBudget {
     this.publicationV2 = task.publicationV2 === true;
     this.maxAttempts = this.publicationV2 ? boundedInteger(task.maxModelAttempts, 4, 5) : Math.min(task.maxModelAttempts, 4);
     this.attempts = boundedInteger(task.modelAttempts, 0, 8);
-    if (this.publicationV2 && task.expiresAt - task.acceptedAt === DURABLE_EXTENDED_STAGE_TIMING.windowMs) this.stageTiming = DURABLE_EXTENDED_STAGE_TIMING;
+    if (correctnessTask(task)) this.stageTiming = CORRECTNESS_STAGE_TIMING;
+    else if (this.publicationV2 && task.expiresAt - task.acceptedAt === DURABLE_EXTENDED_STAGE_TIMING.windowMs) this.stageTiming = DURABLE_EXTENDED_STAGE_TIMING;
+  }
+  override get publicationReserveMs() {
+    return this.stageTiming === CORRECTNESS_STAGE_TIMING ? CORRECTNESS_FIRST.groundingMs : super.publicationReserveMs;
   }
   override attempt() {
     if (!this.remaining() || this.attempts >= this.maxAttempts) throw new Error('information_budget_exhausted');
