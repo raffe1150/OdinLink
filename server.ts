@@ -6356,6 +6356,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           ...(mixedSelected ? {
             ...(inventorySelected ? {
               inventoryKey: process.env.P2_CONVERSATION_KEY_SECRET || '',
+              groundedDraft: (t: typeof task) => inventoryI2Selected && process.env.ODINLINK_GROUNDED_DRAFT_MIXED === '1' &&
+                mixedReferenceSelected(t,process.env.ODINLINK_KNOWLEDGE_INVENTORY_I2_OWNER_CONVERSATION),
               ...(inventoryI2Selected ? { inventoryVersion: (t: typeof task) =>
                 mixedReferenceSelected(t,process.env.ODINLINK_KNOWLEDGE_INVENTORY_I2_OWNER_CONVERSATION) ? 'i2' as const : 'i1' as const } : {}),
             } : {}),

@@ -1,0 +1,165 @@
+/**
+ * EXPERIMENTAL (S1) — Grounded Draft + Claim Audit, end to end, against an INJECTED provider. No network, database, environment or money
+ * access here: production financial reservation, worker fencing, Smart Waiting, finalization and delivery stay with the existing
+ * KnowledgeRunner and are not modelled (a Stage S3 adapter would wrap each stage in the existing moneyBoundProvider unchanged).
+ *
+ *   pack → COMPOSE → parse → gate → AUDIT (independent) → coverage/consistency review → need-level decision
+ *        → [optional, default OFF: one REPAIR compose → gate → FRESH audit → decision; the better independently verified result wins]
+ *        → final guard → revalidate sources and catalog → result
+ */
+import { createHash } from 'node:crypto';
+import { disclosesProtected } from '../knowledge-reference/secrets';
+import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, COMPOSE_SCHEMA, COMPOSE_SCHEMA_NAME, LIMITS, MAX_OUTPUT, parseAuditDetailed, parseComposeDetailed, parseReply } from './contracts';
+import { buildPack } from './pack';
+import { gateSentences } from './gate';
+import { reviewAudit } from './audit';
+import { decide, type Decision } from './decide';
+import { AUDIT_INSTRUCTIONS, COMPOSE_INSTRUCTIONS, REPAIR_INSTRUCTIONS, auditInput, composeInput, repairInput } from './prompts';
+import type { AuthorityPack, DecisionCode, Diagnostic, GroundedInput, GroundedProvider, GroundedResult, RevalidateSources, StageRequest,
+  StageTrace, Sentence, Calculation, AuditWire } from './types';
+import type { GateFailure } from './gate';
+
+export const MODEL = 'gpt-6.1-sol';
+/** The exact Responses API body a transport would send (reasoning low, strict schema, no storage). Same shape as the reference path. */
+export const requestBody = (r: StageRequest, model = MODEL) => ({ model, instructions: r.instructions, input: r.input, reasoning: { effort: 'low' },
+  max_output_tokens: r.maxOutputTokens, text: { format: { type: 'json_schema', name: r.schemaName, schema: r.schema, strict: true } }, store: false });
+export const requestBytes = (r: StageRequest) => Buffer.byteLength(JSON.stringify(requestBody(r)), 'utf8');
+
+export type GroundedOptions = Readonly<{
+  provider: GroundedProvider;
+  revalidate: RevalidateSources;
+  /** Current catalog revision for the tenant (host authority). Required when a configured fact is published. */
+  catalogRevision: () => Promise<string>;
+  /** Current READY source ids of the tenant (host authority). An absence is bound to the whole snapshot: no source added or removed. */
+  currentSourceIds: () => Promise<readonly string[]>;
+  /** One repair attempt after a rejected candidate. Default OFF. A paid repair needs its own reviewed reservation design (README). */
+  repair?: boolean;
+  /** Optional host publication witness: can refuse, never modify, the audited reply. */
+  reviewPublication?: (pack: AuthorityPack, audit: AuditWire, decision: Decision) => boolean;
+}>;
+
+type Attempt = Readonly<{ decision?: Decision; audit?: AuditWire; codes: DecisionCode[]; gate: readonly GateFailure[]; calculations: readonly Calculation[];
+  sentences: readonly Sentence[]; problems: readonly Readonly<{ sentence: number; type: string; note: string }>[]; missing: readonly string[] }>;
+
+const rank = (a: Attempt) => !a.decision ? 0 : ({ complete: 6, complete_relative_to_sources: 5, clarify: 4, not_in_sources: 4, partial: 2, fallback: 0 } as const)[a.decision.outcome] * 100 +
+  a.decision.needs.filter(n => n.resolution === 'published').length;
+
+export async function runGroundedDraft(input: GroundedInput, options: GroundedOptions): Promise<GroundedResult> {
+  const stages: StageTrace[] = [];
+  const diagnostics: Diagnostic[] = [];
+  const built = buildPack(input);
+  const empty = (codes: DecisionCode[], extra: Partial<GroundedResult> = {}): GroundedResult => {
+    for (const code of codes) {
+      if (code === 'INPUT_REFUSED') diagnostics.push({ stage: 'input', code });
+      if (code === 'NOTHING_VERIFIED' || code === 'MISLEADING_AS_WHOLE') diagnostics.push({ stage: 'decision', code });
+      if (code === 'FINAL_GUARD' || code === 'STALE_SOURCE' || code === 'REVALIDATION_UNAVAILABLE')
+        diagnostics.push({ stage: 'publication', code });
+    }
+    return Object.freeze({ outcome: 'fallback', text: null, needs: [], diagnostics,
+      gate: [], decision: codes, stages, calculations: [], pinned: [], catalogRevision: built.pack?.catalogRevision ?? '', repaired: false, ...extra });
+  };
+  if (!built.pack) return empty(['INPUT_REFUSED']);
+  const pack = built.pack;
+
+  const call = async (request: StageRequest): Promise<{ text?: string; extractionFailed?: boolean; code?: 'failed' | 'truncated' }> => {
+    const trace = { role: request.role, requestBytes: requestBytes(request), maxOutputTokens: request.maxOutputTokens };
+    try {
+      const r = await options.provider(request);
+      if (r.status !== 'completed') {
+        diagnostics.push({ stage: request.role, code: 'truncated' });
+        stages.push({ ...trace, outcome: 'truncated', outputTokens: r.usage?.outputTokens });
+        return { code: 'truncated' };
+      }
+      stages.push({ ...trace, outcome: 'ok', outputTokens: r.usage?.outputTokens });
+      return { text: r.text, extractionFailed: r.extractionFailed };
+    } catch {
+      diagnostics.push({ stage: request.role, code: 'failed' });
+      stages.push({ ...trace, outcome: 'error' });
+      return { code: 'failed' };
+    }
+  };
+
+  const attempt = async (compose: StageRequest): Promise<Attempt> => {
+    const none = (codes: DecisionCode[], rest: Partial<Attempt> = {}): Attempt => ({ codes, gate: [], calculations: [], sentences: [], problems: [], missing: [], ...rest });
+    const c = await call(compose);
+    if (c.code) return none([c.code === 'truncated' ? 'COMPOSE_TRUNCATED' : 'COMPOSE_FAILED']);
+    const draft = parseComposeDetailed(c.text!);
+    if (draft.ok === false) {
+      diagnostics.push({ stage: compose.role, failure: c.extractionFailed ? { kind: 'extraction_failure' } : draft.failure });
+      stages[stages.length - 1] = { ...stages[stages.length - 1], outcome: 'malformed' };
+      return none(['COMPOSE_MALFORMED']);
+    }
+    const wire = draft.value;
+    const parsed = parseReply(wire.reply);
+    if (!parsed.sentences.length || parsed.sentences.length > LIMITS.sentences) {
+      diagnostics.push({ stage: compose.role, code: 'NO_SENTENCES' });
+      return none(['NO_SENTENCES']);
+    }
+    const gate = gateSentences(parsed.sentences, wire, pack, parsed.trailing, parsed.invalidMarkers);
+    for (const { sentence, code } of gate.failures) diagnostics.push({ stage: 'gate', sentence, code });
+    const base = { gate: gate.failures, calculations: wire.calculations, sentences: parsed.sentences };
+    const a = await call({ role: 'audit', instructions: AUDIT_INSTRUCTIONS, input: auditInput(pack, parsed.sentences, wire.calculations),
+      schemaName: AUDIT_SCHEMA_NAME, schema: AUDIT_SCHEMA, maxOutputTokens: MAX_OUTPUT.audit });
+    if (a.code) return none([a.code === 'truncated' ? 'AUDIT_TRUNCATED' : 'AUDIT_FAILED'], base);
+    const checked = parseAuditDetailed(a.text!);
+    if (checked.ok === false) {
+      diagnostics.push({ stage: 'audit', failure: a.extractionFailed ? { kind: 'extraction_failure' } : checked.failure });
+      stages[stages.length - 1] = { ...stages[stages.length - 1], outcome: 'malformed' };
+      return none(['AUDIT_MALFORMED'], base);
+    }
+    const audit = checked.value;
+    const review = reviewAudit(audit, parsed.sentences, wire.calculations, pack);
+    if (review.ok === false) {
+      // review.detail consists only of a fixed subtype and, where applicable, a validated A[1-9] position.
+      diagnostics.push({ stage: review.code === 'AUDIT_INCONSISTENT' ? 'consistency' : 'coverage',
+        code: review.code, detail: review.detail });
+      return none([review.code], base);
+    }
+    const decision = decide(parsed.sentences, gate.ok, audit, [...wire.calculations], pack);
+    const codes: DecisionCode[] = decision.misleading ? ['MISLEADING_AS_WHOLE'] : decision.outcome === 'fallback' ? ['NOTHING_VERIFIED'] : [];
+    return { decision, audit, codes, ...base, calculations: wire.calculations.filter(c => !gate.failures.some(f => f.code === 'CALC_INVALID' && f.detail === c.id)),
+      problems: audit.problems, missing: audit.needs.flatMap(n => n.missing) };
+  };
+
+  const first = await attempt({ role: 'compose', instructions: COMPOSE_INSTRUCTIONS, input: composeInput(pack), schemaName: COMPOSE_SCHEMA_NAME,
+    schema: COMPOSE_SCHEMA, maxOutputTokens: MAX_OUTPUT.compose });
+  let chosen = first, repaired = false;
+  const settled = first.decision && ['complete', 'complete_relative_to_sources', 'clarify', 'not_in_sources'].includes(first.decision.outcome);
+  // Repair only acts on a VALID audit's findings (never on a missing, truncated or inconsistent audit, which carries no findings).
+  if (options.repair && first.decision && !settled && (first.problems.length || first.missing.length || first.gate.length)) {
+    const second = await attempt({ role: 'repair', instructions: REPAIR_INSTRUCTIONS, input: repairInput(pack, first.sentences, first.problems,
+      [...first.missing, ...first.gate.map(g => `sentence ${g.sentence}: ${g.code}`)]),
+      schemaName: COMPOSE_SCHEMA_NAME, schema: COMPOSE_SCHEMA, maxOutputTokens: MAX_OUTPUT.repair });
+    if (rank(second) > rank(first)) { chosen = second; repaired = true; }
+  }
+  const d = chosen.decision;
+  const fields = { gate: chosen.gate, repaired, needs: d?.needs ?? [] };
+  if (!d || d.outcome === 'fallback' || d.text === null) return empty(chosen.codes.length ? chosen.codes : ['NOTHING_VERIFIED'], fields);
+
+  if (options.reviewPublication && (!chosen.audit || !options.reviewPublication(pack, chosen.audit, d))) return empty(['NOTHING_VERIFIED'], fields);
+
+  // Final guard on the exact text: no marker, no protected information.
+  if (/[⟦⟧]/u.test(d.text) || disclosesProtected(d.text, pack.corpus.protectedTokens)) return empty(['FINAL_GUARD'], fields);
+
+  // Pins: cited sources of published sentences; an absence binds the WHOLE snapshot (any added or changed source could hold the answer).
+  const cited = new Set(d.published.flatMap(x => x.refs).filter(r => r.startsWith('E')).map(r => pack.corpus.evidence.byRef.get(r)!.sourceId));
+  const pinned = pack.corpus.sources.filter(s => d.requiresSnapshot || cited.has(s.id)).map(s => Object.freeze({ sourceId: s.id, revision: s.revision }));
+  try {
+    const current = await options.revalidate(pack.businessId, pinned.map(p => p.sourceId));
+    if (pinned.some(p => current.get(p.sourceId) !== p.revision)) return empty(['STALE_SOURCE'], fields);
+    if (d.requiresSnapshot) {
+      const ids = new Set(await options.currentSourceIds());
+      if (ids.size !== pack.corpus.sources.length || pack.corpus.sources.some(s => !ids.has(s.id))) return empty(['STALE_SOURCE'], fields);
+    }
+    if ((await options.catalogRevision()) !== pack.catalogRevision) return empty(['STALE_SOURCE'], fields);
+  } catch {
+    return empty(['REVALIDATION_UNAVAILABLE'], fields);
+  }
+  const publishedCalcIds = new Set(d.published.flatMap(x => x.refs).filter(r => r.startsWith('C')));
+  return Object.freeze({ outcome: d.outcome, text: d.text, needs: d.needs, gate: chosen.gate, decision: chosen.codes, stages, diagnostics,
+    calculations: chosen.calculations.filter(c => publishedCalcIds.has(c.id)), pinned, catalogRevision: pack.catalogRevision, repaired });
+}
+
+/** Content-free fingerprint of a result's published text (for offline comparison records). */
+export const textDigest = (text: string | null) => (text === null ? null : createHash('sha256').update(text).digest('hex').slice(0, 16));
+export type { AuthorityPack };
