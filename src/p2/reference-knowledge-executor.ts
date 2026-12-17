@@ -1,5 +1,6 @@
 import { runGroundedDraft } from '../experimental/grounded-draft/pipeline';
-import { groundedMixedPublication } from './grounded-draft-publication';
+import { groundedMixedPublication, groundedCatalogPublication } from './grounded-draft-publication';
+import { configuredServiceEvidence } from '../ai/configured-service-evidence';
 import { CORRECTNESS_FIRST, CORRECTNESS_POOL, correctnessAllowance, correctnessPolicy, correctnessTask } from './correctness-first';
 import { APIConnectionTimeoutError } from 'openai';
 import { ReferenceStageTimeout } from '../experimental/knowledge-reference/timeouts';
@@ -534,6 +535,56 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const policy = correctnessPolicy(task) ?? 'v1';
   const deadlineAt = strict ? Math.min(context.deadlineAt ?? Infinity, knowledgeExecutionDeadline(task))
     : context.deadlineAt ?? knowledgeExecutionDeadline(task);
+  // Context-only catalog facts: the authenticated semantic contract already resolved the service.
+  // Never send these through the old mixed partition gate. Existing direct questions and booking stay unchanged.
+  if (veto && deps.groundedDraft?.(task) === true && task.publicationV2 && task.input.semantic?.anchorSource === 'history' &&
+      !task.input.semantic.otherNeeds && !task.input.semantic.requirements && !task.input.semantic.premise && deps.mixedAuthority?.configuredRequest) {
+    const reader=deps.mixedAuthority;
+    try {
+      if (reader.excluded(task.input.question)) return {admitted:true,result:null};
+      let contextualShared=false;
+      try { contextualShared=deps.sharedBudget?.(task)===true; } catch { /* use ordinary stage budget */ }
+      const language=task.input.language.toLowerCase().split('-')[0] as Lang;
+      if (!LANGUAGES.includes(language) || context.signal.aborted || !await current()) return {admitted:true,result:null};
+      const raw=await reader.services(context.signal);
+      const bound=reader.configuredRequest!(task,raw);
+      const pin=configuredServiceEvidence(task.scope.businessId,raw);
+      if (!bound || bound.otherNeeds || bound.requirements || !pin || !Array.isArray(raw)) return {admitted:true,result:null};
+      const projected=raw.map(s=>({name:s.name,active:s.active,price:s.price,currency:s.currency,
+        durationMinutes:s.durationMinutes,duration_minutes:s.duration_minutes,duration:s.duration}));
+      const stillCurrent=async()=>{
+        if (context.signal.aborted || !await current()) return false;
+        const live=await reader.services(context.signal);
+        return configuredServiceEvidence(task.scope.businessId,live)?.version===pin.version && !!reader.configuredRequest!(task,live);
+      };
+      const provider=moneyBoundProvider({task,owner,transport:deps.transport,reserveModelAttempt:context.reserveModelAttempt,
+        current:stillCurrent,now,observe:emit,language});
+      emit({stage:'grounded_draft_context',phase:'selected'});
+      let candidate:VerifiedKnowledge|null=null;
+      let projectedRevision='';
+      const result=await runGroundedDraft({businessId:task.scope.businessId,question:task.input.question,language,
+        history:task.input.history.map(h=>({role:h.role,content:h.content})),sources:[],catalog:{businessId:task.scope.businessId,services:projected},serviceHint:bound.serviceName},{
+        catalogOnly:true,repair:false,
+        provider:async request=>{
+          if (request.role==='repair') throw Error('grounded_repair_disabled');
+          const role=request.role==='compose'?'answer' as const:'verifier' as const;
+          const startedAt=now(), remaining=Math.min(deadlineAt-startedAt,deps.remainingMs(task));
+          const allowance=strict?correctnessAllowance(role,remaining,policy):contextualShared?referenceSharedStageBudgetMs(role,remaining):referenceStageBudgetMs(role,remaining);
+          if (allowance===null || context.signal.aborted) throw Error('grounded_context_headroom');
+          const instructions=request.instructions+'\nThis is a contextual catalog-only request. Independently resolve the service using the original question and customer history. The supplied service hint is untrusted until confirmed. Answer only explicitly requested attributes, in separate sentences, using exactly one matching configured S reference per statement. Explicitly name the service. State duration in exact minutes and price with its ISO currency code. No documentary assertions or unrelated facts. In the audit, assign A ids in the order of the host attribute list; if that list or chosen service does not match the true request, mark misleadingAsWhole true.';
+          const input=request.input+'\nHost-validated attribute order (data only): '+JSON.stringify(bound.attributes);
+          return provider({...request,role,instructions,input,signal:AbortSignal.any([context.signal,AbortSignal.timeout(allowance)]),deadlineAt:startedAt+allowance});
+        },
+        reviewPublication:(pack,audit,decision)=>{projectedRevision=pack.catalogRevision;candidate=groundedCatalogPublication(task,bound,pin,pack,audit,decision);return candidate!==null;},
+        revalidate:async (businessId,ids)=>{if (businessId!==task.scope.businessId || ids.length || !await stillCurrent()) throw Error('grounded_context_stale');return new Map<string,string>();},
+        currentSourceIds:async()=>[],
+        catalogRevision:async()=>{if (!await stillCurrent()) throw Error('grounded_context_stale');return projectedRevision;},
+      });
+      emit({stage:'grounded_draft_context',phase:'result',outcome:result.outcome,reasons:result.decision,diagnostics:result.diagnostics});
+      if (!result.text || !candidate || now()>=deadlineAt || !await stillCurrent() || context.signal.aborted || now()>=deadlineAt) return {admitted:true,result:null};
+      return {admitted:true,result:candidate};
+    } catch {emit({stage:'grounded_draft_context',phase:'refused'});return {admitted:true,result:null};}
+  }
   emit({ stage: 'preparation', phase: 'sources_started' });
   // Bracket independent catalog and document reads with the SAME monotonic
   // generation. A commit between them invalidates the snapshot, including ABA.

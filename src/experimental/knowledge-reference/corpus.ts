@@ -16,9 +16,9 @@ export type PinnedCorpus = Readonly<{ businessId: number; sources: readonly Pinn
   evidence: EvidenceMap }>;
 
 /** Refuses the whole turn if any source belongs to another tenant, is not READY or is duplicated. Never filters silently. */
-export function pinCorpus(businessId: number, records: readonly SourceRecord[], protectedTerms: readonly string[] = []): { corpus?: PinnedCorpus; reasons: Reason[] } {
+export function pinCorpus(businessId: number, records: readonly SourceRecord[], protectedTerms: readonly string[] = [], allowEmpty = false): { corpus?: PinnedCorpus; reasons: Reason[] } {
   if (!Number.isSafeInteger(businessId) || businessId <= 0) return { reasons: [reason('INPUT_INVALID', 'input', true)] };
-  if (!records.length) return { reasons: [reason('NO_SOURCES', 'input', true)] };
+  if (!records.length && !allowEmpty) return { reasons: [reason('NO_SOURCES', 'input', true)] };
   const reasons: Reason[] = [];
   const byId = new Map<string, PinnedSource>();
   const tokens = new Set<string>();

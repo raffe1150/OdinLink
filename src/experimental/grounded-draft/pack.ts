@@ -31,7 +31,7 @@ export function configuredRows(services: readonly CatalogService[]): ConfiguredR
 
 export type PackRefusal = 'TENANT_MISMATCH' | 'SOURCES_REFUSED' | 'CORPUS_TOO_LARGE' | 'CATALOG_TOO_LARGE' | 'INPUT_INVALID';
 
-export function buildPack(input: GroundedInput): { pack?: AuthorityPack; refusal?: PackRefusal } {
+export function buildPack(input: GroundedInput, catalogOnly = false): { pack?: AuthorityPack; refusal?: PackRefusal } {
   if (!Number.isSafeInteger(input.businessId) || input.businessId <= 0 || !input.question.trim()) return { refusal: 'INPUT_INVALID' };
   if (input.catalog.businessId !== input.businessId) return { refusal: 'TENANT_MISMATCH' };
   if (input.sources.some(s => s.businessId !== input.businessId)) return { refusal: 'TENANT_MISMATCH' };
@@ -39,7 +39,8 @@ export function buildPack(input: GroundedInput): { pack?: AuthorityPack; refusal
   if (bytes > PACK_LIMITS.maxCorpusBytes) return { refusal: 'CORPUS_TOO_LARGE' };
   const active = input.catalog.services.filter(s => s && s.active !== false);
   if (active.length > PACK_LIMITS.maxServices) return { refusal: 'CATALOG_TOO_LARGE' };
-  const pinned = pinCorpus(input.businessId, input.sources, input.protectedTerms ?? []);
+  if (catalogOnly && (input.sources.length || !configuredRows(active).length)) return { refusal: 'INPUT_INVALID' };
+  const pinned = pinCorpus(input.businessId, input.sources, input.protectedTerms ?? [], catalogOnly);
   if (!pinned.corpus) return { refusal: 'SOURCES_REFUSED' };
   const configured = configuredRows(active);
   const catalogRevision = 'c_' + createHash('sha256').update(JSON.stringify([input.businessId, configured])).digest('hex').slice(0, 24);

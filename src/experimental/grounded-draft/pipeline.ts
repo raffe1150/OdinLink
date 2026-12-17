@@ -34,6 +34,8 @@ export type GroundedOptions = Readonly<{
   currentSourceIds: () => Promise<readonly string[]>;
   /** One repair attempt after a rejected candidate. Default OFF. A paid repair needs its own reviewed reservation design (README). */
   repair?: boolean;
+  /** Catalog-only host adapter: no documentary claims or absence are publishable by its witness. */
+  catalogOnly?: boolean;
   /** Optional host publication witness: can refuse, never modify, the audited reply. */
   reviewPublication?: (pack: AuthorityPack, audit: AuditWire, decision: Decision) => boolean;
 }>;
@@ -47,7 +49,7 @@ const rank = (a: Attempt) => !a.decision ? 0 : ({ complete: 6, complete_relative
 export async function runGroundedDraft(input: GroundedInput, options: GroundedOptions): Promise<GroundedResult> {
   const stages: StageTrace[] = [];
   const diagnostics: Diagnostic[] = [];
-  const built = buildPack(input);
+  const built = buildPack(input, options.catalogOnly === true);
   const empty = (codes: DecisionCode[], extra: Partial<GroundedResult> = {}): GroundedResult => {
     for (const code of codes) {
       if (code === 'INPUT_REFUSED') diagnostics.push({ stage: 'input', code });

@@ -1,10 +1,11 @@
 /** Bridge independently audited grounded-draft evidence to the existing durable mixed envelope.
  * No network, persistence, money or delivery. The host still checks freshness and scope. */
 import type { AuthorityPack, AuditWire } from '../experimental/grounded-draft/types';
+import { hasServiceName } from '../ai/source-aware-service-proposal';
 import { numbersIn } from '../experimental/knowledge-reference/text-checks';
 import type { Decision } from '../experimental/grounded-draft/decide';
 import { configuredInputRevision, configuredResultProtocol, inventoryRevision, obligationIdentity, pinKey, readStoredKnowledgeResult, type ConfiguredResult, type ConfiguredCoverage } from './configured-result-envelope';
-import type { KnowledgeTask } from './knowledge-lifecycle';
+import { captureVerified, type KnowledgeTask } from './knowledge-lifecycle';
 import type { MixedAuthority } from './mixed-reference-authority';
 import type { RequirementInventory } from './mixed-requirement-inventory';
 
@@ -60,4 +61,30 @@ export function groundedMixedPublication(task: KnowledgeTask, plan: MixedAuthori
     completeRequiredFacts:rows.every(r=>r.state==='verified'), binding:{scope:task.scope,turnId:task.turnId,sequence:task.sequence,eventId:task.eventId,inputRevision:configuredInputRevision(task.input)},
     configured, sources:documents, inventory:{revision:inventoryRevision(documents),catalogRevision:plan.catalogRevision,generation:plan.generation}, coverage:rows};
   try { readStoredKnowledgeResult(result); return result; } catch { return null; }
+}
+
+/** Catalog-only contextual requests retain the existing catalog-pin authority at finalization and send.
+ * Only complete, independently audited configured facts for the sealed service/attributes may leave this bridge. */
+export function groundedCatalogPublication(task: Pick<KnowledgeTask,'scope'>,
+  bound: Readonly<{serviceName:string;attributes:readonly ('price'|'duration')[]}>,
+  pin: Readonly<{sourceId:string;version:string}>, pack: AuthorityPack, audit: AuditWire, decision: Decision) {
+  if (pack.businessId!==task.scope.businessId || pack.corpus.sources.length || pin.sourceId!==`configured-services:${task.scope.businessId}` ||
+      !/^[a-f0-9]{64}$/u.test(pin.version) || decision.outcome!=='complete' || !decision.text ||
+      bound.attributes.length!==audit.needs.length || bound.attributes.length!==decision.needs.length) return null;
+  const used = new Set<string>();
+  for (const [i,attribute] of bound.attributes.entries()) {
+    const matching=pack.configured.filter(r=>r.serviceName===bound.serviceName.trim() && r.attribute===attribute);
+    if (matching.length!==1) return null;
+    const row=matching[0], id=`A${i+1}`, need=audit.needs.find(n=>n.id===id);
+    if (!need || need.availability!=='available' || need.verdict!=='complete' || decision.needs.find(n=>n.id===id)?.resolution!=='published' ||
+        !need.material.includes(row.ref) || need.material.some(r=>r!==row.ref)) return null;
+    const sentences=decision.published.filter(s=>need.coveredBy.includes(s.index));
+    if (!sentences.length || !sentences.every(s=>s.refs.length===1 && s.refs[0]===row.ref &&
+        hasServiceName(s.text,bound.serviceName) && numbersIn(s.text,[pack.language]).has(row.value) && (attribute!=='price' || s.text.split(/[^A-Z]+/u).includes(row.unit)))) return null;
+    used.add(row.ref);
+  }
+  if (used.size!==bound.attributes.length || decision.published.some(s=>!s.social &&
+      (s.refs.length!==1 || !used.has(s.refs[0]) || audit.needs.filter(n=>n.coveredBy.includes(s.index)).length!==1))) return null;
+  return captureVerified({protocol:'evidence-first-v2',independentlyVerified:true,completeRequiredFacts:true,text:decision.text,
+    sources:[{id:pin.sourceId,revision:pin.version}]});
 }
