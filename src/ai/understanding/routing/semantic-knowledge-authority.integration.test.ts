@@ -36,3 +36,27 @@ test('configured-policy authority: cancellation, configured catalog/prices and o
   const misrouted = knowledge.filter(q => b.configuredPolicyQuestionForTest(q, configWithPolicy));
   assert.deepEqual(misrouted, [], 'document questions keep the Reference path');
 });
+
+test('catalog scope stays consistent across native admission and durable handoff', () => {
+  const followUps = [
+    ['And how long does that service take?', 'How much does that service cost?', 'What services do you offer?'],
+    ['Hur lång tid tar den tjänsten?', 'Vad kostar den tjänsten?', 'Vilka tjänster erbjuder ni?'],
+    ['Wie lange dauert diese Dienstleistung?', 'Was kostet dieser Service?', 'Welche Dienstleistungen bieten Sie an?'],
+    ['¿Cuánto dura ese servicio?', '¿Cuánto cuesta ese servicio?', '¿Qué servicios ofrecen?'],
+    ['این سرویس چقدر طول می‌کشد؟', 'قیمت آن سرویس چقدر است؟', 'چه سرویس‌هایی ارائه می‌دهید؟'],
+    ['كم تستغرق هذه الخدمة؟', 'ما سعر تلك الخدمة؟', 'ما الخدمات التي تقدمونها؟'],
+  ];
+  for (const [duration, price, list] of followUps) {
+    for (const q of [duration, price, list]) {
+      const expected = q !== list;
+      for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as const)
+        assert.equal(b.inspectSemanticKnowledgeAdmissionForTest(channel, q, incidentConfig, admit()), expected, channel + ' ' + q);
+      assert.equal(b.inspectDurableHandoffEligibilityForTest(q, incidentConfig, admit()), expected, q);
+    }
+  }
+  for (const q of ['Book that service for Friday', 'Cancel my booking for that service']) {
+    const deny = { ...admit(), lane: 'booking', knowledge: 'deny' };
+    assert.equal(b.inspectSemanticKnowledgeAdmissionForTest('telegram', q, incidentConfig, deny), false);
+    assert.equal(b.inspectDurableHandoffEligibilityForTest(q, incidentConfig, deny), false);
+  }
+});

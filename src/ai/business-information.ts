@@ -239,15 +239,16 @@ export function isServiceCatalogQuestion(text: string, allowAdditionalTopics = f
   // deterministic catalog-only response.
   if (isBusinessRecommendationQuestion(raw)) return false;
 
-  // A catalog request asks about the service collection itself, not merely
-  // whether one named service is offered.
+  // Both modes require a collection. A singular service mention can refer
+  // to a previously selected service; only explicit list nouns imply a catalog.
   const mentionsServiceCollection =
-    /\b(?:services?|offerings?|dienstleistungen?|leistungen?|serviceportfolio|leistungskatalog|tjänster|utbud|servicios?|paquetes?)\b|خدمات|سرویس(?:‌|\s)*(?:ها|هایی)|الخدمات/iu.test(raw);
-
+    /\b(?:services|offerings|service\s+(?:list|menu|catalog(?:ue)?)|dienstleistungen|leistungen|serviceportfolio|leistungskatalog|tjänster|utbud|servicios|paquetes)\b|خدمات|سرویس(?:‌|\s)*(?:ها|هایی)/iu.test(raw);
   if (!mentionsServiceCollection) return false;
 
-  // In a compound request, a singular named service is not a catalog request.
-  if (allowAdditionalTopics && !/\b(?:services|offerings|dienstleistungen|leistungen|serviceportfolio|leistungskatalog|tjänster|utbud|servicios|paquetes)\b|خدمات|الخدمات/iu.test(raw)) return false;
+  // Duration questions can refer to several selected services. A list alone
+  // cannot answer them. Compound planning can still request catalog evidence.
+  if (!allowAdditionalTopics &&
+      /\b(?:durations?|how\s+long|hur\s+(?:länge|lång\s+tid)|wie\s+lange|dauer|dauern|dauert|duraci[oó]n|cu[aá]nto\s+(?:tiempo\s+)?duran?)\b|مدت|طول\s+می|مدة|تستغرق/iu.test(raw)) return false;
 
   // Catalog questions ask what services exist. Explanation, comparison and
   // recommendation requests require richer grounding and must not collapse

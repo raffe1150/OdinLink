@@ -161,6 +161,23 @@ for (const text of [
 
 console.log('7 specific-service catalog exclusions passed');
 
+for (const q of [
+  'And how long does that service take?', 'How much does this service cost?', 'Do you offer the Video Consultation service?',
+  'Hur lång tid tar den tjänsten?', 'Wie lange dauert diese Dienstleistung?', '¿Cuánto dura ese servicio?',
+  'این سرویس چقدر طول می‌کشد؟', 'كم تستغرق هذه الخدمة؟',
+]) {
+  for (const compound of [false, true]) assert.equal(isServiceCatalogQuestion(q, compound), false, q);
+}
+for (const q of ['What services do you offer?', 'Can I see your service list?', 'Can I see your service menu?', 'Welche Dienstleistungen bieten Sie an?',
+  'Vilka tjänster erbjuder ni?', '¿Qué servicios ofrecen?', 'چه سرویس‌هایی ارائه می‌دهید؟', 'ما الخدمات التي تقدمونها؟']) {
+  for (const compound of [false, true]) assert.equal(isServiceCatalogQuestion(q, compound), true, q);
+}
+for (const q of ['How long do both services take?', 'Hur lång tid tar dessa tjänster?', 'Wie lange dauern beide Leistungen?',
+  '¿Cuánto duran ambos servicios?', 'این سرویس‌ها چقدر طول می‌کشند؟', 'كم تستغرق هذه الخدمات؟'])
+  assert.equal(isServiceCatalogQuestion(q), false, q);
+assert.equal(isServiceCatalogQuestion('What services do you offer and what are your prices?'), false);
+assert.equal(isServiceCatalogQuestion('What services do you offer and what are your prices?', true), true);
+
 
 const catalogPlan = buildConfiguredServiceCatalogPlan([
   { name: 'Video Consultation', durationMinutes: 60, price: 300, currency: 'SEK' },

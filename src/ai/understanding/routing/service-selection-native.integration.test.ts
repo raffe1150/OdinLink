@@ -1,5 +1,5 @@
 /**
- * Closed-set service selection v1 through the REAL native adapters (Telegram and WhatsApp) and the shared server path: intake, routing
+ * Closed-set service selection v1 through the REAL native adapters (Telegram, WhatsApp, Instagram and Messenger) and the shared server path: intake, routing
  * request, binding, sealing, durable attachment, worker revalidation and Reference Engine admission (stopped at the answer reservation,
  * so no paid call). The routing provider is SCRIPTED: this proves orchestration and channel parity, not model semantics.
  */
@@ -43,19 +43,23 @@ const requirements = [
 type Selection = { status: string; refs: string[] };
 let serial = 9700;
 
-async function run(t: import('node:test').TestContext, channel: 'telegram' | 'whatsapp', options: { selection: boolean;
-  proposal?: (refs: string[]) => Selection; mention?: string }) {
-  const scope = { businessId: config.id, channel, providerAccount: channel === 'telegram' ? '123456' : '10001', conversationId } as const;
+async function run(t: import('node:test').TestContext, channel: 'telegram' | 'whatsapp' | 'instagram' | 'messenger', options: { selection: boolean;
+  proposal?: (refs: string[]) => Selection; mention?: string; followUp?: 'duration' | 'price'; ambiguousHistory?: boolean }) {
+  const question = options.followUp === 'duration' ? 'And how long does that service take?'
+    : options.followUp === 'price' ? 'And what does that service cost?' : SV;
+  const language = options.followUp ? 'en' : 'sv';
+  const mixed = channel === 'telegram' || channel === 'whatsapp';
+  const scope = { businessId: config.id, channel, providerAccount: { telegram: '123456', whatsapp: '10001', instagram: '30001', messenger: '40001' }[channel], conversationId } as const;
   const env: Record<string, string | undefined> = {
-    ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: `${scope.businessId}:${channel}:${conversationId}`,
+    ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: !mixed ? undefined : `${scope.businessId}:${channel}:${conversationId}`,
     ODINLINK_SEMANTIC_SERVICE_SELECTION_OWNER_CONVERSATION: options.selection ? `${scope.businessId}:${channel}:${conversationId}` : undefined,
-    ...(channel === 'whatsapp' ? {
-      ODINLINK_META_OWNER_CANARY_CONVERSATIONS: `${scope.businessId}:whatsapp:${scope.providerAccount}:${recipient}:${conversationId}`,
-      ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: 'true', ODINLINK_SEMANTIC_ROUTING_MODE: 'owner',
+    ...(channel !== 'telegram' ? {
+      ODINLINK_META_OWNER_CANARY_CONVERSATIONS: `${scope.businessId}:${channel}:${scope.providerAccount}:${recipient}:${conversationId}`,
+      ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: mixed ? 'true' : undefined, ODINLINK_SEMANTIC_ROUTING_MODE: 'owner',
       ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(scope.businessId),
-      ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${scope.businessId}:whatsapp:${recipient}`,
+      ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${scope.businessId}:${channel}:${recipient}`,
       ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: String(scope.businessId),
-      ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: `${scope.businessId}:whatsapp:${conversationId}`,
+      ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: `${scope.businessId}:${channel}:${conversationId}`,
     } : {}),
   };
   for (const [key, value] of Object.entries(env)) {
@@ -89,7 +93,7 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
     bindings: { resolve: async () => ({
       binding: { ...scope, account: scope.providerAccount, connectionId: 'fake', recipient, mac: 'synthetic' },
       connection: { id: 'fake', businessId: scope.businessId, provider: scope.channel, providerAccountId: scope.providerAccount,
-        status: 'connected', credential: { accessToken: channel === 'telegram' ? config.telegramToken : config.whatsappAccessToken } },
+        status: 'connected', credential: { accessToken: { telegram: config.telegramToken, whatsapp: config.whatsappAccessToken, instagram: config.instagramAccessToken, messenger: config.messengerPageAccessToken }[channel] } },
     }) },
     beginIntake: async (inbound: { order: NativeKnowledgeAdmission['order'] }) => {
       const acceptance = await repo.accept(scope, eventId, undefined, { executionMs: 75000, maxModelAttempts: 4 });
@@ -99,7 +103,10 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
     },
     intakeStatus: async () => ({ state: 'ROUTING', owner: 'offline-owner' }),
     finishIntake: async () => ({ state: 'TERMINAL', reason: 'FOREGROUND_HANDLED' }),
-    history: async (_admission: unknown, history: KnowledgeInput['history']) => history,
+    history: async (_admission: unknown, history: KnowledgeInput['history']) => options.followUp ? [
+      { role: 'user', content: options.ambiguousHistory ? 'Video Consultation or video for Instagram?' : 'How much does Video Consultation cost, and can you confirm whether this specific service is available remotely?' },
+      { role: 'assistant', content: 'I can’t verify the requested details right now.' },
+    ] : history,
     attach: NativeKnowledgeRuntime.prototype.attach,
     repository: {
       intake: async (ownedScope: KnowledgeScope, ownedEvent: string, _order: unknown, command: string, _owner: string, _context?: string,
@@ -130,23 +137,32 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
           const { message, services: offered } = JSON.parse(String(body.input));
           const refs: string[] = (offered ?? []).map((s: { ref: string }) => s.ref);
           const output = { primaryIntent: 'business_information', secondaryIntents: [], confidence: 0.99, requestsMutation: false, asksInformation: true,
-            confirmation: 'none', continuesActiveBooking: false, language: 'sv', resolvedQuestion: message, referencesResolved: false, languageSwitch: false,
+            confirmation: 'none', continuesActiveBooking: false, language, resolvedQuestion: options.followUp ? question.replace('that service', 'Video Consultation') : message,
+            referencesResolved: !!options.followUp, languageSwitch: false,
             mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, bookingRequest: { serviceMention: '', affirmative: false },
-            clarificationCandidates: [], evidence: [{ quote: 'Vad kostar det', intent: 'business_information' }],
-            informationRequest: { serviceMention: options.mention ?? 'video för TikTok', attributes: ['price', 'duration'], otherNeeds: true, premise: null,
+            clarificationCandidates: [], evidence: [{ quote: options.followUp ? message : 'Vad kostar det', intent: 'business_information' }],
+            informationRequest: options.followUp ? { serviceMention: 'Video Consultation', attributes: [options.followUp],
+              otherNeeds: false, premise: null, ...(mixed ? { requirements: [] } : {}), serviceSelection: { status: 'selected', refs: [refs[0]] } }
+              : { serviceMention: options.mention ?? 'video för TikTok', attributes: ['price', 'duration'], otherNeeds: true, premise: null,
               requirements, ...(refs.length ? { serviceSelection: options.proposal ? options.proposal(refs) : { status: 'selected', refs: [refs[1]] } } : {}) } };
           return { status: 200, json: { id: 'resp_test', status: 'completed', usage: { input_tokens: 300, output_tokens: 90 },
             output: [{ content: [{ type: 'output_text', text: JSON.stringify(output) }] }] } };
         },
       }),
     }),
-    semanticLanguageResolver: async () => ({ language: 'sv', confidence: 1 }), postProcess: async () => {},
+    semanticLanguageResolver: async () => ({ language, confidence: 1 }), postProcess: async () => {},
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
     knowledgeSearch: forbidden, semanticKnowledgeSearch: forbidden, aiGenerate: forbidden, geminiGenerate: forbidden,
   });
-  if (channel === 'whatsapp') await boundary.whatsappInbound({ id: eventId, from: recipient, text: { body: SV }, type: 'text',
+  if (channel === 'whatsapp') await boundary.whatsappInbound({ id: eventId, from: recipient, text: { body: question }, type: 'text',
     timestamp: String(Math.floor(Date.now() / 1000)) }, { phone_number_id: scope.providerAccount }, config);
-  else await boundary.telegramInbound({ update_id: eventId, message: { chat: { id: recipient }, text: SV, date: Math.floor(Date.now() / 1000) } }, config);
+  else if (channel === 'instagram' || channel === 'messenger') {
+    const event = { sender: { id: recipient }, recipient: { id: scope.providerAccount }, timestamp: Date.now(),
+      message: { mid: eventId, text: question } };
+    if (channel === 'instagram') await boundary.instagramInbound(event, config);
+    else await boundary.messengerInbound(event, config);
+  }
+  else await boundary.telegramInbound({ update_id: eventId, message: { chat: { id: recipient }, text: question, date: Math.floor(Date.now() / 1000) } }, config);
 
   /** Worker side: revalidate the sealed contract against the live catalog and run Reference Engine admission up to the first (refused)
    * answer reservation. No provider call is possible: the transport is forbidden and the reservation returns no hold. */
@@ -179,6 +195,44 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
     return admitted;
   };
   return { routing, diagnostics, bodies, sends, attached: () => attached, worker, answerReservations: () => answerReservations };
+}
+
+// The protected Instagram owner lane is deliberately closed at native intake.
+test('instagram: a contextual turn cannot bypass the existing owner rollout exclusion', async t => {
+  const f = await run(t, 'instagram', { selection: true, followUp: 'duration' });
+  assert.equal(f.routing.length, 0);
+  assert.equal(f.attached(), undefined);
+  assert.deepEqual(f.sends, []);
+});
+
+for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) {
+  for (const attribute of ['duration', 'price'] as const) {
+    test(`${channel}: contextual ${attribute} reaches a sealed durable task after a prior fallback`, async t => {
+      const f = await run(t, channel, { selection: true, followUp: attribute });
+      assert.equal(f.routing[0]?.serviceSelection?.status, 'selected');
+      const task = f.attached()?.task;
+      assert.ok(task, JSON.stringify(f.diagnostics));
+      assert.equal(task.input.question, attribute === 'duration' ? 'And how long does that service take?' : 'And what does that service cost?');
+      assert.equal(task.input.semantic?.anchorSource, 'history');
+      assert.equal(task.input.semantic?.serviceId, 'synthetic-consultation');
+      assert.deepEqual(task.input.semantic?.attributes, [attribute]);
+      assert.deepEqual(f.sends.filter(Boolean), []);
+      const scope = { businessId: task.scope.businessId, channel, account: task.scope.providerAccount,
+        conversationId: task.scope.conversationId, eventId: task.eventId };
+      const valid = (identity: typeof scope, catalog = services) => validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!,
+        identity, task.input, task.input.semantic!, catalog).ok;
+      assert.equal(valid(scope), true);
+      assert.equal(valid({ ...scope, eventId: 'unrelated-event' }), false);
+      assert.equal(valid({ ...scope, businessId: scope.businessId + 1 }), false);
+      assert.equal(valid({ ...scope, conversationId: 'another-conversation' }), false);
+      assert.equal(valid(scope, [{ ...services[0], price: 999 }, ...services.slice(1)]), false);
+    });
+  }
+  test(`${channel}: two earlier services cannot authorize a guessed selection`, async t => {
+    const f = await run(t, channel, { selection: true, followUp: 'duration', ambiguousHistory: true });
+    assert.equal(f.diagnostics.find(d => d.stage === 'bind')?.outcome, 'AMBIGUOUS_SERVICE');
+    assert.equal(f.attached()?.task?.input.semantic, undefined);
+  });
 }
 
 for (const channel of ['telegram', 'whatsapp'] as const) {
