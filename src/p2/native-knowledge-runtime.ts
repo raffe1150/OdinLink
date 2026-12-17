@@ -11,7 +11,8 @@ import { type NativeKnowledgeOrder, type OrderedAdmission } from './native-knowl
 import { NativeKnowledgeBindings, type NativeConnectionResolver } from './native-knowledge-binding';
 import { messengerReplyWindowOpen, nativeProviderEligible, sendNativeKnowledge } from './native-knowledge-transport';
 import { SupabaseOrderedKnowledgeRepository } from './supabase-ordered-knowledge-repository';
-import { createDatabaseKnowledgeAuthority, createKnowledgeAuthority, knowledgeTurnCurrent } from './knowledge-authority';
+import { createDatabaseKnowledgeAuthority, createKnowledgeAuthority, knowledgeGenerationCurrent, knowledgeTurnCurrent } from './knowledge-authority';
+import { AUTHORITY_GENERATION_PIN_ID } from './reference-snapshot';
 import { KnowledgeRunner, type KnowledgeExecutor, type GuardedKnowledgeTransport, type TrustedDeliveryTarget } from './knowledge-runner';
 import { KnowledgeWorkerCycle, type KnowledgeCycleReport } from './knowledge-worker-cycle';
 import { durablePublicationAdmissible } from './durable-publication-scope';
@@ -193,6 +194,9 @@ export class NativeKnowledgeRuntime {
         }
         const latest=await this.bindings.resolveDispatch(task);
         if(!latest || !sameDispatchAuthority(before,latest) || latest.binding.recipient!==target.recipient)return noSend;
+        const generationPin = task.result.sources.find(source => source.id === AUTHORITY_GENERATION_PIN_ID);
+        if (generationPin && !await knowledgeGenerationCurrent(db, scope.businessId, generationPin.revision).catch(() => false))
+          return { ...noSend, retryable };
         const canDispatch = () => !signal.aborted && !this.stopped && options.controls().delivery && Date.now()<task.expiresAt &&
           (latest.connection.tokenExpiresAt === null || Date.parse(latest.connection.tokenExpiresAt)>Date.now()) &&
           (scope.channel === 'telegram' || messengerReplyWindowOpen(metaEventAt)) && metaOwnerAllowed(scope,target.recipient);
@@ -338,6 +342,9 @@ export class NativeKnowledgeRuntime {
       }));
       if(authorityError || data!==true)return dropPriorAnswer();
     }
+    const generationPin = decoded.sources.find(source => source.id === AUTHORITY_GENERATION_PIN_ID);
+    if (generationPin && !await knowledgeGenerationCurrent(this.options.db, s.businessId, generationPin.revision).catch(() => false))
+      return dropPriorAnswer();
     if (routing) {
       // Remove only copies of this exact exchange. The preceding durable sequence belongs last.
       return keep([...foreground.filter((entry, index) =>

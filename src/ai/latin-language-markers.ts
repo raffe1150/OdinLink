@@ -157,6 +157,7 @@ export function scoreGrammaticalLatinLanguage(text?: string): GrammaticalLatinSc
   // Avoid cross-language pronouns/prepositions as standalone evidence.
   // For example, "me" is common Spanish and must not make a Spanish sentence English.
   add('en', /\b(what|which|are\s+there)\b/gu, 2);
+  add('en', /\b(?:what|which|when|where|why|how)\s+(?:much\s+|long\s+)?(?:is|are|does|do|can|could|would)\b/gu, 4);
   // Standalone "i" is also a Swedish preposition. Require English grammar
   // around the first-person pronoun rather than counting Swedish occurrences.
   add('en', /\bi\s+(?:am|have|will|need|can|could|should|was)\b/gu, 2);

@@ -1,7 +1,4 @@
-/**
- * EXPERIMENTAL (Knowledge Architecture Reset, Stage S1) — Grounded Draft + Claim Audit.
- * Offline proof of concept. Not imported by server.ts, adapters, webhooks or the durable worker (isolation.test.ts enforces this).
- */
+/** Shared Grounded Draft + Claim Audit contracts. The durable host supplies tenant scope, evidence, and transport. */
 import type { HistoryTurn, Language, SourceRecord } from '../knowledge-reference/types';
 import type { PinnedCorpus, RevalidateSources } from '../knowledge-reference/corpus';
 export type { HistoryTurn, Language, SourceRecord, PinnedCorpus, RevalidateSources };
@@ -52,7 +49,7 @@ export type AuthorityPack = Readonly<{
 
 // ---------------------------------------------------------------- compose (call 1)
 export const NEED_STATUSES = ['answered', 'partial', 'absent', 'conflict', 'clarify'] as const;
-export const CALC_OPERATIONS = ['add', 'subtract', 'multiply'] as const;
+export const CALC_OPERATIONS = ['add', 'subtract', 'multiply', 'sum_products', 'budget_difference'] as const;
 export type CalcOperand = Readonly<{ ref: string; value: number; unit: string }>;
 export type Calculation = Readonly<{ id: string; operation: typeof CALC_OPERATIONS[number]; operands: readonly CalcOperand[]; result: number; unit: string }>;
 export type ComposeWire = Readonly<{

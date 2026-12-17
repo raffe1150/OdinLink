@@ -1143,3 +1143,76 @@ test('7D a late start is refused before any attempt or hold when the pool cannot
   assert.deepEqual(late.dispatches, []);
   assert.ok(!late.money.some(e => e === 'attempt' || e.startsWith('reserve')));
 });
+
+test('unified production executor verifies another tenant corpus, preserves documentary conditions and rejects invalid arithmetic independently', async () => {
+  const otherTenant = 91;
+  const services = [
+    { name: 'Wheel Truing', active: true, price: 85, currency: 'EUR', durationMinutes: 45, businessId: otherTenant },
+    { name: 'Hub Overhaul', active: true, price: 120, currency: 'EUR', durationMinutes: 65, businessId: otherTenant },
+  ];
+  const document = { ...SOURCES[0], id: 'cycle-shop', businessId: otherTenant, type: 'text' as const,
+    title: 'Cycle shop policy', content: 'Wheel Truing is available for cargo bikes only with prior workshop approval.' };
+  const need = (n: number, label: string, material: string[]) => ({ id: 'A' + n, label, material, availability: 'available',
+    coveredBy: [n], verdict: 'complete', missing: [], dependsOn: [] });
+  const resultFor = async (option: 'valid' | 'wrong_difference' | 'customer_price' | 'stale' | 'foreign_catalog' | 'foreign_document') => {
+    const h = harness({ answer: COMPLETE, verifier: approve(true) });
+    let generation = 1;
+    const dispatch: string[] = [];
+    const result = await executeReferenceKnowledgeTask({
+      ...task({ question: 'What does Hub Overhaul cost if I have 160 EUR? I assumed Wheel Truing was 35 EUR. How much more is Hub Overhaul than Wheel Truing, and can Wheel Truing be done on a cargo bike?', language: 'en' },
+        { businessId: otherTenant }), publicationV2: true,
+    }, h.ctx() as any, async () => true, {
+      ...h.deps, owner: () => ({ ...h.deps.owner(otherTenant)!, businessIds: [otherTenant] }), groundedUnified: () => true,
+      configuredPolicyAuthority: () => true,
+      mixedAuthority: { generation: async () => generation, services: async () => option === 'foreign_catalog'
+        ? [{ ...services[0], businessId: 3 }] : services, excluded: () => false, configuredPolicy: () => false,
+        documents: async () => [option === 'foreign_document' ? { ...document, businessId: 3 } : document] },
+      transport: async raw => {
+        const body = raw as { input: string; text: { format: { name: string } } };
+        assert.match(body.input, /available for cargo bikes only with prior workshop approval/u);
+        assert.doesNotMatch(body.input, /configured-services:3/u);
+        const compose = body.text.format.name.includes('compose');
+        dispatch.push(compose ? 'compose' : 'audit');
+        const difference = option === 'wrong_difference' ? 45 : option === 'customer_price' ? 85 : 35;
+        const operand = option === 'customer_price' ? { ref: 'Q', value: 35, unit: 'EUR' } : { ref: 'S1', value: 85, unit: 'EUR' };
+        const payload = compose ? {
+          reply: `Hub Overhaul costs 120 EUR. ⟦N1|S3⟧ Hub Overhaul costs ${difference} EUR more than Wheel Truing. ⟦N2|C1,S3,S1⟧ You would have 40 EUR left from your budget. ⟦N3|C2,S3⟧ Wheel Truing is available for cargo bikes only with prior workshop approval. ⟦N4|E1⟧`,
+          needs: [1, 2, 3, 4].map(n => ({ id: 'N' + n, status: 'answered' })),
+          calculations: [
+            { id: 'C1', operation: 'subtract', operands: [{ ref: 'S3', value: 120, unit: 'EUR' }, operand], result: difference, unit: 'EUR' },
+            { id: 'C2', operation: 'budget_difference', operands: [{ ref: 'Q', value: 160, unit: 'EUR' }, { ref: 'S3', value: 120, unit: 'EUR' }], result: 40, unit: 'EUR' },
+          ],
+        } : {
+          needs: [need(1, 'price', ['S3']), need(2, 'price difference', ['S3', 'S1']), need(3, 'budget', ['S3']), need(4, 'cargo bike approval', ['E1'])],
+          sentenceVerdicts: 'OOOO', calculationVerdicts: 'OO', problems: [], misleadingAsWhole: false, reviewedSentences: 4, reviewedNeeds: 4,
+        };
+        if (!compose && option === 'stale') generation++;
+        return { status: 200, json: { id: `resp_${dispatch.length}`, status: 'completed', model: 'gpt-6.1-sol',
+          output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
+          usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 },
+            output_tokens_details: { reasoning_tokens: 0 } } } };
+      },
+    });
+    assert.ok(result.admitted);
+    return { dispatch, result: result.result };
+  };
+  const verified = await resultFor('valid');
+  assert.deepEqual(verified.dispatch, ['compose', 'audit']);
+  assert.match(verified.result!.text, /35 EUR more/);
+  assert.match(verified.result!.text, /40 EUR left/);
+  assert.match(verified.result!.text, /only with prior workshop approval/);
+
+  for (const invalid of ['customer_price', 'wrong_difference'] as const) {
+    const partial = await resultFor(invalid);
+    assert.deepEqual(partial.dispatch, ['compose', 'audit']);
+    assert.equal(partial.result?.protocol, 'evidence-first-partial-v1');
+    assert.match(partial.result.text, /120 EUR/);
+    assert.match(partial.result.text, /40 EUR left/);
+    assert.match(partial.result.text, /price difference/);
+    assert.doesNotMatch(partial.result.text, /EUR more/);
+  }
+  assert.equal((await resultFor('stale')).result, null);
+  for (const foreign of ['foreign_catalog', 'foreign_document'] as const) {
+    assert.deepEqual(await resultFor(foreign), { dispatch: [], result: null });
+  }
+});

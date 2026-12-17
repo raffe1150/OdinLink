@@ -1,3 +1,4 @@
+import type { CatalogService } from '../experimental/grounded-draft/types';
 import { runGroundedDraft } from '../experimental/grounded-draft/pipeline';
 import { groundedMixedPublication, groundedCatalogPublication } from './grounded-draft-publication';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
@@ -30,7 +31,7 @@ import { SERVICE_SELECTION_VERIFIER_INSTRUCTION } from '../ai/service-selection'
 import { envelopeDigest, inventoryRevision, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './knowledge-lifecycle';
-import { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
+import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
 export { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
 import type { KnowledgeExecutor } from './knowledge-runner';
 import { knowledgeExecutionDeadline } from './knowledge-operation';
@@ -203,14 +204,14 @@ export function documentComplete(source: KnowledgeSource): boolean {
 export type Admission = Readonly<{ records?: readonly SourceRecord[]; language?: Lang; refusal?: AdmissionRefusal;
   estimate?: Readonly<{ corpusBytes: number; answerNano: number; verifierNano: number }> }>;
 export function admit(task: KnowledgeTask, listed: readonly KnowledgeSource[], limits: Readonly<{ remainingMs: number;
-  maximumRequestNanoUsd: number; maximumTurnNanoUsd: number }>): Admission {
+  maximumRequestNanoUsd: number; maximumTurnNanoUsd: number; allowEmpty?: boolean }>): Admission {
   const language = task.input.language.toLowerCase().split('-')[0] as Lang;
   if (!LANGUAGES.includes(language)) return { refusal: 'LANGUAGE_UNSUPPORTED' };
   if (listed.some(s => s.businessId !== task.scope.businessId)) return { refusal: 'TENANT_MISMATCH' };
   // A source still being extracted (or failed) may hold the answer: the corpus is not complete, so absence could not be proven.
   if (listed.some(s => IN_FLIGHT.has(s.status))) return { refusal: 'CORPUS_INCOMPLETE' };
   const ready = listed.filter(s => s.status === 'ready');
-  if (!ready.length) return { refusal: 'NO_SOURCES' };
+  if (!ready.length && !limits.allowEmpty) return { refusal: 'NO_SOURCES' };
   if (ready.length > REFERENCE_ADMISSION.maxSources) return { refusal: 'TOO_MANY_SOURCES' };
   if (ready.some(s => s.type === 'document' && !documentComplete(s))) return { refusal: 'DOCUMENT_INCOMPLETE' };
   const corpusBytes = ready.reduce((n, s) => n + bytes(s.content) + bytes(s.title), 0);
@@ -498,6 +499,10 @@ export type ReferenceExecutorDeps = Readonly<{
    * configured policy as authoritative evidence, so an uploaded document cannot override it. */
   configuredPolicyAuthority?: (task: KnowledgeTask) => boolean;
   mixedAuthority?: MixedAuthorityReader;
+  /** Same exact owner scope, generation reader and money owner as the indexed path. */
+  groundedUnified?: (task: KnowledgeTask) => boolean;
+  /** Operations and configured policies whose evidence is owned outside the catalog/document pack. */
+  groundedExcluded?: (task: KnowledgeTask) => boolean;
   /** Present only for an explicitly selected owner conversation. Empty key refuses authentication. */
   inventoryKey?: string;
   /** C4 receptionist conduct (social segments, protocol extension s1) for this task: the exact owner-conversation authority
@@ -508,6 +513,89 @@ export type ReferenceExecutorDeps = Readonly<{
   numberFreeRestatement?: (task: KnowledgeTask) => boolean;
   diagnostic?: (event: Readonly<Record<string, unknown>>) => void;
 }>;
+
+async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<KnowledgeExecutor>[1],
+  current: () => Promise<boolean>, reader: MixedAuthorityReader, owner: MoneyOwner, deps: ReferenceExecutorDeps,
+  remaining: () => number, emit: (fields: Record<string, unknown>) => void): Promise<VerifiedKnowledge | null> {
+  const diagnostic = (phase: string, fields: Record<string, unknown> = {}) => emit({ stage: 'grounded_unified', phase, ...fields });
+  const now = deps.now ?? Date.now;
+  const reporting = deps.progressReporting?.(task) === true;
+  const report = (stage: 'extraction' | 'verification' | null) => {
+    try { if (reporting) context.progress?.(stage, []); } catch { /* diagnostics only */ }
+  };
+  try {
+    diagnostic('selected');
+    const generation = await reader.generation(context.signal);
+    if (!generation || !Number.isSafeInteger(generation) || generation < 1 || !reader.documents || context.signal.aborted) {
+      diagnostic('refused', { reason: 'AUTHORITY_GENERATION_UNAVAILABLE' });
+      return null;
+    }
+    const [raw, listed] = await Promise.all([reader.services(context.signal), reader.documents(context.signal)]);
+    const stillCurrent = async () => !context.signal.aborted && await current() && await reader.generation(context.signal) === generation;
+    if (!Array.isArray(raw) || !await stillCurrent()) return null;
+    if (raw.some(service => service && [service.businessId, service.business_id].some(
+      tenant => tenant != null && Number(tenant) !== task.scope.businessId))) {
+      diagnostic('refused', { reason: 'TENANT_MISMATCH' });
+      return null;
+    }
+    const admission = admit(task, listed, { remainingMs: remaining(), maximumRequestNanoUsd: owner.maximumRequestNanoUsd,
+      maximumTurnNanoUsd: owner.maximumTurnNanoUsd, allowEmpty: true });
+    if (!admission.records || !admission.language) {
+      diagnostic('refused', { reason: admission.refusal });
+      return null;
+    }
+    const { records, language } = admission;
+    const services: CatalogService[] = raw.filter(service => service && typeof service.name === 'string').map(service => ({
+      name: service.name, active: service.active, price: service.price, currency: service.currency,
+      durationMinutes: service.durationMinutes, duration_minutes: service.duration_minutes, duration: service.duration,
+    }));
+    const pins = records.map(record => ({ id: record.id, revision: record.revision! }));
+    const provider = moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
+      current: stillCurrent, now, observe: emit, language });
+    const shared = deps.sharedBudget?.(task) === true;
+    const policy = correctnessPolicy(task);
+    if (reporting) void context.checkpoint('extraction').catch(() => undefined);
+    let revision = '';
+    const result = await runGroundedDraft({ businessId: task.scope.businessId, question: task.input.question, language,
+      history: task.input.history, sources: records, catalog: { businessId: task.scope.businessId, services } }, {
+      catalogOnly: records.length === 0,
+      provider: async request => {
+        if (request.role === 'repair') throw Error('grounded_repair_disabled');
+        const role = request.role === 'compose' ? 'answer' : 'verifier';
+        const startedAt = now();
+        const left = remaining();
+        const allowance = policy ? correctnessAllowance(role, left, policy) :
+          shared ? referenceSharedStageBudgetMs(role, left) : referenceStageBudgetMs(role, left);
+        if (allowance === null || context.signal.aborted) throw Error('grounded_unified_headroom');
+        report(role === 'answer' ? 'extraction' : 'verification');
+        return provider({ ...request, role, signal: AbortSignal.any([context.signal, AbortSignal.timeout(allowance)]),
+          deadlineAt: startedAt + allowance });
+      },
+      reviewPublication: pack => { revision = pack.catalogRevision; return true; },
+      revalidate: async (businessId, ids) => businessId === task.scope.businessId && await stillCurrent()
+        ? new Map(pins.filter(pin => ids.includes(pin.id)).map(pin => [pin.id, pin.revision])) : new Map(),
+      currentSourceIds: async () => {
+        if (!await stillCurrent()) throw Error('grounded_unified_stale');
+        return pins.map(pin => pin.id);
+      },
+      catalogRevision: async () => {
+        if (!await stillCurrent()) throw Error('grounded_unified_stale');
+        return revision;
+      },
+    });
+    diagnostic('result', { outcome: result.outcome, reasons: result.decision, diagnostics: result.diagnostics });
+    if (!result.text || !await stillCurrent() || remaining() <= 0) return null;
+    return captureVerified({
+      ...(result.outcome === 'complete' ? { protocol: 'evidence-first-v2', completeRequiredFacts: true } :
+        { protocol: 'evidence-first-partial-v1', completeRequiredFacts: false }),
+      independentlyVerified: true, text: result.text,
+      sources: [{ id: CORPUS_PIN_ID, revision: snapshotRevision(pins) }, { id: AUTHORITY_GENERATION_PIN_ID, revision: String(generation) }],
+    });
+  } catch {
+    diagnostic('refused');
+    return null;
+  } finally { report(null); }
+}
 
 /** Pre-execution admission happens BEFORE any provider call; a refusal returns `{ admitted: false }` so the host can keep using its
  * existing engine. After admission, any failure yields null (safe unavailable), never the old engine. */
@@ -535,6 +623,13 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const policy = correctnessPolicy(task) ?? 'v1';
   const deadlineAt = strict ? Math.min(context.deadlineAt ?? Infinity, knowledgeExecutionDeadline(task))
     : context.deadlineAt ?? knowledgeExecutionDeadline(task);
+  const unified = task.publicationV2 && deps.groundedUnified?.(task) === true &&
+    deps.groundedExcluded?.(task) !== true && deps.mixedAuthority &&
+    !deps.mixedAuthority.excluded(task.input.question) ? deps.mixedAuthority : undefined;
+  const runUnified = async (reader: MixedAuthorityReader) => ({ admitted: true as const,
+    result: await executeGroundedUnified(task, context, current, reader, owner, deps,
+      () => Math.min(deadlineAt - now(), deps.remainingMs(task)), emit) });
+  if (unified && !task.input.semantic?.requirements) return runUnified(unified);
   // Context-only catalog facts: the authenticated semantic contract already resolved the service.
   // Never send these through the old mixed partition gate. Existing direct questions and booking stay unchanged.
   if (veto && deps.groundedDraft?.(task) === true && task.publicationV2 && task.input.semantic?.anchorSource === 'history' &&
@@ -593,7 +688,10 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const catalog = epoch && reader ? await reader.services(context.signal).catch(() => null) : null;
   const indexed = deps.inventoryKey !== undefined && !!task.input.semantic?.requirements;
   const mixed = epoch && reader ? prepareMixedAuthority(task, catalog, epoch, reader, indexed) : null;
-  if (indexed && (!mixed?.indexedInventory || !reader?.documents)) return refused('AUTHORITY_SNAPSHOT_FAILED');
+  if (indexed && (!mixed?.indexedInventory || !reader?.documents)) {
+    if (unified) return runUnified(unified);
+    return refused('AUTHORITY_SNAPSHOT_FAILED');
+  }
   if (veto && !mixed) return refused(!reader ? 'PARTITION_MISSING' : !epoch || catalog == null ?
     'AUTHORITY_SNAPSHOT_FAILED' : 'CONFIGURED_POLICY_REFUSED');
   let listed: readonly KnowledgeSource[];
@@ -652,7 +750,10 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   }))} : undefined;
   // Unrepresentable legacy coverage must fail before spend.
   if (host?.rows.some(r=>r.authority==='documentary' ? r.text.length>145 || r.text.trim()!==r.text :
-      !r.configuredIdentity || r.configuredIdentity.length>300)) return refused('CONFIGURED_POLICY_REFUSED');
+      !r.configuredIdentity || r.configuredIdentity.length>300)) {
+    if (unified) return runUnified(unified);
+    return refused('CONFIGURED_POLICY_REFUSED');
+  }
   let contract: ReturnType<typeof inventoryContract> | undefined;
   if (host?.version === 'i2') {
     // An i2 inventory whose ranges do not index the exact question is refused before any spend (the existing engine answers).

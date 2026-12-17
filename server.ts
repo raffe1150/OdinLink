@@ -5691,8 +5691,8 @@ function runUnifiedConversationRequest<T>(work: () => Promise<T>, nativeChannel:
   const timingConfig = verifiedMetaState?.businessConfig || written?.config;
 
   const start = () => {
-  // A semantic mixed turn is never a timed knowledge turn: the timed scope permits one secured knowledge delivery only, so the
-  // Booking Engine's reply could not be delivered (and acknowledged) on its own. It takes the untimed path, like OFF mixed turns.
+  // Mixed turns remain outside the single foreground delivery timer. In the unified owner scope,
+  // the admitted durable information reply has its own existing deadline and delivery authority.
   const scoped = accuracyFirstEnabled(Number(timingBusinessId)) && !!written?.text &&
     semanticRouteScope.getStore()?.decision?.lane !== 'mixed' &&
     !standaloneServiceCatalogSelected(normalizeConversationText(written.text), timingConfig) &&
@@ -6236,6 +6236,8 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     mixedReferenceSelected({ scope: admitted.scope, acceptedAt: identity.acceptedAt,
       publicationV2: nativeAsyncControls().publicationV2 === true && durablePublicationAdmissible(businessId) },
     process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION);
+  const unifiedGrounded = !!(mixedRequirements && identity && admitted?.intakeOwner &&
+    groundedOwnerSelected({ scope: admitted.scope, acceptedAt: identity.acceptedAt, publicationV2: true }));
   // The wire version is independently pinned to the same authenticated durable conversation.
   const indexed = mixedRequirements && routing.mode === 'owner' && admitted?.intakeOwner &&
     identity?.eventId === event.eventId && process.env.ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION ===
@@ -6271,14 +6273,16 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   if (routed?.outcome === 'skipped') return null;
-  const applied = observedServiceSelectionDecision(routed?.applied ?? null, serviceInventory, admitted?.result.acceptance?.identity.turnId, channel);
+  const proposed = routed?.applied ?? null;
+  const applied = unifiedGrounded && proposed?.lane === 'knowledge' ? proposed :
+    observedServiceSelectionDecision(proposed, serviceInventory, admitted?.result.acceptance?.identity.turnId, channel);
   if (applied) bindNativeRoutingHistory(sessionId, historyScope);
   return { text: routedText, decision: applied, currentLanguage: routed?.currentLanguage, sessionId, businessId, config,
     history, historyUnavailable, ...(applied ? { historyScope } : {}), ...(serviceInventory ? { serviceInventory } : {}),
     ...(spendKey ? { spendKey } : {}),
     routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
     ...(routing.mode !== 'shadow' && routed?.outcome === 'unavailable' && routed.failure ? { routingFailure: routed.failure } : {}),
-    legacyBookingFallback: routing.mode !== 'shadow' && (!routed || routed.decision?.lane === 'legacy') };
+    legacyBookingFallback: routing.mode !== 'shadow' && (!routed || routed.decision?.lane === 'legacy'), unifiedGrounded };
 }
 
 /** Closed-set selection v1 diagnostics around the shared clarification decision (content-free). */
@@ -6350,6 +6354,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
         const reference=await executeReferenceKnowledgeTask(task,context,current,{...referenceKnowledgeBinding,
           listSources:businessId=>knowledgeService.list(businessId),
           configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
+          groundedUnified:groundedOwnerSelected,
+          groundedExcluded:t=>[t.input.question, t.input.interpretation || ''].some(question => readsConfiguredNonCatalogPolicy(question, tenantConfig)),
           // C4 receptionist conduct: exact owner conversation only (ODINLINK_RECEPTIONIST_CONDUCT_OWNER_CONVERSATIONS); default OFF.
           receptionistConduct:t=>receptionistConductSelected(t.scope),
           numberFreeRestatement:t=>numberFreeRestatementSelected(t.scope),
@@ -6573,6 +6579,7 @@ type SemanticRouteState = { text: string; decision: RouteDecision | null; native
   /** Closed-set selection v1: the exact inventory offered to Sol for this turn (host-only; binding re-proves it). */
   serviceInventory?: ServiceInventory;
   currentLanguage?: string;
+  unifiedGrounded?: boolean;
   history?: KnowledgeInput['history'];
   historyScope?: string;
   historyUnavailable?: boolean;
@@ -6748,6 +6755,10 @@ function evidenceFirstEligible(question: string, businessConfig?:any,nativeChann
     (!cancellationInformationRequested(question) || isArrivalInformationQuestion(question) || cancellationPolicy) &&
     (documentKnowledgeTopicsEligible(question) || isMixedSourceInformationQuestion(question,businessConfig) || Boolean(directConfiguredServicePlan(question,businessConfig))) && !isServiceCatalogQuestion(question);
 }
+function groundedInformationSelected(question: string, businessConfig: any): boolean {
+  return semanticRouteScope.getStore()?.unifiedGrounded === true && !readsConfiguredNonCatalogPolicy(question, businessConfig);
+}
+
 /** Evidence-first eligibility for the durable/native Knowledge hand-off. An authorized, applied semantic information decision for exactly
  * this text replaces only the lexical topic gate (a resolved short follow-up such as "And who should I tell?" carries no topic words);
  * the evidence-first feature gate and the configured-catalog exclusion stay authoritative. No applied decision → baseline predicate. */
@@ -6755,9 +6766,23 @@ function semanticEvidenceFirstEligible(question: string, businessConfig?: any): 
   const semantic = semanticKnowledgeOverride(question);
   if (semantic === 'deny') return false;   // an applied semantic deny (booking / clarify / general) never reaches Knowledge
   if (semantic === 'admit')
-    return process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE === 'true' && !isServiceCatalogQuestion(question);
+    return process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE === 'true' &&
+      (groundedInformationSelected(question, businessConfig) || !isServiceCatalogQuestion(question));
   return evidenceFirstEligible(question, businessConfig);
 }
+function groundedOwnerSelected(task: Parameters<typeof mixedReferenceSelected>[0]): boolean {
+  return process.env.ODINLINK_GROUNDED_DRAFT_MIXED === '1' &&
+    [process.env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION,
+      process.env.ODINLINK_KNOWLEDGE_INVENTORY_I1_OWNER_CONVERSATION,
+      process.env.ODINLINK_KNOWLEDGE_INVENTORY_I2_OWNER_CONVERSATION].every(scope => mixedReferenceSelected(task, scope));
+}
+
+function readsConfiguredNonCatalogPolicy(question: string, businessConfig: any): boolean {
+  return cancellationInformationRequested(question) && !isDocumentaryLatenessPolicyQuestion(question) ||
+    businessInformationTopics(question).includes('hours') ||
+    typeof businessConfig?.address === 'string' && !!businessConfig.address.trim() && isBusinessAddressQuestion(question);
+}
+
 /** Keep configured chat cancellation, fees, catalog and opening hours with the engine that carries their authoritative evidence.
  * The configured cancellation settings do not govern what happens when a customer arrives late. */
 function configuredPolicyQuestion(question: string, businessConfig: any): boolean {
@@ -6786,7 +6811,7 @@ function verifiedKnowledgeInformationRequest(question:string,businessConfig:any,
   const semantic = semanticKnowledgeOverride(question);
   // A validated semantic route replaces only the lexical topic/action gates; the
   // evidence-first feature gate and the configured-catalog path remain authoritative.
-  if (semantic) return semantic === 'admit' && process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE === 'true' && !isServiceCatalogQuestion(question);
+  if (semantic) return semantic === 'admit' && semanticEvidenceFirstEligible(question, businessConfig);
   return !isExplicitBusinessActionRequest(question) && !isExistingAppointmentLookupIntent(question) &&
     isCurrentBusinessInformationRequest(question,businessConfig) &&
     evidenceFirstEligible(question,businessConfig,nativeChannel);
@@ -20016,9 +20041,39 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
       : routed.decision?.lane === 'legacy') }, () => executeLiteralTurn(params));
 }
 
+function groundedTurnLanguage(text: string, config: any, route: Pick<SemanticRouteState, 'unifiedGrounded' | 'currentLanguage'>): string | null {
+  if (!route.unifiedGrounded) return null;
+  const message = languageInstructionText(text);
+  const explicit = isExplicitLanguageSwitch(message);
+  if (explicit || languageSwitchDecision(message).blocksImplicit) return explicit;
+  const prose = removeConfiguredEntitiesFromLanguageEvidence(message, config);
+  if (!isMeaningfulLanguageMessage(prose) && !(/[?؟]/u.test(message) &&
+      /\p{L}{2}/u.test(prose) && !isAmbiguousShortReply(prose))) return null;
+  const strong = detectStrongLatestLanguageEvidence(prose);
+  const routed = normalizeSupportedConversationLanguage(route.currentLanguage);
+  const arabicLetters = prose.match(/(?=\p{L})\p{Script=Arabic}/gu)?.length ?? 0;
+  const arabicScript = arabicLetters > (prose.match(/(?=\p{L})\p{Script=Latin}/gu)?.length ?? 0);
+  if (arabicScript) return strong?.language === 'fa' ? 'fa' : routed === 'fa' ? 'fa' : 'ar';
+  if (strong && strong.branch !== 'shared_lexeme_de_sv' && strong.branch !== 'arabic_script') return strong.language;
+  return (routed === 'fa' || routed === 'ar' ? null : routed) || strong?.language || detectUserLanguage(prose, false);
+}
+
+function priorGroundedLanguage(sessionId: string, config: any, route: SemanticRouteState): string | null {
+  const local = getStoredFlowLanguage(sessionId) || chatLanguages[sessionId];
+  if (local) return local;
+  for (const turn of [...(route.history || [])].reverse()) {
+    if (turn.role !== 'user') continue;
+    const language = groundedTurnLanguage(turn.content, config, { unifiedGrounded: true });
+    if (language) return language;
+  }
+  return null;
+}
+
 function clarificationLanguage(sessionId: string, text: string, config: any, route: SemanticRouteState) {
   return supportedLanguage(isExplicitLanguageSwitch(languageInstructionText(text)) ||
-    detectStrongLatestLanguage(text, config) || route.currentLanguage || getStoredFlowLanguage(sessionId) ||
+    groundedTurnLanguage(text, config, route) ||
+    (route.unifiedGrounded ? priorGroundedLanguage(sessionId, config, route) :
+      detectStrongLatestLanguage(text, config) || route.currentLanguage || getStoredFlowLanguage(sessionId)) ||
     normalizeSupportedConversationLanguage(config?.language));
 }
 
@@ -20104,10 +20159,12 @@ async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<S
   const scope = semanticRouteScope.getStore();
   const routeState = scope?.text === text ? scope : undefined;
   if (routeState?.decision?.lane === 'clarify') return executeSemanticClarification(params, routeState);
-  const semanticParts = routeState?.decision?.lane === 'mixed' ? routeState.decision.parts : null;
-  // A booking fragment can request preliminary guidance only on a fresh booking. When an appointment flow already exists,
-  // answer the information clause without processing either a semantic or a legacy booking fragment as consent.
-  const deferMixedBooking = Boolean(semanticParts && (pendingBookings[params.sessionId] ||
+  const semanticParts = routeState?.decision?.lane === 'mixed' ? routeState.decision.parts ?? null : null;
+  // A scoped durable answer owns the reply for this turn. An existing appointment also prevents a split fragment from opening or
+  // advancing booking. A later whole booking turn goes through the normal state machine.
+  const informationFirst = routeState?.unifiedGrounded === true && semanticParts !== null &&
+    process.env.ODINLINK_EVIDENCE_FIRST_KNOWLEDGE === 'true';
+  const deferMixedBooking = Boolean(semanticParts && (informationFirst || pendingBookings[params.sessionId] ||
     hasAppointmentConversationState(params.sessionId) || getRecentCompletedBooking(params.sessionId)));
   if (semanticParts && routeState) {
     routeState.clauses = new Map([[normalizeConversationText(semanticParts.informationSpan), 'admit']]);
@@ -20427,8 +20484,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       }
     }
   }
+  const groundedReadOnly = groundedInformationSelected(text, businessConfig) && semanticKnowledgeOverride(text) === 'admit';
   const reopensPendingServiceChoice = Boolean(
-    pending?.operation === "new_booking" &&
+    !groundedReadOnly && pending?.operation === "new_booking" &&
     getBookingPhase(pending) !== "finalizing" &&
     reopensBookingServiceChoice(text)
   );
@@ -20438,7 +20496,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     // otherwise yield service guidance without running availability.
     if (!isBusinessInformationQuestion(text)) return false;
   }
-  const correctedServiceAtEntry = pending?.operation === "new_booking" &&
+  const correctedServiceAtEntry = !groundedReadOnly && pending?.operation === "new_booking" &&
     getBookingPhase(pending) !== "finalizing" && hasBookingCorrectionCue(text)
     ? resolveAuthoritativeBookingService(text, businessConfig)
     : null;
@@ -20461,7 +20519,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     !changesPendingService &&
     (!hasRecentCompletedBookingDetailSemantics(text) || reopensPendingServiceChoice) &&
     !(recentCompletedBookingAtEntry?.bookingOperation?.ok && isRecentCompletionRequirementsQuestion(text)) &&
-    !explicitAvailabilityRequest &&
+    (!explicitAvailabilityRequest || groundedReadOnly) &&
     !isExistingAppointmentLookupIntent(text) &&
     getBookingPhase(pending) !== "finalizing") {
     // This branch pre-empts the later service-guidance branch. A NEW booking goal whose service is unresolved (the same existing
@@ -20473,19 +20531,21 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     if (retainedServiceGoal) {
       await suspendServiceChoice(getConversationLanguage(sessionId, text, businessConfig));
     }
-    // The information part of a semantic mixed turn must not pause the booking its own booking part just started, and a booking goal
-    // retained by THIS turn must not be paused by it (the customer's next short reply continues either). Every other information turn
-    // keeps the baseline pause.
+    // Preserve the pending booking on a split turn and preserve a service-choice goal created by this turn.
+    // Other information turns retain the existing explicit-resume behavior.
     if (!semanticInformationClause(text) && !retainedServiceGoal) await pausePendingContinuation();
     const recentCompletion = getRecentCompletedBooking(sessionId);
     const currentLanguage = getConversationLanguage(sessionId, text, businessConfig);
-    const informationLanguage = recentCompletion?.bookingOperation?.ok
+    const turnLanguage = semanticRouteScope.getStore()?.unifiedGrounded ? knowledgeTurnScope.getStore()?.replyLanguage : undefined;
+    const informationLanguage = turnLanguage || (recentCompletion?.bookingOperation?.ok
       ? resolveRecentCompletionPresentationLanguage(recentCompletion.language, currentLanguage, text, businessConfig)
-      : currentLanguage;
+      : currentLanguage);
     if (!businessInformationTimingContext(sessionId).businessInfoTurnId) {
       beginBusinessInformationTiming(sessionId, text, getBusinessIdFromConfig(businessConfig));
     }
     markBusinessInformationTiming(sessionId, 'intent_and_state_ready', Date.now() - bookingStartedAt, { language: informationLanguage });
+    const route = semanticRouteScope.getStore();
+    const unifiedInformation = groundedReadOnly && groundedInformationSelected(informationQuestion, businessConfig);
     if (!clarifiesReference && !retainedServiceGoal && await sendStandaloneServiceCatalog(
       sessionId, informationQuestion, supportedLanguage(isExplicitLanguageSwitch(text) || informationLanguage), businessConfig, postProcessPlatform,
     )) return true;
@@ -20510,12 +20570,12 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           const intake=nativeIntakeScope.getStore();if(intake)intake.handoffAttempted=true;
           const interpretation=brainV2.interpretationCarriage?semanticInterpretation(informationQuestion):undefined;
           // Keep the whole customer wording for verification, including punctuation normalized for routing.
-          const route = semanticRouteScope.getStore();
-          const question = route?.decision?.lane === 'knowledge' && route.text === normalizeConversationText(inboundText) && route.text === informationQuestion
-            ? inboundText.trim() : informationQuestion;
+          const question = unifiedInformation && route && semanticInformationClause(text) ? route.text
+            : route?.decision?.lane === 'knowledge' && route.text === normalizeConversationText(inboundText) && route.text === informationQuestion
+              ? inboundText.trim() : informationQuestion;
           const attachment:KnowledgeInput={question,language:informationLanguage,
             history:(knowledgeState?.history || []).filter(h=>['user','assistant'].includes(h.role)),...(interpretation?{interpretation}:{})};
-          const semantic=configuredSemanticForAttachment(nativeAsync.admission,attachment,businessConfig);
+          const semantic = configuredSemanticForAttachment(nativeAsync.admission, attachment, businessConfig);
           await nativeAsync.runtime.attach(nativeAsync.admission,semantic?{...attachment,semantic}:attachment);
         } catch {
           runOptionalDiagnostic(()=>console.error('[AsyncKnowledge]',{stage:'attachment_outcome_unknown'}));
@@ -26282,11 +26342,16 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       const adapter = getCalendarAdapter(businessConfig);
       const startDate = stockholmDateString(new Date());
       const endDate = addDaysToStockholmDate(startDate, 7);
-      const service = (resumedNoCatalogDefault ? pending.service : resolvedSuspendedService) || resolveConfiguredBookingService(
-        `${history.slice(-8).map((m: any) => typeof m.content === "string" ? m.content : "").join(" ")} ${text || ""}`,
-        businessConfig,
-        "Bokning"
-      );
+      const currentService = semanticRouteScope.getStore()?.unifiedGrounded && !pending && semanticBookingIntent?.serviceMention
+        ? resolveAuthoritativeBookingService(text, businessConfig, true)
+        : null;
+      const selectedService = currentService?.status === "resolved" && currentService.source === "evidence" ? currentService.service : null;
+      const service = selectedService?.name || (resumedNoCatalogDefault ? pending.service : resolvedSuspendedService) ||
+        resolveConfiguredBookingService(
+          `${history.slice(-8).map((m: any) => typeof m.content === "string" ? m.content : "").join(" ")} ${text || ""}`,
+          businessConfig,
+          "Bokning"
+        );
       const finalService = service !== "Bokning"
         ? service
         : (getDefaultBookingServiceForBusiness(businessConfig) || "Bokning");
@@ -26320,10 +26385,13 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           businessConfig,
           platform: platformName,
           service: finalService,
+          ...(selectedService?.id ? { serviceId: selectedService.id } : {}),
           selectedDate: firstIso ? stockholmDateString(new Date(firstIso)) : startDate,
           offeredSlots: slots,
           ownedOfferedSlots: canonicalOffers.ownedSlots,
-          normalizedBookingRequest: toPersistedBookingRequest(authoritativeNormalizedRequest),
+          normalizedBookingRequest: toPersistedBookingRequest(selectedService ? {
+            ...authoritativeNormalizedRequest, service: { normalized: selectedService.name, confidence: 'high' },
+          } : authoritativeNormalizedRequest),
           dateTime: null,
           durationMinutes,
           language: resumedNoCatalogDefault ? pending.language : detectStrongLatestLanguage(text, businessConfig) || language,
@@ -29608,6 +29676,11 @@ function resolveActiveBookingLanguage(params: {
 
 function getConversationLanguage(chatId: string, latestText?: string, businessConfig?: any): string {
   const text = languageInstructionText(String(latestText || "")).trim();
+  const route = semanticRouteScope.getStore();
+  const turn = knowledgeTurnScope.getStore();
+  if (route?.unifiedGrounded && route.sessionId === chatId && turn?.replyLanguage &&
+      (!text || route.text === normalizeConversationText(latestText || '') || route.clauses?.has(normalizeConversationText(latestText || ''))))
+    return turn.replyLanguage;
   const previous = chatLanguages[chatId];
   const storedFlowLanguage = getStoredFlowLanguage(chatId);
   const explicitSwitch = isExplicitLanguageSwitch(text);
@@ -29731,6 +29804,18 @@ async function resolveConversationLanguageForTurn(
 
   const strongDeterministic =
     detectStrongLatestLanguage(text, businessConfig);
+
+  const route = semanticRouteScope.getStore();
+  if (route?.native && route.unifiedGrounded && route.text === normalizeConversationText(latestText) &&
+      (route.decision?.lane === 'knowledge' || route.decision?.lane === 'mixed' || route.decision?.lane === 'general')) {
+    const current = groundedTurnLanguage(text, businessConfig, route);
+    if (current) {
+      chatLanguages[chatId] = current;
+      updateActiveFlowLanguage(chatId, current);
+      return current;
+    }
+    return priorGroundedLanguage(chatId, businessConfig, route) || getConversationLanguage(chatId, '', businessConfig);
+  }
 
   const pending = pendingBookings[chatId];
   const bookingLanguage =

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, snapshotRevision } from './reference-snapshot';
 import { createKnowledgeAuthority } from './knowledge-authority';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
@@ -13,6 +14,7 @@ function fixture(duringEligibility?:()=>void) {
   let current = structuredClone(source); let eligible = true;
   let catalog: { id: number; services: unknown } | null = { id: 77, services: [service] };
   let catalogError: Error | null = null;
+  let generation = 8;
   let catalogReads = 0, documentReads = 0;
   const result = { protocol: 'evidence-first-v2' as const, independentlyVerified: true as const, completeRequiredFacts: true as const,
     text: 'Parking nearby.', sources: [{ id: 'doc', revision: knowledgeSourceRevision(source) }] };
@@ -20,7 +22,11 @@ function fixture(duringEligibility?:()=>void) {
     input: { question: 'Parking?', language: 'en', history: [] }, state: 'VERIFIED', revision: 1, fence: 1, lease: null,
     runAttempts: 1, maxRunAttempts: 3, modelAttempts: 2, maxModelAttempts: 4, checkpoint: 'extraction', scope: { businessId: 77, conversationId: 'conversation', channel: 'whatsapp', providerAccount: 'account' },
     sequence: 1, result, resultDigest: resultDigest(result) };
-  const db = { rpc: () => assert.fail('No writes'), from: (table: string) => {
+  const db = { rpc: async (name: string, args: unknown) => {
+    assert.equal(name, 'odin_mixed_authority_generation_v1');
+    assert.deepEqual(args, { p_business: 77 });
+    return { data: generation, error: null };
+  }, from: (table: string) => {
     assert.ok(['odin_conversations','businesses'].includes(table));
     const query = {
       select: (columns: string) => { if (table==='businesses') assert.equal(columns,'id,services'); return query; },
@@ -40,7 +46,7 @@ function fixture(duringEligibility?:()=>void) {
   } };
   const authority = createKnowledgeAuthority(db, { list: async id => { assert.equal(id, 77); documentReads++; return [current]; } },
     { canonicalConversationKey: async () => 'canonical', eligible: async () => {duringEligibility?.();return eligible;} });
-  return { task, authority, catalog: (entry: typeof catalog) => { catalog = entry; },
+  return { task, authority, advanceGeneration: () => { generation++; }, catalog: (entry: typeof catalog) => { catalog = entry; },
     failCatalog: () => { catalogError = Error('synthetic unavailable'); },
     reads: () => ({ catalogReads,documentReads }),
     change: (patch: Partial<KnowledgeSource>) => { current = { ...current, ...patch }; },
@@ -148,4 +154,22 @@ test('legacy catalog snapshot retains content semantics after edit and restore',
   assert.equal(await f.authority(t,'send'),false);
   f.catalog({id:77,services:[{...service}]});
   assert.equal(await f.authority(t,'send'),true);
+});
+
+test('unified results require the exact tenant corpus and generation both at finalization and send', async () => {
+  const f = fixture();
+  const task = verifiedCatalog(f.task, 'Consultation costs 1200 SEK.', [
+    { id: CORPUS_PIN_ID, revision: snapshotRevision([{ id: source.id, revision: knowledgeSourceRevision(source) }]) },
+    { id: AUTHORITY_GENERATION_PIN_ID, revision: '8' },
+  ]);
+  assert.equal(await f.authority(task, 'finalize'), true);
+  assert.equal(await f.authority(task, 'send'), true);
+  f.advanceGeneration();
+  assert.equal(await f.authority(task, 'send'), false, 'a catalog edit and restore still changes generation');
+  assert.equal(await f.authority(task, 'finalize'), false);
+
+  const changed = fixture();
+  changed.change({ status: 'processing' });
+  assert.equal(await changed.authority(task, 'send'), false);
+  assert.equal(await f.authority(verifiedCatalog(f.task, 'Unsupported.', [{ id: AUTHORITY_GENERATION_PIN_ID, revision: '9' }]), 'send'), false);
 });

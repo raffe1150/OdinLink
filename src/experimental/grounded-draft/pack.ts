@@ -1,5 +1,5 @@
 /**
- * EXPERIMENTAL (S1) — the authority pack: everything both calls may rely on, built by software for ONE tenant and ONE turn.
+ * The authority pack contains everything both calls may rely on, built by software for ONE tenant and ONE turn.
  * Reuses the reference path's tenant pinning, secret redaction and sentence evidence map (E1..En) unchanged, and adds the configured
  * catalog as typed rows (S1..Sk). The models never choose a tenant, a source or a catalog: they only cite references from this pack.
  */
@@ -8,8 +8,8 @@ import { pinCorpus, renderCorpus } from '../knowledge-reference/corpus';
 import { numbersIn, ALL_LANGUAGES, normalizeText } from '../knowledge-reference/text-checks';
 import type { AuthorityPack, CatalogService, ConfiguredRow, GroundedInput } from './types';
 
-/** Same admission bound as the production Reference adapter (REFERENCE_ADMISSION.maxCorpusBytes): the whole corpus is in context, so an
- * absence can be stated. Larger corpora need retrieval and lose that guarantee (see README, Limitations). */
+/** Same admission bound as the production Reference adapter (REFERENCE_ADMISSION.maxCorpusBytes): the whole corpus is in context, so the
+ * audit can verify absence against that snapshot. */
 export const PACK_LIMITS = Object.freeze({ maxCorpusBytes: 48_000, maxServices: 40 });
 
 const CURRENCY = /(?:\d[\d\s.,]*\s?(?:sek|kr|kronor|eur|€|usd|\$|nok|dkk|gbp|£|chf|aed|irr|تومان|ریال|درهم|ريال|يورو|یورو)(?![\p{L}]))|(?:(?:€|\$|£)\s?\d)/iu;
@@ -19,7 +19,7 @@ export function configuredRows(services: readonly CatalogService[]): ConfiguredR
   const rows: ConfiguredRow[] = [];
   for (const s of services) {
     if (!s || typeof s.name !== 'string' || !s.name.trim() || s.active === false) continue;
-    if (Number.isFinite(s.price) && typeof s.currency === 'string' && /^[A-Za-z]{3}$/u.test(s.currency))
+    if (Number.isFinite(s.price) && s.price! >= 0 && typeof s.currency === 'string' && /^[A-Za-z]{3}$/u.test(s.currency))
       rows.push({ ref: `S${rows.length + 1}`, serviceName: s.name.trim(), attribute: 'price', value: s.price!, unit: s.currency.toUpperCase() });
     const durations = [s.durationMinutes, s.duration_minutes, s.duration].filter(v => v != null);
     // Conflicting duration fields on one row are not authoritative (the production mixed authority refuses them too).
@@ -45,12 +45,18 @@ export function buildPack(input: GroundedInput, catalogOnly = false): { pack?: A
   const configured = configuredRows(active);
   const catalogRevision = 'c_' + createHash('sha256').update(JSON.stringify([input.businessId, configured])).digest('hex').slice(0, 24);
   const priceLike = new Set(pinned.corpus.evidence.passages.filter(p => CURRENCY.test(normalizeText(p.text))).map(p => p.ref));
-  const customerText = [input.question, ...input.history.filter(t => t.role === 'user').map(t => t.content)].join('\n');
+  const customerTurns = [input.question, ...input.history.filter(turn => turn.role === 'user').map(turn => turn.content)];
+  const customerNumbers = new Set(customerTurns.flatMap(turn => {
+    const normalized = normalizeText(turn)
+      .replace(/(?<![\d.])\d{1,3}(?:[ \u066C]\d{3})+(?!\d)/gu, amount => amount.replace(/[ \u066C]/gu, ''))
+      .replace(/\u066B/gu, '.');
+    return [...numbersIn(normalized, ALL_LANGUAGES, true, true)];
+  }));
   return { pack: Object.freeze({
     businessId: input.businessId, language: input.language, question: input.question, history: input.history,
     corpus: pinned.corpus, configured, configuredByRef: new Map(configured.map(r => [r.ref, r])), catalogRevision,
     priceLikePassages: priceLike, serviceNames: [...new Set(active.map(s => s.name.trim()).filter(Boolean))],
-    customerNumbers: numbersIn(customerText, ALL_LANGUAGES), ...(input.serviceHint ? { serviceHint: input.serviceHint } : {}),
+    customerNumbers, ...(input.serviceHint ? { serviceHint: input.serviceHint } : {}),
   }) };
 }
 

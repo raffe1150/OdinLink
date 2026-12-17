@@ -9,7 +9,7 @@
 import { AUDIT_NEED_VERDICTS, AVAILABILITY, CALC_OPERATIONS, NEED_STATUSES, PROBLEM_TYPES, type AuditWire, type ComposeWire, type Sentence } from './types';
 
 export const LIMITS = Object.freeze({
-  replyChars: 2400, sentences: 20, sentenceChars: 400, needs: 8, calculations: 4, operands: 4,
+  replyChars: 2400, sentences: 20, sentenceChars: 400, needs: 8, calculations: 4, operands: 8,
   auditLabelChars: 80, auditNoteChars: 120, missing: 3, problems: 8, material: 8,
 });
 /** Output ceilings. Bound estimates (tokens, worst case allowed by the schema, excluding reasoning): compose ≈ 900, audit ≈ 750. */
@@ -26,7 +26,7 @@ const arr = (items: unknown, maxItems: number, minItems = 0) => ({ type: 'array'
 const en = (values: readonly string[]) => ({ type: 'string', enum: [...values] });
 const nonblank = /\S/u;
 const needId = /^N[1-9]$/u, claimId = /^A[1-9]$/u, calcId = /^C[1-9]$/u;
-const materialRef = /^[ES][1-9][0-9]{0,3}$/u, operandRef = /^(?:Q|[ES][1-9][0-9]{0,3})$/u;
+const materialRef = /^[ES][1-9][0-9]{0,3}$/u, operandRef = /^(?:Q|I|C[1-9]|[ES][1-9][0-9]{0,3})$/u;
 const letters = (alphabet: string, limit: number) => new RegExp(`^[${alphabet}]{0,${limit}}$`, 'u');
 const sentenceLetters = letters('OXS', LIMITS.sentences), calculationLetters = letters('OX', LIMITS.calculations);
 const sentencePosition = { type: 'integer', minimum: 1, maximum: LIMITS.sentences };

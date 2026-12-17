@@ -2,7 +2,7 @@ import { configuredResultBound, configuredResultProtocol, envelopeDigest, invent
 import { knowledgeDatabaseRead, knowledgeOperation } from './knowledge-operation';
 import { knowledgeSourceRevision, SupabaseKnowledgeStorage, type KnowledgeService } from '../../knowledge';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
-import { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, isReservedPin, snapshotRevision } from './reference-snapshot';
+import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, SNAPSHOT_PIN_ID, isReservedPin, snapshotRevision } from './reference-snapshot';
 import { safeUnavailableKnowledge, type KnowledgeAuthority, type KnowledgeTask } from './knowledge-lifecycle';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
 
@@ -25,6 +25,12 @@ export async function knowledgeTurnCurrent(db: KnowledgeDatabase, task: Knowledg
     data.knowledge_account === scope.providerAccount && Number(data.knowledge_sequence) === task.sequence);
 }
 
+export async function knowledgeGenerationCurrent(db: KnowledgeDatabase, businessId: number, revision: string): Promise<boolean> {
+  if (!/^[1-9][0-9]{0,15}$/u.test(revision)) return false;
+  const { data, error } = await knowledgeDatabaseRead(db.rpc('odin_mixed_authority_generation_v1', { p_business: businessId }));
+  return !error && String(data) === revision;
+}
+
 export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<KnowledgeService, 'list'>,
   provider: KnowledgeProviderAuthority): KnowledgeAuthority {
   return async (task, phase) => {
@@ -43,6 +49,8 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
     if (task.result.protocol === 'safe-unavailable-v1' && task.result.text !== safeUnavailableKnowledge(task.input.language).text) return false;
     const snapshotPin = task.result.sources.find(s => s.id === SNAPSHOT_PIN_ID);
     const corpusPin = task.result.sources.find(s => s.id === CORPUS_PIN_ID);
+    const generationPin = task.result.sources.find(s => s.id === AUTHORITY_GENERATION_PIN_ID);
+    if (generationPin && (typed || !corpusPin || !/^[1-9][0-9]{0,15}$/u.test(generationPin.revision))) return false;
     const catalogId = `configured-services:${scope.businessId}`;
     const catalogPin = task.result.sources.find(s => s.id === catalogId);
     const cited = task.result.sources.filter(s => !isReservedPin(s.id) && s.id !== catalogId);
@@ -90,6 +98,7 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
       const current = configuredServiceEvidence(scope.businessId, data.services);
       if (current?.sourceId !== catalogPin.id || current.version !== catalogPin.revision) return false;
     }
+    if (generationPin && !await knowledgeGenerationCurrent(db, scope.businessId, generationPin.revision)) return false;
     // Source checks follow provider I/O; do not reuse a preflight source snapshot.
     // Recheck after async evidence/provider reads. SQL then atomically rechecks
     // current watermark, lease, expiry and digest-bound receipt freshness.

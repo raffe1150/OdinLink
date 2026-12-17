@@ -1,19 +1,17 @@
 /**
- * EXPERIMENTAL (S1) — deterministic gate. Objective invariants only, per sentence; meaning (entailment, force, conditions, scope,
+ * Deterministic gate. Objective invariants only, per sentence; meaning (entailment, force, conditions, scope,
  * applicability) belongs to the independent audit. A gate failure can never be overridden by the audit.
  *
  * Per sentence:
  *  - marker grammar; every reference exists in THIS turn's pack (E: evidence map, S: configured rows, C: validated calculations);
- *  - every number is in a cited passage, a cited configured row, a cited validated calculation, or the customer's own messages;
+ *  - factual numbers have a cited passage, configured row or validated calculation;
  *  - a cited configured price/duration is stated with its exact value (authority), and a sentence that names a configured service may
  *    not rely on a document passage that carries a price (configured prices override documents);
  *  - a social sentence or a limitation/clarification sentence (no refs) carries no business number;
  *  - language/script plausibility and protected-information disclosure (the reference path's existing guards).
  *
- * Arithmetic (owner decision 2, 2026-12-16): allowed only as a declared calculation whose operands are each individually grounded in a
- * cited reference (or the customer's own number), with compatible units; software recomputes the result. The sentence citing the
- * calculation must state every operand and the result, so the provenance stays visible. Applicability to this customer is judged by the
- * auditor (calculationVerdicts); software never accepts a model-asserted result.
+ * Arithmetic accepts configured facts, scoped documentary time evidence and customer quantity/budget operands.
+ * A sentence cites the calculation and its inputs. Software recomputes it, and the independent audit decides applicability.
  */
 import { ALL_LANGUAGES, languagePlausible, normalizeText, numbersIn } from '../knowledge-reference/text-checks';
 import { disclosesProtected } from '../knowledge-reference/secrets';
@@ -34,47 +32,61 @@ function dimension(unit: string): Dim | undefined {
   return undefined;
 }
 const same = (a: Dim, b: Dim) => a.kind === b.kind && a.currency === b.currency;
-const close = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
+const close = (a: number, b: number) => Math.abs(a - b) <= 1e-8;
 
 export type CalcFailure = 'id' | 'unit' | 'operand_ref' | 'operand_value' | 'operand_unit' | 'dimension' | 'result' | 'shape';
-/** Validates one declared calculation against the pack. Returns undefined when every operand is grounded and the result is exact. */
-export function validateCalculation(c: Calculation, pack: AuthorityPack): CalcFailure | undefined {
+/** Earlier calculations can be used as operands. Forward references, cycles and unverified inputs fail closed. */
+export function validateCalculation(c: Calculation, pack: AuthorityPack,
+  prior: ReadonlyMap<string, Calculation> = new Map()): CalcFailure | undefined {
   if (!/^C[1-9]$/u.test(c.id)) return 'id';
-  if (c.operands.length < 2 || c.operands.length > LIMITS.operands) return 'shape';
+  if (!Number.isFinite(c.result) || c.operands.length < 2 || c.operands.length > LIMITS.operands) return 'shape';
   const out = dimension(c.unit);
   if (!out) return 'unit';
   const dims: Dim[] = [];
-  for (const o of c.operands) {
+  for (const [index, o] of c.operands.entries()) {
     const d = dimension(o.unit);
     if (!d) return 'unit';
-    if (o.ref === 'Q') { if (!pack.customerNumbers.has(o.value)) return 'operand_value'; }
-    else if (/^S\d+$/u.test(o.ref)) {
-      const row = pack.configuredByRef.get(o.ref);
-      if (!row) return 'operand_ref';
-      const rowDim = dimension(row.unit)!;
-      if (!same(rowDim, d)) return 'operand_unit';
-      if (!close(o.value * d.toBase, row.value * rowDim.toBase)) return 'operand_value';
-    } else if (/^E\d+$/u.test(o.ref)) {
-      const p = pack.corpus.evidence.byRef.get(o.ref);
-      if (!p) return 'operand_ref';
-      if (!numbersIn(p.text, ALL_LANGUAGES, true).has(o.value)) return 'operand_value';
+    if (!Number.isFinite(o.value) || o.value < 0 || o.value > Number.MAX_SAFE_INTEGER) return 'operand_value';
+    if (o.ref === 'I') {
+      if (c.operation !== 'sum_products' || index % 2 !== 1 || d.kind !== 'count' || o.value !== 1) return 'operand_value';
+    } else if (o.ref === 'Q') {
+      const quantity = d.kind === 'count' && Number.isSafeInteger(o.value) && o.value > 0;
+      const budget = c.operation === 'budget_difference' && index === 0 && d.kind === 'money';
+      if ((!quantity && !budget) || !pack.customerNumbers.has(o.value)) return 'operand_value';
+    } else if (o.ref.startsWith('S') || o.ref.startsWith('C')) {
+      const source = o.ref.startsWith('S') ? pack.configuredByRef.get(o.ref) : prior.get(o.ref);
+      if (!source || ('operation' in source && source.operation === 'budget_difference')) return 'operand_ref';
+      const sourceDim = dimension(source.unit)!;
+      if (!same(sourceDim, d)) return 'operand_unit';
+      const sourceValue = 'result' in source ? source.result : source.value;
+      if (!close(o.value * d.toBase, sourceValue * sourceDim.toBase)) return 'operand_value';
+    } else if (o.ref.startsWith('E')) {
+      const passage = pack.corpus.evidence.byRef.get(o.ref);
+      if (!passage || d.kind === 'money') return 'operand_ref';
+      if (!numbersIn(passage.text, ALL_LANGUAGES, true).has(o.value)) return 'operand_value';
     } else return 'operand_ref';
     dims.push(d);
   }
+  const values = c.operands.map((o, i) => o.value * dims[i].toBase);
   let base: number;
-  if (c.operation === 'multiply') {
-    // Exactly one non-count quantity scaled by counts (for example a price for two people); result in that quantity's dimension.
+  if (c.operation === 'budget_difference') {
+    if (out.kind !== 'money' || values.length !== 2 || c.operands[0].ref !== 'Q' ||
+        c.operands[1].ref === 'Q' || !dims.every(d => same(d, out))) return 'dimension';
+    base = values[0] - values[1];
+  } else if (c.operation === 'sum_products') {
+    if (out.kind === 'count' || values.length % 2 !== 0 ||
+        dims.some((d, i) => i % 2 === 0 ? !same(d, out) : d.kind !== 'count' || !['I', 'Q'].includes(c.operands[i].ref))) return 'dimension';
+    base = values.reduce((total, value, i) => i % 2 === 0 ? total + value * values[i + 1] : total, 0);
+  } else if (c.operation === 'multiply') {
     const quantities = dims.filter(d => d.kind !== 'count');
-    if (quantities.length > 1) return 'dimension';
-    const q = quantities[0] ?? dims[0];
-    if (!same(q, out)) return 'dimension';
-    base = c.operands.reduce((acc, o, i) => acc * o.value * (dims[i].kind === 'count' ? 1 : dims[i].toBase), 1);
+    if (quantities.length > 1 || !same(quantities[0] ?? dims[0], out)) return 'dimension';
+    base = values.reduce((acc, value) => acc * value, 1);
   } else {
-    if (!dims.every(d => same(d, out)) || out.kind === 'count' && dims.some(d => d.kind !== 'count')) return 'dimension';
-    base = c.operands.slice(1).reduce((acc, o, i) => c.operation === 'add' ? acc + o.value * dims[i + 1].toBase : acc - o.value * dims[i + 1].toBase,
-      c.operands[0].value * dims[0].toBase);
+    if (!dims.every(d => same(d, out))) return 'dimension';
+    base = c.operation === 'add' ? values.reduce((sum, value) => sum + value, 0) :
+      values.slice(1).reduce((difference, value) => difference - value, values[0]);
   }
-  return close(c.result * out.toBase, base) ? undefined : 'result';
+  return Math.abs(base) <= Number.MAX_SAFE_INTEGER && close(c.result * out.toBase, base) ? undefined : 'result';
 }
 
 // ---------------------------------------------------------------- per sentence
@@ -95,7 +107,7 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
   const calculations = new Map<string, Calculation>();
   const calcFailed = new Set<string>();
   for (const c of compose.calculations) {
-    const reason = validateCalculation(c, pack);
+    const reason = validateCalculation(c, pack, calculations);
     if (reason) calcFailed.add(c.id); else calculations.set(c.id, c);
   }
   const needIds = new Set(compose.needs.map(n => n.id));
@@ -104,9 +116,11 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
   for (const x of sentences) {
     if (x.text.length > LIMITS.sentenceChars) fail(x.index, 'SENTENCE_TOO_LONG');
     if (disclosesProtected(x.text, pack.corpus.protectedTokens)) fail(x.index, 'SECRET');
-    if (!languagePlausible(x.text, pack.language)) fail(x.index, 'LANGUAGE_IMPLAUSIBLE');
+    const languageText = pack.serviceNames.reduce((text, name) => text.replaceAll(name, ' '), x.text);
+    if (!languagePlausible(languageText, pack.language)) fail(x.index, 'LANGUAGE_IMPLAUSIBLE');
     if (x.needs.some(n => !needIds.has(n))) fail(x.index, 'NEED_UNKNOWN');
-    const stated = numbersIn(x.text, lang, false, true);
+    const stated = numbersIn(languageText, lang, false, true);
+    const currencyCodes = new Set(x.text.split(/[^A-Z]+/u));
     const customerOnly = [...stated].every(n => pack.customerNumbers.has(n));
     if (x.social) {
       if (!customerOnly) fail(x.index, 'SOCIAL_HAS_CONTENT', 'number');
@@ -116,8 +130,10 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
       if (!customerOnly) fail(x.index, 'LIMITATION_HAS_NUMBER');
       continue;
     }
-    const allowed = new Set<number>(pack.customerNumbers);
+    const allowed = new Set<number>();
     let unknown = false, citesPriceLike = false;
+    const calculationInputs = new Set(x.refs.filter(ref => ref.startsWith('C')).flatMap(ref =>
+      calculations.get(ref)?.operands.map(operand => operand.ref) ?? []));
     for (const ref of x.refs) {
       if (ref.startsWith('E')) {
         const p = pack.corpus.evidence.byRef.get(ref);
@@ -131,16 +147,18 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
         if (row.unit === 'min') hoursEquivalent(row.value).forEach(h => allowed.add(h));
         // Authority: a configured fact the sentence cites must be stated with its exact value.
         const exact = stated.has(row.value) || (row.unit === 'min' && hoursEquivalent(row.value).some(h => stated.has(h)));
-        if (!exact) fail(x.index, 'CONFIGURED_VALUE_NOT_STATED', ref);
+        if (!calculationInputs.has(ref) && (!exact || row.attribute === 'price' && !currencyCodes.has(row.unit)))
+          fail(x.index, 'CONFIGURED_VALUE_NOT_STATED', ref);
       } else if (ref.startsWith('C')) {
         const c = calculations.get(ref);
         if (!c) { fail(x.index, 'CALC_INVALID', calcFailed.has(ref) ? ref : `${ref}:unknown`); continue; }
-        allowed.add(c.result);
+        allowed.add(Math.abs(c.result));
         c.operands.forEach(o => allowed.add(o.value));
-        // Provenance stays visible: the sentence states the result and every operand.
-        if (!stated.has(c.result) || c.operands.some(o => !stated.has(o.value))) fail(x.index, 'CALC_NOT_STATED', ref);
+        const outputUnit = dimension(c.unit)!;
+        if (!calculationInputs.has(ref) && (!stated.has(Math.abs(c.result)) ||
+            outputUnit.currency && !currencyCodes.has(outputUnit.currency))) fail(x.index, 'CALC_NOT_STATED', ref);
         // Each operand's own reference must be cited by the sentence as well.
-        if (c.operands.some(o => o.ref !== 'Q' && !x.refs.includes(o.ref))) fail(x.index, 'CALC_NOT_STATED', `${ref}:operand_ref`);
+        if (c.operands.some(o => o.ref !== 'Q' && o.ref !== 'I' && !x.refs.includes(o.ref))) fail(x.index, 'CALC_NOT_STATED', `${ref}:operand_ref`);
       } else unknown = true;
     }
     if (unknown) fail(x.index, 'REF_UNKNOWN');

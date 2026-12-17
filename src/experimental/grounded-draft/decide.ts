@@ -23,7 +23,11 @@ export type Decision = Readonly<{ outcome: Outcome; text: string | null; needs: 
 export function decide(sentences: readonly Sentence[], gateOk: ReadonlySet<number>, audit: AuditWire, calculations: readonly Calculation[],
   pack: AuthorityPack): Decision {
   const verdict = (i: number) => audit.sentenceVerdicts[i - 1];
-  const rejectedCalcs = new Set(calculations.filter((_, i) => audit.calculationVerdicts[i] !== 'O').map(c => c.id));
+  const rejectedCalcs = new Set<string>();
+  calculations.forEach((calculation, i) => {
+    if (audit.calculationVerdicts[i] !== 'O' || calculation.operands.some(operand => rejectedCalcs.has(operand.ref)))
+      rejectedCalcs.add(calculation.id);
+  });
   const publishable = new Set(sentences.filter(x => gateOk.has(x.index) &&
     (x.social ? verdict(x.index) === 'S' || verdict(x.index) === 'O' : verdict(x.index) === 'O') &&
     !x.refs.some(r => rejectedCalcs.has(r))).map(x => x.index));
