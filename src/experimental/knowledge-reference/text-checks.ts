@@ -68,6 +68,34 @@ export function numbersIn(text: string, languages: readonly Language[], sourceSi
   return found;
 }
 
+/** Grounded Draft accepts a single reading of each localized numeric token.
+ * Keep quote normalization separate so numeric equivalence never grants quote authority. */
+export function groundedNumbers(text: string, language?: Language, sourceSide = false, multilingualWords = false): Set<number> {
+  const separators = language ? new Intl.NumberFormat(language).formatToParts(12345.6) : [];
+  const group = separators.find(part => part.type === 'group')?.value.normalize('NFKC');
+  const normalized = normalizeText(text.replace(/[\u061C\uFEFF]/gu, ''));
+  let malformed = false;
+  const parsed = normalized.replace(/\d+(?:(?:[.,\u066B\u066C]| (?=\d{3}(?!\d)))\d+)*/gu, token => {
+    const grouped = (separator: string) => {
+      const [leading, ...rest] = token.split(separator);
+      return rest.length > 0 && /^\d{1,3}$/u.test(leading) &&
+        rest.every((part, i) => /^\d{3}$/u.test(part) ||
+          i === rest.length - 1 && /^\d{3}[.,\u066B]\d+$/u.test(part) &&
+          !part.includes(separator));
+    };
+    for (const separator of new Set([' ', '\u066C', ...(group ? [group] : [])])) {
+      if (grouped(separator)) token = token.split(separator).join('');
+    }
+    if (/^\d+(?:[.,\u066B]\d+)?$/u.test(token)) return token.replace(/[\u066B,]/gu, '.');
+    malformed = true;
+    return ' ';
+  });
+  const values = numbersIn(parsed, language && !multilingualWords ? [language] : ALL_LANGUAGES, sourceSide, true);
+  // A malformed output number cannot silently disappear from the citation check.
+  if (malformed && !sourceSide) values.add(Number.NaN);
+  return values;
+}
+
 // Semantic judgments (modality, negation, conditions, qualifiers, entailment) are NOT made here. Keyword heuristics for them
 // produced false positives in the genuine pilot (2026-11-24: six "not mandatory" units rejected as MODALITY_UNSUPPORTED) and
 // duplicated the independent verifier's binding verdicts (modalityCorrect, conditionsPreserved, verdict). They live there only.

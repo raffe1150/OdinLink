@@ -13,7 +13,7 @@
  * Arithmetic accepts configured facts, scoped documentary time evidence and customer quantity/budget operands.
  * A sentence cites the calculation and its inputs. Software recomputes it, and the independent audit decides applicability.
  */
-import { ALL_LANGUAGES, languagePlausible, normalizeText, numbersIn } from '../knowledge-reference/text-checks';
+import { groundedNumbers, languagePlausible, normalizeText } from '../knowledge-reference/text-checks';
 import { disclosesProtected } from '../knowledge-reference/secrets';
 import { LIMITS } from './contracts';
 import type { AuthorityPack, Calculation, ComposeWire, GateCode, Sentence } from './types';
@@ -26,7 +26,7 @@ type Dim = Readonly<{ kind: 'time' | 'money' | 'count'; currency?: string; toBas
 const TIME: Readonly<Record<string, number>> = { min: 1, mins: 1, minute: 1, minutes: 1, h: 60, hr: 60, hour: 60, hours: 60, day: 1440, days: 1440 };
 function dimension(unit: string): Dim | undefined {
   const u = unit.trim().toLowerCase();
-  if (u in TIME) return { kind: 'time', toBase: TIME[u] };
+  if (Object.hasOwn(TIME, u)) return { kind: 'time', toBase: TIME[u] };
   if (u === 'count' || u === 'people' || u === 'persons' || u === 'items') return { kind: 'count', toBase: 1 };
   if (/^[a-z]{3}$/u.test(u)) return { kind: 'money', currency: u.toUpperCase(), toBase: 1 };
   return undefined;
@@ -63,7 +63,7 @@ export function validateCalculation(c: Calculation, pack: AuthorityPack,
     } else if (o.ref.startsWith('E')) {
       const passage = pack.corpus.evidence.byRef.get(o.ref);
       if (!passage || d.kind === 'money') return 'operand_ref';
-      if (!numbersIn(passage.text, ALL_LANGUAGES, true).has(o.value)) return 'operand_value';
+      if (!groundedNumbers(passage.text, undefined, true).has(o.value)) return 'operand_value';
     } else return 'operand_ref';
     dims.push(d);
   }
@@ -90,11 +90,19 @@ export function validateCalculation(c: Calculation, pack: AuthorityPack,
 }
 
 // ---------------------------------------------------------------- per sentence
-const nameIn = (text: string, name: string) => {
-  const n = normalizeText(name).toLowerCase();
-  return n.length >= 3 && new RegExp(`(?<![\\p{L}\\p{N}])${n.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![\\p{L}\\p{N}])`, 'u').test(normalizeText(text).toLowerCase());
-};
-const hoursEquivalent = (minutes: number) => (minutes % 60 === 0 ? [minutes / 60] : minutes % 30 === 0 ? [minutes / 60] : []);
+const serviceLabel = (name: string) => new RegExp(
+  `(?<![\\p{L}\\p{M}\\p{N}])${name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![\\p{L}\\p{M}\\p{N}])`, 'giu');
+const hoursEquivalent = (minutes: number) => minutes % 30 === 0 ? [minutes / 60] : [];
+const currencies = (text: string) => new Set(text.split(/[^A-Z]+/u));
+export function configuredValueStated(text: string, pack: AuthorityPack, row: AuthorityPack['configured'][number], exactMinutes = false) {
+  const values = groundedNumbers(withoutServiceLabels(text, pack), pack.language);
+  return row.attribute === 'price' ? values.has(row.value) && currencies(text).has(row.unit)
+    : values.has(row.value) || !exactMinutes && hoursEquivalent(row.value).some(value => values.has(value));
+}
+function withoutServiceLabels(text: string, pack: AuthorityPack): string {
+  return [...pack.serviceNames].sort((a, b) => b.length - a.length)
+    .reduce((prose, name) => /\p{L}/u.test(name) ? prose.replace(serviceLabel(name), ' ') : prose, normalizeText(text));
+}
 
 export function gateSentences(sentences: readonly Sentence[], compose: ComposeWire, pack: AuthorityPack, trailing: string, invalidMarkers: number): GateResult {
   const failures: GateFailure[] = [];
@@ -105,22 +113,27 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
   if (sentences.length > LIMITS.sentences) fail(0, 'TOO_MANY_SENTENCES', `count:${sentences.length}`);
 
   const calculations = new Map<string, Calculation>();
-  const calcFailed = new Set<string>();
-  for (const c of compose.calculations) {
-    const reason = validateCalculation(c, pack, calculations);
-    if (reason) calcFailed.add(c.id); else calculations.set(c.id, c);
+  const pending = new Map(compose.calculations.map(calculation => [calculation.id, calculation]));
+  // Resolve by dependency, irrespective of how the model ordered the JSON array.
+  for (let progressed = true; pending.size && progressed;) {
+    progressed = false;
+    for (const [id, calculation] of pending) {
+      if (calculation.operands.some(operand => pending.has(operand.ref))) continue;
+      if (!validateCalculation(calculation, pack, calculations)) calculations.set(id, calculation);
+      pending.delete(id);
+      progressed = true;
+    }
   }
   const needIds = new Set(compose.needs.map(n => n.id));
-  const lang = [pack.language] as const;
 
   for (const x of sentences) {
     if (x.text.length > LIMITS.sentenceChars) fail(x.index, 'SENTENCE_TOO_LONG');
     if (disclosesProtected(x.text, pack.corpus.protectedTokens)) fail(x.index, 'SECRET');
-    const languageText = pack.serviceNames.reduce((text, name) => text.replaceAll(name, ' '), x.text);
+    const languageText = withoutServiceLabels(x.text, pack);
     if (!languagePlausible(languageText, pack.language)) fail(x.index, 'LANGUAGE_IMPLAUSIBLE');
     if (x.needs.some(n => !needIds.has(n))) fail(x.index, 'NEED_UNKNOWN');
-    const stated = numbersIn(languageText, lang, false, true);
-    const currencyCodes = new Set(x.text.split(/[^A-Z]+/u));
+    const stated = groundedNumbers(languageText, pack.language);
+    const currencyCodes = currencies(x.text);
     const customerOnly = [...stated].every(n => pack.customerNumbers.has(n));
     if (x.social) {
       if (!customerOnly) fail(x.index, 'SOCIAL_HAS_CONTENT', 'number');
@@ -132,38 +145,46 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
     }
     const allowed = new Set<number>();
     let unknown = false, citesPriceLike = false;
-    const calculationInputs = new Set(x.refs.filter(ref => ref.startsWith('C')).flatMap(ref =>
-      calculations.get(ref)?.operands.map(operand => operand.ref) ?? []));
+    const calculationInputs = new Set<string>();
+    const includeOperands = (ref: string) => {
+      for (const operand of calculations.get(ref)?.operands ?? []) {
+        if (calculationInputs.has(operand.ref)) continue;
+        calculationInputs.add(operand.ref);
+        allowed.add(operand.value);
+        includeOperands(operand.ref);
+      }
+    };
+    x.refs.forEach(includeOperands);
     for (const ref of x.refs) {
-      if (ref.startsWith('E')) {
+      if (ref.startsWith('P')) {
+        const statement = pack.policyByRef.get(ref);
+        if (!statement) { unknown = true; continue; }
+        groundedNumbers(statement, 'en', true).forEach(n => allowed.add(n));
+      } else if (ref.startsWith('E')) {
         const p = pack.corpus.evidence.byRef.get(ref);
         if (!p) { unknown = true; continue; }
-        numbersIn(p.text, ALL_LANGUAGES, true).forEach(n => allowed.add(n));
+        groundedNumbers(p.text, undefined, true).forEach(n => allowed.add(n));
         if (pack.priceLikePassages.has(ref)) citesPriceLike = true;
       } else if (ref.startsWith('S')) {
         const row = pack.configuredByRef.get(ref);
         if (!row) { unknown = true; continue; }
         allowed.add(row.value);
         if (row.unit === 'min') hoursEquivalent(row.value).forEach(h => allowed.add(h));
-        // Authority: a configured fact the sentence cites must be stated with its exact value.
-        const exact = stated.has(row.value) || (row.unit === 'min' && hoursEquivalent(row.value).some(h => stated.has(h)));
-        if (!calculationInputs.has(ref) && (!exact || row.attribute === 'price' && !currencyCodes.has(row.unit)))
+        if (!calculationInputs.has(ref) && !configuredValueStated(x.text, pack, row))
           fail(x.index, 'CONFIGURED_VALUE_NOT_STATED', ref);
       } else if (ref.startsWith('C')) {
         const c = calculations.get(ref);
-        if (!c) { fail(x.index, 'CALC_INVALID', calcFailed.has(ref) ? ref : `${ref}:unknown`); continue; }
+        if (!c) { fail(x.index, 'CALC_INVALID', ref); continue; }
         allowed.add(Math.abs(c.result));
         c.operands.forEach(o => allowed.add(o.value));
         const outputUnit = dimension(c.unit)!;
         if (!calculationInputs.has(ref) && (!stated.has(Math.abs(c.result)) ||
             outputUnit.currency && !currencyCodes.has(outputUnit.currency))) fail(x.index, 'CALC_NOT_STATED', ref);
-        // Each operand's own reference must be cited by the sentence as well.
-        if (c.operands.some(o => o.ref !== 'Q' && o.ref !== 'I' && !x.refs.includes(o.ref))) fail(x.index, 'CALC_NOT_STATED', `${ref}:operand_ref`);
       } else unknown = true;
     }
     if (unknown) fail(x.index, 'REF_UNKNOWN');
     for (const n of stated) if (!allowed.has(n)) fail(x.index, 'UNCITED_NUMBER', `number:${n}`);
-    if (citesPriceLike && pack.serviceNames.some(name => nameIn(x.text, name))) fail(x.index, 'CONFIGURED_AUTHORITY_CONFLICT');
+    if (citesPriceLike && pack.serviceNames.some(name => serviceLabel(name).test(x.text))) fail(x.index, 'CONFIGURED_AUTHORITY_CONFLICT');
   }
   const bad = new Set(failures.map(f => f.sentence));
   const ok = new Set(sentences.map(x => x.index).filter(i => !bad.has(i)));

@@ -1,6 +1,7 @@
 import { configuredResultBound, configuredResultProtocol, envelopeDigest, inventoryRevision } from './configured-result-envelope';
 import { knowledgeDatabaseRead, knowledgeOperation } from './knowledge-operation';
 import { knowledgeSourceRevision, SupabaseKnowledgeStorage, type KnowledgeService } from '../../knowledge';
+import { cancellationPolicySnapshot, cancellationPolicySourceId } from '../ai/configured-cancellation-evidence';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
 import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, SNAPSHOT_PIN_ID, isReservedPin, snapshotRevision } from './reference-snapshot';
 import { safeUnavailableKnowledge, type KnowledgeAuthority, type KnowledgeTask } from './knowledge-lifecycle';
@@ -31,6 +32,20 @@ export async function knowledgeGenerationCurrent(db: KnowledgeDatabase, business
   return !error && String(data) === revision;
 }
 
+export async function readKnowledgeCancellationPolicy(db: KnowledgeDatabase, businessId: number, signal?: AbortSignal) {
+  const query = db.from('businesses')
+    .select('id,allow_cancellation,cancellation_deadline_minutes,cancellation_fee_enabled,cancellation_fee_amount,cancellation_fee_currency')
+    .eq('id', businessId);
+  const { data, error } = await knowledgeDatabaseRead((signal ? query.abortSignal(signal) : query).maybeSingle());
+  return error ? null : cancellationPolicySnapshot(businessId, data);
+}
+
+export async function knowledgeCancellationCurrent(db: KnowledgeDatabase, businessId: number,
+  sources: readonly {id: string; revision: string}[]): Promise<boolean> {
+  const pin = sources.find(source => source.id === cancellationPolicySourceId(businessId));
+  return !pin || (await readKnowledgeCancellationPolicy(db, businessId))?.revision === pin.revision;
+}
+
 export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<KnowledgeService, 'list'>,
   provider: KnowledgeProviderAuthority): KnowledgeAuthority {
   return async (task, phase) => {
@@ -53,7 +68,10 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
     if (generationPin && (typed || !corpusPin || !/^[1-9][0-9]{0,15}$/u.test(generationPin.revision))) return false;
     const catalogId = `configured-services:${scope.businessId}`;
     const catalogPin = task.result.sources.find(s => s.id === catalogId);
-    const cited = task.result.sources.filter(s => !isReservedPin(s.id) && s.id !== catalogId);
+    const policyId = cancellationPolicySourceId(scope.businessId);
+    const policyPin = task.result.sources.find(s => s.id === policyId);
+    if (policyPin && (!generationPin || !/^[a-f0-9]{64}$/u.test(policyPin.revision))) return false;
+    const cited = task.result.sources.filter(s => !isReservedPin(s.id) && s.id !== catalogId && s.id !== policyId);
     if (snapshotPin && corpusPin || cited.some(s => s.id.includes(':'))) return false;
     // The virtual catalog pin belongs only to Evidence First. Reference
     // snapshot pins and typed configured results keep their own contracts.
@@ -99,6 +117,7 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
       if (current?.sourceId !== catalogPin.id || current.version !== catalogPin.revision) return false;
     }
     if (generationPin && !await knowledgeGenerationCurrent(db, scope.businessId, generationPin.revision)) return false;
+    if (policyPin && !await knowledgeCancellationCurrent(db, scope.businessId, task.result.sources)) return false;
     // Source checks follow provider I/O; do not reuse a preflight source snapshot.
     // Recheck after async evidence/provider reads. SQL then atomically rechecks
     // current watermark, lease, expiry and digest-bound receipt freshness.

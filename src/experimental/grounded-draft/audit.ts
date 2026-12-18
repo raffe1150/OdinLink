@@ -9,8 +9,8 @@
  * Consistency (an auditor that contradicts itself is not trusted at all):
  *  - every X sentence has at least one problem, and every problem points at an X sentence;
  *  - complete / absent_disclosed / clarified needs have no missing notes, at least one covering sentence, the matching availability,
- *    and no covering sentence judged X.
- * Any failure → the whole turn falls back (AUDIT_COVERAGE_INCOMPLETE / AUDIT_INCONSISTENT). Truncation and malformed JSON fail earlier.
+ *    and no covering social sentence.
+ * A need that covers a rejected sentence is withheld by decide(). Structural inconsistency still refuses the whole audit.
  */
 import { COMPATIBILITY } from './contracts';
 import type { AuditWire, AuthorityPack, Calculation, Sentence } from './types';
@@ -27,7 +27,7 @@ export function reviewAudit(audit: AuditWire, sentences: readonly Sentence[], ca
   if (audit.calculationVerdicts.length !== calculations.length) return coverage('calculation_count');
   const ids = new Set(audit.needs.map(a => a.id));
   for (const a of audit.needs) {
-    if (a.material.some(r => !(r.startsWith('E') ? pack.corpus.evidence.byRef.has(r) : pack.configuredByRef.has(r)))) return inconsistent(`${a.id}:material_ref`);
+    if (a.material.some(r => !(r.startsWith('E') ? pack.corpus.evidence.byRef.has(r) : pack.configuredByRef.has(r) || pack.policyByRef.has(r)))) return inconsistent(`${a.id}:material_ref`);
     if (a.coveredBy.some(i => i < 1 || i > n) || new Set(a.coveredBy).size !== a.coveredBy.length) return inconsistent(`${a.id}:covered_by`);
     if (a.dependsOn.some(d => d === a.id || !ids.has(d))) return inconsistent(`${a.id}:depends_on`);
   }
@@ -42,7 +42,6 @@ export function reviewAudit(audit: AuditWire, sentences: readonly Sentence[], ca
     const positive = a.verdict === 'complete' || a.verdict === 'absent_disclosed' || a.verdict === 'clarified';
     if (!positive) continue;
     if (a.missing.length || !a.coveredBy.length) return inconsistent(`${a.id}:positive_without_coverage`);
-    if (a.coveredBy.some(i => x.has(i))) return inconsistent(`${a.id}:positive_over_rejected_sentence`);
     if (a.coveredBy.some(i => sentences[i - 1].social || audit.sentenceVerdicts[i - 1] === 'S'))
       return inconsistent(`${a.id}:social_coverage`);
     // A fully available answer cannot be proven by uncited limitation text alone.

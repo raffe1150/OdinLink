@@ -1,3 +1,4 @@
+import { cancellationPolicySourceId, type CancellationPolicySnapshot } from '../ai/configured-cancellation-evidence';
 import type { CatalogService } from '../experimental/grounded-draft/types';
 import { runGroundedDraft } from '../experimental/grounded-draft/pipeline';
 import { groundedMixedPublication, groundedCatalogPublication } from './grounded-draft-publication';
@@ -501,6 +502,10 @@ export type ReferenceExecutorDeps = Readonly<{
   mixedAuthority?: MixedAuthorityReader;
   /** Same exact owner scope, generation reader and money owner as the indexed path. */
   groundedUnified?: (task: KnowledgeTask) => boolean;
+  groundedCancellation?: Readonly<{
+    requested: (task: KnowledgeTask) => boolean;
+    read: (businessId: number, signal: AbortSignal) => Promise<CancellationPolicySnapshot | null>;
+  }>;
   /** Operations and configured policies whose evidence is owned outside the catalog/document pack. */
   groundedExcluded?: (task: KnowledgeTask) => boolean;
   /** Present only for an explicitly selected owner conversation. Empty key refuses authentication. */
@@ -530,7 +535,13 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
       diagnostic('refused', { reason: 'AUTHORITY_GENERATION_UNAVAILABLE' });
       return null;
     }
-    const [raw, listed] = await Promise.all([reader.services(context.signal), reader.documents(context.signal)]);
+    const cancellation = deps.groundedCancellation?.requested(task) ? deps.groundedCancellation : undefined;
+    const readPolicy = () => cancellation?.read(task.scope.businessId, context.signal);
+    const [raw, listed, cancellationPolicy] = await Promise.all([reader.services(context.signal), reader.documents(context.signal), readPolicy()]);
+    if (cancellation && cancellationPolicy?.businessId !== task.scope.businessId) {
+      diagnostic('refused', { reason: 'CANCELLATION_SETTINGS_UNAVAILABLE' });
+      return null;
+    }
     const stillCurrent = async () => !context.signal.aborted && await current() && await reader.generation(context.signal) === generation;
     if (!Array.isArray(raw) || !await stillCurrent()) return null;
     if (raw.some(service => service && [service.businessId, service.business_id].some(
@@ -557,7 +568,7 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
     if (reporting) void context.checkpoint('extraction').catch(() => undefined);
     let revision = '';
     const result = await runGroundedDraft({ businessId: task.scope.businessId, question: task.input.question, language,
-      history: task.input.history, sources: records, catalog: { businessId: task.scope.businessId, services } }, {
+      history: task.input.history, sources: records, ...(cancellationPolicy ? { cancellationPolicy } : {}), catalog: { businessId: task.scope.businessId, services } }, {
       catalogOnly: records.length === 0,
       provider: async request => {
         if (request.role === 'repair') throw Error('grounded_repair_disabled');
@@ -584,12 +595,18 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
       },
     });
     diagnostic('result', { outcome: result.outcome, reasons: result.decision, diagnostics: result.diagnostics });
-    if (!result.text || !await stillCurrent() || remaining() <= 0) return null;
+    if (!result.text) return null;
+    if (cancellationPolicy && (await readPolicy())?.revision !== cancellationPolicy.revision) {
+      diagnostic('refused', { reason: 'STALE_CANCELLATION_SETTINGS' });
+      return null;
+    }
+    if (!await stillCurrent() || remaining() <= 0) return null;
     return captureVerified({
       ...(result.outcome === 'complete' ? { protocol: 'evidence-first-v2', completeRequiredFacts: true } :
         { protocol: 'evidence-first-partial-v1', completeRequiredFacts: false }),
       independentlyVerified: true, text: result.text,
-      sources: [{ id: CORPUS_PIN_ID, revision: snapshotRevision(pins) }, { id: AUTHORITY_GENERATION_PIN_ID, revision: String(generation) }],
+      sources: [{ id: CORPUS_PIN_ID, revision: snapshotRevision(pins) }, { id: AUTHORITY_GENERATION_PIN_ID, revision: String(generation) },
+        ...(cancellationPolicy ? [{ id: cancellationPolicySourceId(task.scope.businessId), revision: cancellationPolicy.revision }] : [])],
     });
   } catch {
     diagnostic('refused');
@@ -629,7 +646,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
   const runUnified = async (reader: MixedAuthorityReader) => ({ admitted: true as const,
     result: await executeGroundedUnified(task, context, current, reader, owner, deps,
       () => Math.min(deadlineAt - now(), deps.remainingMs(task)), emit) });
-  if (unified && !task.input.semantic?.requirements) return runUnified(unified);
+  if (unified && (!task.input.semantic?.requirements || deps.groundedCancellation?.requested(task))) return runUnified(unified);
   // Context-only catalog facts: the authenticated semantic contract already resolved the service.
   // Never send these through the old mixed partition gate. Existing direct questions and booking stay unchanged.
   if (veto && deps.groundedDraft?.(task) === true && task.publicationV2 && task.input.semantic?.anchorSource === 'history' &&

@@ -1,3 +1,4 @@
+import { cancellationPolicySnapshot, cancellationPolicySourceId } from '../ai/configured-cancellation-evidence';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, snapshotRevision } from './reference-snapshot';
@@ -9,10 +10,13 @@ const source: KnowledgeSource = { id: 'doc', businessId: 77, type: 'document', t
   content: 'Parking nearby.', createdAt: 'synthetic', updatedAt: 'synthetic', metadata: { segments: [{ text: 'Parking nearby.' }] } };
 const service = { id: 'consultation', name: 'Consultation', price: 1200, currency: 'SEK',
   duration_minutes: 60, description: 'Synthetic consultation.', active: true };
+const cancellationRow = { id: 77, allow_cancellation: true, cancellation_deadline_minutes: 120,
+  cancellation_fee_enabled: true, cancellation_fee_amount: 270, cancellation_fee_currency: 'SEK' };
 function fixture(duringEligibility?:()=>void) {
   let row: any = { conversation_key: 'canonical', knowledge_channel: 'whatsapp', knowledge_account: 'account', knowledge_sequence: 1 };
   let current = structuredClone(source); let eligible = true;
   let catalog: { id: number; services: unknown } | null = { id: 77, services: [service] };
+  let policy = { ...cancellationRow };
   let catalogError: Error | null = null;
   let generation = 8;
   let catalogReads = 0, documentReads = 0;
@@ -28,13 +32,21 @@ function fixture(duringEligibility?:()=>void) {
     return { data: generation, error: null };
   }, from: (table: string) => {
     assert.ok(['odin_conversations','businesses'].includes(table));
+    let policyRead = false;
     const query = {
-      select: (columns: string) => { if (table==='businesses') assert.equal(columns,'id,services'); return query; },
+      select: (columns: string) => {
+        if (table === 'businesses') {
+          policyRead = columns.startsWith('id,allow_cancellation,');
+          if (!policyRead) assert.equal(columns, 'id,services');
+        }
+        return query;
+      },
       eq: (name: string, value: unknown) => {
         if (table==='businesses') assert.deepEqual([name,value],['id',77]);
         return query;
       },
       maybeSingle: async () => {
+        if (policyRead) return { data: policy, error: null };
         if (table==='businesses') {
           catalogReads++;
           return { data: catalog, error: catalogError };
@@ -46,7 +58,7 @@ function fixture(duringEligibility?:()=>void) {
   } };
   const authority = createKnowledgeAuthority(db, { list: async id => { assert.equal(id, 77); documentReads++; return [current]; } },
     { canonicalConversationKey: async () => 'canonical', eligible: async () => {duringEligibility?.();return eligible;} });
-  return { task, authority, advanceGeneration: () => { generation++; }, catalog: (entry: typeof catalog) => { catalog = entry; },
+  return { task, authority, setPolicy: (next: typeof policy) => { policy = next; }, advanceGeneration: () => { generation++; }, catalog: (entry: typeof catalog) => { catalog = entry; },
     failCatalog: () => { catalogError = Error('synthetic unavailable'); },
     reads: () => ({ catalogReads,documentReads }),
     change: (patch: Partial<KnowledgeSource>) => { current = { ...current, ...patch }; },
@@ -172,4 +184,24 @@ test('unified results require the exact tenant corpus and generation both at fin
   changed.change({ status: 'processing' });
   assert.equal(await changed.authority(task, 'send'), false);
   assert.equal(await f.authority(verifiedCatalog(f.task, 'Unsupported.', [{ id: AUTHORITY_GENERATION_PIN_ID, revision: '9' }]), 'send'), false);
+});
+
+test('configured cancellation pins are tenant-bound and rechecked even when the catalog and corpus generation stays current', async () => {
+  const baseline = cancellationPolicySnapshot(77, cancellationRow)!;
+  const pins = [
+    { id: CORPUS_PIN_ID, revision: snapshotRevision([{ id: source.id, revision: knowledgeSourceRevision(source) }]) },
+    { id: AUTHORITY_GENERATION_PIN_ID, revision: '8' },
+    { id: cancellationPolicySourceId(77), revision: baseline.revision },
+  ];
+  const f = fixture();
+  const task = verifiedCatalog(f.task, 'The optional late cancellation fee is 270 SEK.', pins);
+  assert.equal(await f.authority(task, 'finalize'), true);
+  assert.equal(await f.authority(task, 'send'), true);
+  f.setPolicy({ ...cancellationRow, cancellation_fee_amount: 340 });
+  assert.equal(await f.authority(task, 'finalize'), false);
+  assert.equal(await f.authority(task, 'send'), false);
+  f.setPolicy({ ...cancellationRow, id: 91 });
+  assert.equal(await f.authority(task, 'send'), false);
+  const foreign = verifiedCatalog(f.task, 'Unsupported.', [...pins.slice(0, 2), { ...pins[2], id: cancellationPolicySourceId(91) }]);
+  assert.equal(await f.authority(foreign, 'finalize'), false);
 });

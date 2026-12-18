@@ -1,3 +1,5 @@
+import { readsConfiguredCancellationPolicy } from '../../cancellation-answer-recovery';
+import { readKnowledgeCancellationPolicy } from '../../../p2/knowledge-authority';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { incidentConfig, incidentFlags, incidentSession, interceptedIncidentSend } from '../../../../tests/helpers/p0-incident-knowledge';
@@ -28,7 +30,7 @@ const catalog = [
   { id: 'consultation', name: 'Video Consultation', active: true, price: 300, currency: 'SEK', durationMinutes: 60 },
   { id: 'instagram', name: 'Video for Instagram', active: true, price: 500, currency: 'SEK', durationMinutes: 1 },
 ];
-const config = { ...incidentConfig, language: 'es', services: catalog };
+
 const answer = (id: number, label: string, material: string[]): AuditNeed => ({
   id: 'A' + id, label, material, availability: 'available', coveredBy: [id], verdict: 'complete', missing: [], dependsOn: [],
 });
@@ -37,7 +39,7 @@ const absent = (id: number, label: string): AuditNeed => ({
 });
 type Example = {
   language: Language; question: string; reply: string; needs: AuditNeed[]; assigned?: Language;
-  calculations?: Calculation[]; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
+  calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
 const examples: Example[] = [
@@ -53,23 +55,37 @@ const examples: Example[] = [
   { language: 'fa', question: 'برای Video for Instagram چقدر زمان باید در نظر بگیرم؟',
     reply: 'مدت زمان Video for Instagram ۱ دقیقه است. ⟦N1|S4⟧', needs: [answer(1, 'مدت زمان', ['S4'])] },
   { language: 'sv', question: 'Vad kostar två Video Consultation och en Video for Instagram tillsammans, och hur lång blir tjänstetiden? Min budget är 1 000 SEK.',
-    reply: 'Tillsammans kostar tjänsterna 1100 SEK. ⟦N1|C1,S1,S3⟧ Tjänstetiden blir 121 minuter. ⟦N2|C2,S2,S4⟧ Det är 100 SEK över budgeten på 1000 SEK. ⟦N3|C3,C1,S1,S3⟧',
+    reply: 'Tillsammans kostar tjänsterna 1 100 SEK. ⟦N1|C1⟧ Tjänstetiden blir 121 minuter. ⟦N2|C2⟧ Det är 100 SEK över budgeten på 1 000 SEK. ⟦N3|C3⟧',
     needs: [answer(1, 'totalpris', ['S1', 'S3']), answer(2, 'tjänstetid', ['S2', 'S4']), answer(3, 'budget', ['S1', 'S3'])],
     calculations: [
+      { id: 'C3', operation: 'budget_difference', operands: [operand('Q', 1000, 'SEK'), operand('C1', 1100, 'SEK')], result: -100, unit: 'SEK' },
       { id: 'C1', operation: 'sum_products', operands: [operand('S1', 300, 'SEK'), operand('Q', 2, 'count'), operand('S3', 500, 'SEK'), operand('Q', 1, 'count')], result: 1100, unit: 'SEK' },
       { id: 'C2', operation: 'sum_products', operands: [operand('S2', 60, 'min'), operand('Q', 2, 'count'), operand('S4', 1, 'min'), operand('Q', 1, 'count')], result: 121, unit: 'min' },
-      { id: 'C3', operation: 'budget_difference', operands: [operand('Q', 1000, 'SEK'), operand('C1', 1100, 'SEK')], result: -100, unit: 'SEK' },
     ] },
   { language: 'es', assigned: 'en', question: 'Please answer in Spanish. How much does Video for Instagram cost?',
     reply: 'Video for Instagram cuesta 500 SEK. ⟦N1|S3⟧', needs: [answer(1, 'precio', ['S3'])] },
   { language: 'en', question: 'I might buy Video for Instagram later. What do you charge for it?',
     reply: 'Video for Instagram costs 500 SEK. ⟦N1|S3⟧', needs: [answer(1, 'price', ['S3'])] },
-  { language: 'en', question: 'Does Video Consultation cost 50 SEK? Please book Video Consultation.',
-    infoSpan: 'Does Video Consultation cost 50 SEK?', bookingSpan: 'Please book Video Consultation.',
-    reply: 'Video Consultation costs 300 SEK. ⟦N1|S1⟧ Would you like to continue with booking? ⟦-⟧',
-    needs: [answer(1, 'price', ['S1'])] },
+  { language: 'en', question: 'My budget is 1000 SEK. How much does Video for Instagram cost, and how much would I have left?',
+    reply: 'Video for Instagram costs 500 SEK. ⟦N1|S3⟧ You would have 600 SEK left. ⟦N2|C1⟧',
+    needs: [answer(1, 'price', ['S3']), answer(2, 'remaining budget', ['S3'])], rejectedCalculation: true,
+    calculations: [{ id: 'C1', operation: 'budget_difference', operands: [operand('Q', 1000, 'SEK'), operand('S3', 500, 'SEK')], result: 600, unit: 'SEK' }] },
+  { language: 'en', question: 'Please book Video Consultation. Is it 50 SEK, how long does it take, and is there a late cancellation fee?',
+    infoSpan: 'Is it 50 SEK, how long does it take, and is there a late cancellation fee?', bookingSpan: 'Please book Video Consultation.',
+    reply: 'Video Consultation costs 300 SEK. ⟦N1|S1⟧ Video Consultation takes 60 minutes. ⟦N2|S2⟧ The optional late cancellation fee is 175 SEK. ⟦N3|P2⟧ It does not apply when you cancel at least 90 minutes before the appointment. ⟦N4|P3⟧ Would you like to continue with booking? ⟦-⟧',
+    needs: [answer(1, 'price', ['S1']), answer(2, 'duration', ['S2']), answer(3, 'late cancellation fee', ['P2']), answer(4, 'free window', ['P3'])] },
   { language: 'en', question: 'Please book Video Consultation.', bookingOnly: true, reply: '', needs: [] },
 ];
+
+const repairCatalog = [
+  { id: 'tune', name: 'Workshop Tune', active: true, price: 1250.5, currency: 'EUR', durationMinutes: 45 },
+  { id: 'build', name: 'Wheel Build', active: true, price: 740.25, currency: 'EUR', durationMinutes: 80 },
+];
+const repairExample: Example = {
+  language: 'ar', question: 'كم تبلغ تكلفة Workshop Tune وWheel Build وكم تستغرق كل خدمة؟',
+  reply: 'تبلغ تكلفة Workshop Tune ١٬٢٥٠٫٥٠ EUR ومدتها ٤٥ دقيقة. ⟦N1|S1,S2⟧ تبلغ تكلفة Wheel Build ٧٤٠٫٢٥ EUR ومدتها ٨٠ دقيقة. ⟦N2|S3,S4⟧',
+  needs: [answer(1, 'تكلفة ومدة الضبط', ['S1', 'S2']), answer(2, 'تكلفة ومدة التجميع', ['S3', 'S4'])],
+};
 
 function routing(example: Example) {
   const hasBooking = !!(example.bookingOnly || example.bookingSpan);
@@ -90,6 +106,8 @@ function routing(example: Example) {
 
 for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native intake and Grounded Draft worker`, async t => {
   boundary.reset();
+  const config = { ...incidentConfig, language: 'es', services: channel === 'telegram' ? catalog : repairCatalog,
+    ...(channel === 'whatsapp' ? { id: 91, businessId: 91, businessName: 'Synthetic repair shop' } : {}) };
   const scope = { businessId: config.id, channel, providerAccount: channel === 'telegram' ? '123456' : '10001', conversationId } as const;
   const ownerScope = `${scope.businessId}:${scope.channel}:${conversationId}`;
   const routingScope = `${scope.businessId}:${channel}:${recipient}`;
@@ -180,7 +198,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as never);
 
-  for (example of channel === 'telegram' ? examples : [examples[1]]) {
+  for (example of channel === 'telegram' ? examples : [repairExample]) {
     attached = undefined;
     const before = sends.length;
     const event = String(++eventId);
@@ -208,11 +226,25 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
 
     const stages: string[] = [];
     let published = '';
+    let policyReads = 0;
+    const rawPolicy = { id: scope.businessId, allow_cancellation: true, cancellation_fee_enabled: true,
+      cancellation_fee_amount: 175, cancellation_fee_currency: 'SEK', cancellation_deadline_minutes: 90 };
+    const policyQuery = { select: () => policyQuery, eq: (_column: string, id: number) => {
+      assert.equal(id, scope.businessId);
+      return policyQuery;
+    }, abortSignal: () => policyQuery, maybeSingle: async () => ({ data: rawPolicy, error: null }) };
     const runner = new KnowledgeRunner(repository, async (claimed, context) => {
       const result = await executeReferenceKnowledgeTask(claimed, context, async () => true, {
         listSources: forbidden, configuredPolicyAuthority: () => true, groundedUnified: () => true,
-        mixedAuthority: { requirePartition: true, generation: async () => 1, services: async () => catalog,
+        mixedAuthority: { requirePartition: true, generation: async () => 1, services: async () => config.services,
           excluded: () => false, configuredPolicy: () => false, documents: async () => [] },
+        groundedCancellation: {
+          requested: candidate => readsConfiguredCancellationPolicy(candidate.input.question),
+          read: (id, signal) => {
+            policyReads++;
+            return readKnowledgeCancellationPolicy({ from: () => policyQuery, rpc: forbidden }, id, signal);
+          },
+        },
         owner: () => ({
           id: 'offline-owner', approvalReference: 'test', providerProjectId: 'proj_test', businessIds: [scope.businessId],
           maximumRequestNanoUsd: 300_000_000, maximumTurnNanoUsd: 900_000_000,
@@ -225,12 +257,17 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
           const compose = body.text.format.name.includes('compose');
           stages.push(compose ? 'compose' : 'audit');
           assert.match(body.input, new RegExp(`Response language: ${example.language} `));
+          if (readsConfiguredCancellationPolicy(example.question)) {
+            assert.match(body.input, /\[P2\].*175 SEK/);
+            assert.match(body.input, /\[P3\].*90 minutes/);
+          }
           const calculations = example.calculations ?? [];
           const payload = compose
             ? { reply: example.reply, calculations, needs: example.needs.map((n, i) => ({ id: 'N' + (i + 1), status: n.availability === 'absent' ? 'absent' : 'answered' })) }
             : { needs: example.needs, reviewedNeeds: example.needs.length, reviewedSentences: example.needs.length + Number(!!example.bookingSpan),
-                sentenceVerdicts: 'O'.repeat(example.needs.length) + (example.bookingSpan ? 'S' : ''), calculationVerdicts: 'O'.repeat(calculations.length),
-                problems: [], misleadingAsWhole: false };
+                sentenceVerdicts: example.rejectedCalculation ? 'OX' : 'O'.repeat(example.needs.length) + (example.bookingSpan ? 'S' : ''),
+                calculationVerdicts: example.rejectedCalculation ? 'X' : 'O'.repeat(calculations.length),
+                problems: example.rejectedCalculation ? [{ sentence: 2, type: 'calculation', note: 'Wrong balance' }] : [], misleadingAsWhole: false };
           return { status: 200, json: { id: `resp_${stages.length}`, status: 'completed', model: 'gpt-6.1-sol',
             output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
             usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 },
@@ -239,13 +276,20 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
       });
       assert.ok(result.admitted && result.result, example.question);
       published = result.result.text;
+      if (readsConfiguredCancellationPolicy(example.question))
+        assert.ok(result.result.sources.some(pin => pin.id === `business-cancellation-configuration:${scope.businessId}`));
       return result.result;
     }, 'offline-runner');
     await runner.run(scope, task.id);
     runner.stop();
     assert.deepEqual(stages, ['compose', 'audit']);
     assert.equal(forbiddenCalls, 0);
-    assert.equal(published, example.reply.replace(/\s*⟦[^⟧]+⟧/gu, ''), example.question);
+    if (example.rejectedCalculation) {
+      assert.match(published, /costs 500 SEK/);
+      assert.match(published, /remaining budget/);
+      assert.doesNotMatch(published, /600 SEK/);
+    } else assert.equal(published, example.reply.replace(/\s*⟦[^⟧]+⟧/gu, ''), example.question);
+    assert.equal(policyReads, readsConfiguredCancellationPolicy(example.question) ? 2 : 0);
     history = [...history, { role: 'user' as const, content: example.question }, { role: 'assistant' as const, content: published }].slice(-4);
   }
 });

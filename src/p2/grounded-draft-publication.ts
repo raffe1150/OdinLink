@@ -2,7 +2,7 @@
  * No network, persistence, money or delivery. The host still checks freshness and scope. */
 import type { AuthorityPack, AuditWire } from '../experimental/grounded-draft/types';
 import { hasServiceName } from '../ai/source-aware-service-proposal';
-import { numbersIn } from '../experimental/knowledge-reference/text-checks';
+import { configuredValueStated } from '../experimental/grounded-draft/gate';
 import type { Decision } from '../experimental/grounded-draft/decide';
 import { configuredInputRevision, configuredResultProtocol, inventoryRevision, obligationIdentity, pinKey, readStoredKnowledgeResult, type ConfiguredResult, type ConfiguredCoverage } from './configured-result-envelope';
 import { captureVerified, type KnowledgeTask } from './knowledge-lifecycle';
@@ -34,10 +34,7 @@ export function groundedMixedPublication(task: KnowledgeTask, plan: MixedAuthori
       if (!row || refs.some(r=>r!==row.ref)) return null;
       if (verified) {
         const factSentences=sentences.filter(s=>s.refs.includes(row.ref));
-        if (!refs.includes(row.ref) || !need.material.includes(row.ref) || !factSentences.every(s=>{
-          const amounts=numbersIn(s.text,[pack.language]);
-          return amounts.has(pin.value) && (pin.attribute!=='price' || s.text.split(/[^A-Z]+/u).includes(pin.currency));
-        })) return null;
+        if (!refs.includes(row.ref) || !need.material.includes(row.ref) || !factSentences.every(s=>configuredValueStated(s.text,pack,row,true))) return null;
         configured.push(pin); pins = [pinKey(pin.serviceId+':'+pin.attribute,'configured')];
       } else if (refs.length) return null;
     } else {
@@ -80,7 +77,7 @@ export function groundedCatalogPublication(task: Pick<KnowledgeTask,'scope'>,
         !need.material.includes(row.ref) || need.material.some(r=>r!==row.ref)) return null;
     const sentences=decision.published.filter(s=>need.coveredBy.includes(s.index));
     if (!sentences.length || !sentences.every(s=>s.refs.length===1 && s.refs[0]===row.ref &&
-        hasServiceName(s.text,bound.serviceName) && numbersIn(s.text,[pack.language]).has(row.value) && (attribute!=='price' || s.text.split(/[^A-Z]+/u).includes(row.unit)))) return null;
+        hasServiceName(s.text,bound.serviceName) && configuredValueStated(s.text,pack,row,true))) return null;
     used.add(row.ref);
   }
   if (used.size!==bound.attributes.length || decision.published.some(s=>!s.social &&

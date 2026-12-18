@@ -31,7 +31,7 @@ import { SOURCE_LANGUAGE_QUERY_INSTRUCTION, SOURCE_LANGUAGE_QUERY_SCHEMA, parseS
 import { configuredServiceEvidence } from './src/ai/configured-service-evidence';
 import { serviceSelectionClarification } from './src/ai/knowledge-answer-presentation';
 import { createCancellationEvidenceBridge } from './src/ai/configured-cancellation-evidence';
-import { cancellationRecoveryEligible, isDocumentaryLatenessPolicyQuestion, readOnlyCancellationProposalRequest } from './src/ai/cancellation-answer-recovery';
+import { readsConfiguredCancellationPolicy, cancellationRecoveryEligible, isDocumentaryLatenessPolicyQuestion, readOnlyCancellationProposalRequest } from './src/ai/cancellation-answer-recovery';
 import { selectCanonicalConfigurationProducer } from './src/ai/canonical-configuration-propositions';
 import { hasConditionalWording,isArrivalInformationQuestion,isConditionalArrivalInformationQuestion,isPassiveCancellationPolicyQuestion } from './src/ai/information-request-contract';
 import { compactKnowledgeVerifierInput } from './src/ai/knowledge-verifier-input';
@@ -54,6 +54,7 @@ import { captureVerified, type KnowledgeInput, type KnowledgeTask, type Verified
 import { correctnessTask } from './src/p2/correctness-first';
 import { REFERENCE_ADMISSION, executeReferenceKnowledgeTask, referenceEngineConfig, referenceSharedBudgetSelected, referenceWaitingSelected, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
+import { readKnowledgeCancellationPolicy } from './src/p2/knowledge-authority';
 import { brainV2ProductionWiring, CONVERSATION_TRANSPORT_TIMEOUT_MS } from './src/ai/brain-v2-production-wiring';
 import { assessGeneralReply, generalConversationBody, GENERAL_CLARIFICATION, supportedLanguage, SUPPORTED_LANGUAGES, type ConversationContextSource,
   type ConversationTurnText } from './src/ai/understanding/conversation/managed-general';
@@ -6355,6 +6356,10 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           listSources:businessId=>knowledgeService.list(businessId),
           configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
           groundedUnified:groundedOwnerSelected,
+          groundedCancellation: {
+            requested: t => [t.input.question, t.input.interpretation || ''].some(readsConfiguredCancellationPolicy),
+            read: (id, signal) => readKnowledgeCancellationPolicy(supabase!, id, signal),
+          },
           groundedExcluded:t=>[t.input.question, t.input.interpretation || ''].some(question => readsConfiguredNonCatalogPolicy(question, tenantConfig)),
           // C4 receptionist conduct: exact owner conversation only (ODINLINK_RECEPTIONIST_CONDUCT_OWNER_CONVERSATIONS); default OFF.
           receptionistConduct:t=>receptionistConductSelected(t.scope),
@@ -6778,8 +6783,7 @@ function groundedOwnerSelected(task: Parameters<typeof mixedReferenceSelected>[0
 }
 
 function readsConfiguredNonCatalogPolicy(question: string, businessConfig: any): boolean {
-  return cancellationInformationRequested(question) && !isDocumentaryLatenessPolicyQuestion(question) ||
-    businessInformationTopics(question).includes('hours') ||
+  return businessInformationTopics(question).includes('hours') ||
     typeof businessConfig?.address === 'string' && !!businessConfig.address.trim() && isBusinessAddressQuestion(question);
 }
 

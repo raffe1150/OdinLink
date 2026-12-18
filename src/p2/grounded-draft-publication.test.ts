@@ -19,13 +19,20 @@ const input:GroundedInput={businessId:3,question,history:[],language:'en',source
 const pack=buildPack(input).pack!;
 const refs=pack.corpus.evidence.passages.map(p=>p.ref);
 const base:AuditWire={needs:[{id:'A1',label:'price',material:['S1'],availability:'available',coveredBy:[1],verdict:'complete',missing:[],dependsOn:[]},{id:'A2',label:'remote availability',material:[],availability:'absent',coveredBy:[2],verdict:'absent_disclosed',missing:[],dependsOn:[]}],sentenceVerdicts:'OO',calculationVerdicts:'',problems:[],misleadingAsWhole:false,reviewedSentences:2,reviewedNeeds:2};
-async function execute(audit: AuditWire=base, reply='Video Consultation costs 300 SEK. ⟦N1|S1⟧ I cannot confirm remote availability. ⟦N2|⟧', stale=false) {
+async function execute(audit: AuditWire=base, reply='Video Consultation costs 300 SEK. ⟦N1|S1⟧ I cannot confirm remote availability. ⟦N2|⟧', stale=false, language:GroundedInput['language']='en') {
   let candidate:ReturnType<typeof groundedMixedPublication>=null;
-  const result=await runGroundedDraft(input,{provider:async r=>({status:'completed',text:JSON.stringify(r.role==='compose'?{reply,needs:[{id:'N1',status:'answered'},{id:'N2',status:'absent'}],calculations:[]}:audit)}),revalidate:async()=>new Map([['doc',revision]]),currentSourceIds:async()=>['doc'],catalogRevision:async()=>stale?'changed':pack.catalogRevision,
+  const result=await runGroundedDraft({...input, language},{provider:async r=>({status:'completed',text:JSON.stringify(r.role==='compose'?{reply,needs:[{id:'N1',status:'answered'},{id:'N2',status:'absent'}],calculations:[]}:audit)}),revalidate:async()=>new Map([['doc',revision]]),currentSourceIds:async()=>['doc'],catalogRevision:async()=>stale?'changed':pack.catalogRevision,
     reviewPublication:(p,a,d)=>{candidate=groundedMixedPublication(task,plan,inventory,[{id:'doc',revision}],p,a,d);return candidate!==null;}});
   return {result,candidate:candidate as ReturnType<typeof groundedMixedPublication>};
 }
 test('publishes the known price and honest remote limitation in the existing mixed result envelope',async()=>{const {result,candidate}=await execute();assert.equal(result.outcome,'complete_relative_to_sources');assert.ok(candidate);assert.equal(candidate.completeRequiredFacts,false);assert.deepEqual(candidate.coverage.map(r=>r.state),['verified','unresolved']);assert.match(candidate.text,/300 SEK/);});
+test('indexed mixed publication shares localized numeric citation checks with the draft gate', async () => {
+  const reply = 'تبلغ تكلفة Video Consultation ٣٠٠٫٠٠ SEK. ⟦N1|S1⟧ لا أستطيع تأكيد إمكانية تقديم الخدمة عن بعد. ⟦N2|⟧';
+  const verified = await execute(base, reply, false, 'ar');
+  assert.match(verified.candidate!.text, /٣٠٠٫٠٠ SEK/u);
+  const mismatch = await execute(base, reply.replace('٣٠٠٫٠٠', '٣٠٠٫٠١'), false, 'ar');
+  assert.equal(mismatch.candidate, null);
+});
 test('refuses an audit that omits an authenticated requirement',async()=>{const {result}=await execute({...base,needs:[base.needs[0]],reviewedNeeds:1});assert.equal(result.text,null);});
 test('refuses when documentary scope cites configured price or shares the price sentence',async()=>{const {result}=await execute({...base,needs:[base.needs[0],{...base.needs[1],coveredBy:[1,2]}]});assert.equal(result.text,null);});
 test('refuses a stale catalog even after the publication witness',async()=>{const {result}=await execute(base,undefined,true);assert.equal(result.text,null);});

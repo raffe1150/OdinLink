@@ -66,8 +66,22 @@ export function configuredCancellationEvidence(businessId: number, config: unkno
     scope: 'Chat automation settings and this optional late fee only; business-wide permission, other fees and mandatory advance notice are outside this source.', facts, statements });
   const version = createHash('sha256').update(JSON.stringify([1, businessId, settings.captured, text])).digest('hex');
   return Object.freeze({ id: `configured-cancellation:${businessId}`, businessId,
-    sourceId: `business-cancellation-configuration:${businessId}`, chunkId: version, version, text });
+    sourceId: cancellationPolicySourceId(businessId), chunkId: version, version, text });
 }
+
+/** Durable evidence includes an empty snapshot so a verified limitation also expires after a settings update. */
+export function cancellationPolicySnapshot(businessId: number, config: unknown) {
+  const settings = canonicalSettings(businessId, config);
+  if (!settings) return null;
+  const evidence = configuredCancellationEvidence(businessId, settings.raw);
+  const statements: readonly string[] = evidence ? JSON.parse(evidence.text).statements : [];
+  return {
+    businessId, statements,
+    revision: evidence?.version ?? createHash('sha256').update(JSON.stringify([1, settings.captured])).digest('hex'),
+  };
+}
+export type CancellationPolicySnapshot = NonNullable<ReturnType<typeof cancellationPolicySnapshot>>;
+export const cancellationPolicySourceId = (businessId: number) => `business-cancellation-configuration:${businessId}`;
 
 /** The caller supplies an authoritative tenant-scoped read, under its existing
  * Knowledge deadline/abort owner. No database/provider access or fallback here.

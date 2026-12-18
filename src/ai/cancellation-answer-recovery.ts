@@ -54,6 +54,10 @@ const chatAspect = /(?<![\p{L}\p{M}])(?:chat\p{L}*|chatt\p{L}*|دردشة|الد
 const feeAspect = /\b(?:fees?|free|charges?|costs?|avgift\p{L}*|gratis|gebühr\p{L}*|kosten\p{L}*|gebührenfrei|kostenlos|gratuit\p{L}*|cargos?|cobro\p{L}*|tarifas?)\b|هزینه|جریمه|رایگان|رسوم|مجانا|مجانية|مجاني/iu;
 const broadPolicy = (value: string) => hasCancellationInformationTopic(value) &&
   /\b(?:polic\p{L}*|rules|terms|avboknings(?:policy|villkor)|stornierungs(?:richtlinie|bedingungen)|bedingungen|política|condiciones)\b|سیاست|شرایط|سياسة|شروط/iu.test(value);
+export function readsConfiguredCancellationPolicy(question: string): boolean {
+  return isCancellationInformationRequested(question) && !isDocumentaryLatenessPolicyQuestion(question);
+}
+
 /** A standalone lateness consequence belongs to visit documentation. Keep
  * ambiguous and compound cancellation requests with the configured policy path. */
 export function isDocumentaryLatenessPolicyQuestion(question: string): boolean {

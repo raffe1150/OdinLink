@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { pinCorpus, renderCorpus } from '../knowledge-reference/corpus';
-import { numbersIn, ALL_LANGUAGES, normalizeText } from '../knowledge-reference/text-checks';
+import { groundedNumbers, normalizeText } from '../knowledge-reference/text-checks';
 import type { AuthorityPack, CatalogService, ConfiguredRow, GroundedInput } from './types';
 
 /** Same admission bound as the production Reference adapter (REFERENCE_ADMISSION.maxCorpusBytes): the whole corpus is in context, so the
@@ -33,28 +33,24 @@ export type PackRefusal = 'TENANT_MISMATCH' | 'SOURCES_REFUSED' | 'CORPUS_TOO_LA
 
 export function buildPack(input: GroundedInput, catalogOnly = false): { pack?: AuthorityPack; refusal?: PackRefusal } {
   if (!Number.isSafeInteger(input.businessId) || input.businessId <= 0 || !input.question.trim()) return { refusal: 'INPUT_INVALID' };
-  if (input.catalog.businessId !== input.businessId) return { refusal: 'TENANT_MISMATCH' };
+  if (input.catalog.businessId !== input.businessId || input.cancellationPolicy && input.cancellationPolicy.businessId !== input.businessId) return { refusal: 'TENANT_MISMATCH' };
   if (input.sources.some(s => s.businessId !== input.businessId)) return { refusal: 'TENANT_MISMATCH' };
   const bytes = input.sources.reduce((n, s) => n + Buffer.byteLength(s.content, 'utf8') + Buffer.byteLength(s.title, 'utf8'), 0);
   if (bytes > PACK_LIMITS.maxCorpusBytes) return { refusal: 'CORPUS_TOO_LARGE' };
   const active = input.catalog.services.filter(s => s && s.active !== false);
   if (active.length > PACK_LIMITS.maxServices) return { refusal: 'CATALOG_TOO_LARGE' };
-  if (catalogOnly && (input.sources.length || !configuredRows(active).length)) return { refusal: 'INPUT_INVALID' };
+  if (catalogOnly && (input.sources.length || !configuredRows(active).length && !input.cancellationPolicy)) return { refusal: 'INPUT_INVALID' };
   const pinned = pinCorpus(input.businessId, input.sources, input.protectedTerms ?? [], catalogOnly);
   if (!pinned.corpus) return { refusal: 'SOURCES_REFUSED' };
   const configured = configuredRows(active);
   const catalogRevision = 'c_' + createHash('sha256').update(JSON.stringify([input.businessId, configured])).digest('hex').slice(0, 24);
   const priceLike = new Set(pinned.corpus.evidence.passages.filter(p => CURRENCY.test(normalizeText(p.text))).map(p => p.ref));
   const customerTurns = [input.question, ...input.history.filter(turn => turn.role === 'user').map(turn => turn.content)];
-  const customerNumbers = new Set(customerTurns.flatMap(turn => {
-    const normalized = normalizeText(turn)
-      .replace(/(?<![\d.])\d{1,3}(?:[ \u066C]\d{3})+(?!\d)/gu, amount => amount.replace(/[ \u066C]/gu, ''))
-      .replace(/\u066B/gu, '.');
-    return [...numbersIn(normalized, ALL_LANGUAGES, true, true)];
-  }));
+  const customerNumbers = new Set(customerTurns.flatMap(turn => [...groundedNumbers(turn, input.language, true, true)]));
   return { pack: Object.freeze({
     businessId: input.businessId, language: input.language, question: input.question, history: input.history,
     corpus: pinned.corpus, configured, configuredByRef: new Map(configured.map(r => [r.ref, r])), catalogRevision,
+    policyByRef: new Map(input.cancellationPolicy?.statements.map((statement, i) => [`P${i + 1}`, statement])),
     priceLikePassages: priceLike, serviceNames: [...new Set(active.map(s => s.name.trim()).filter(Boolean))],
     customerNumbers, ...(input.serviceHint ? { serviceHint: input.serviceHint } : {}),
   }) };

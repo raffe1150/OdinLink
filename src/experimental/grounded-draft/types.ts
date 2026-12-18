@@ -23,6 +23,8 @@ export type GroundedInput = Readonly<{
   sources: readonly SourceRecord[];
   /** Tenant-scoped configured catalog snapshot. */
   catalog: Readonly<{ businessId: number; services: readonly CatalogService[] }>;
+  /** Configured chat cancellation and optional fee evidence, issued by the tenant settings reader. */
+  cancellationPolicy?: Readonly<{ businessId: number; statements: readonly string[] }>;
   /** Optional routing hint (never evidence; the customer's own words prevail). */
   serviceHint?: string;
   protectedTerms?: readonly string[];
@@ -36,6 +38,7 @@ export type AuthorityPack = Readonly<{
   corpus: PinnedCorpus;
   configured: readonly ConfiguredRow[];
   configuredByRef: ReadonlyMap<string, ConfiguredRow>;
+  policyByRef: ReadonlyMap<string, string>;
   /** Revision of the configured catalog snapshot (hash of the projected rows). */
   catalogRevision: string;
   /** Passage refs whose text contains a currency amount (a document price, which configured prices override). */
