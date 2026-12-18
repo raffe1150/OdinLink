@@ -47,7 +47,7 @@ type Case = {
   adaptive?: 'telegram' | 'whatsapp' | 'mismatch'; label: string; detail?: string; wire?: unknown; question?: string; language?: string; count?: number; expected?: string;
   channel?: 'whatsapp';
   correction?: { projectedForAudit?: string[]; service: typeof defaultService; reply: string; expected: string[]; rejected: string[]; document?: string;
-    auditRejects?: number; changeBeforeDelivery?: boolean };
+    auditRejects?: number; omitLastAuditNeed?: boolean; changeBeforeDelivery?: boolean };
   worker?: 'PARTITION_MISSING' | 'INACTIVE_SCOPE' | 'AUTHORITY_SNAPSHOT_FAILED' | 'CONFIGURED_POLICY_REFUSED' | 'ADMITTED';
 };
 const greeted = { ...price, quote: 'hi,' + price.quote };
@@ -142,6 +142,13 @@ function correctionCase(label: string, language: string, parts: string[], correc
     wire: ranges(endsFor(parts)), count: 3, expected: 'VALID_PARTITION', worker: 'ADMITTED', correction };
 }
 cases.push(
+  correctionCase('sv indexed audit omits unresolved preparation', 'sv', [
+    'Kostar Colour Match 180 SEK,', 'och tar det 25 minuter,', 'och behöver jag förbereda mig?',
+  ], {
+    service: { ...defaultService, name: 'Colour Match', price: 286, currency: 'SEK', durationMinutes: 54 },
+    reply: '[[fact]] ⟦N1|S1⟧ [[fact]] ⟦N2|S2⟧ Jag kan inte bekräfta hur du ska förbereda dig. ⟦N3|⟧',
+    expected: ['286 SEK', '54 min', 'resten av din fråga'], rejected: ['180', '25'], omitLastAuditNeed: true,
+  }),
   correctionCase('ar Telegram', 'ar', arabicCorrection, {
     service: audioSession, reply: arCorrectionReply,
     expected: ['٧٢٥٫٥ AED', '٤٥ دقيقة'], rejected: ['٥٩٠', '٢٥'], projectedForAudit: ['٧٢٥٫٥ AED', '٤٥ دقيقة'],
@@ -432,11 +439,11 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
           reply: sample.correction!.reply, calculations: [],
           needs: ['answered', 'answered', knownDocument ? 'answered' : 'absent'].map((status, i) => ({ id: 'N' + (i + 1), status })),
         } : {
-          needs: diagnosticLabels.map((label, i) => ({ id: 'A' + (i + 1), label,
+          needs: diagnosticLabels.slice(0, sample.correction!.omitLastAuditNeed ? -1 : undefined).map((label, i) => ({ id: 'A' + (i + 1), label,
             material: i < 2 ? ['S' + (i + 1)] : knownDocument ? ['E1'] : [], availability: i < 2 || knownDocument ? 'available' : 'absent',
             coveredBy: [i + 1], verdict: i < 2 || knownDocument ? 'complete' : 'absent_disclosed', missing: [], dependsOn: [],
           })),
-          reviewedNeeds: 3, reviewedSentences: 3, sentenceVerdicts: auditRejects ? 'XOO' : 'OOO', calculationVerdicts: '',
+          reviewedNeeds: sample.correction!.omitLastAuditNeed ? 2 : 3, reviewedSentences: 3, sentenceVerdicts: auditRejects ? 'XOO' : 'OOO', calculationVerdicts: '',
           problems: auditRejects ? [{ sentence: auditRejects, type: 'scope', note: 'Cannot verify scope' }] : [], misleadingAsWhole: false,
         };
         return { status: 200, json: { id: `resp_${modelCalls.length}`, status: 'completed', model: 'gpt-6.1-sol',

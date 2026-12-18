@@ -8,6 +8,7 @@ import { FakeKnowledgeDatabase, FakeKnowledgeLifecycle } from '../../../../tests
 import { configureDurablePublicationScope } from '../../../p2/durable-publication-scope';
 import { configureCanonicalMessageSpend } from '../../knowledge-model-policy';
 import type { KnowledgeInput, KnowledgeScope, KnowledgeTask } from '../../../p2/knowledge-lifecycle';
+import { businessPromptRevision } from '../../../p2/reference-snapshot';
 import { KnowledgeRunner } from '../../../p2/knowledge-runner';
 import { NativeKnowledgeRuntime } from '../../../p2/native-knowledge-runtime';
 import { executeReferenceKnowledgeTask } from '../../../p2/reference-knowledge-executor';
@@ -41,6 +42,7 @@ const absent = (id: number, label: string): AuditNeed => ({
 type Example = {
   language: Language; question: string; reply: string; needs: AuditNeed[]; assigned?: Language;
   configuredService?: string; expected?: string[]; forbiddenReply?: string[];
+  documents?: string; prompt?: string; lookup?: boolean; usageLimited?: boolean;
   calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
@@ -91,6 +93,35 @@ const examples: Example[] = [
     reply: 'Video Consultation costs 300 SEK. ⟦N1|S1⟧ Video Consultation takes 60 minutes. ⟦N2|S2⟧ The optional late cancellation fee is 175 SEK. ⟦N3|P2⟧ It does not apply when you cancel at least 90 minutes before the appointment. ⟦N4|P3⟧ Would you like to continue with booking? ⟦-⟧',
     needs: [answer(1, 'price', ['S1']), answer(2, 'duration', ['S2']), answer(3, 'late cancellation fee', ['P2']), answer(4, 'free window', ['P3'])] },
   { language: 'en', question: 'Please book Video Consultation.', bookingOnly: true, reply: '', needs: [] },
+  { language: 'sv', usageLimited: true, question: 'Hur mycket kostar tjänsterna tillsammans om jag köper dem båda?', reply: '', needs: [] },
+  { language: 'sv', lookup: true, question: 'Innan vi ordnar en ny tid, kan ni se vilka besök som redan är registrerade på mig?', reply: '', needs: [] },
+  { language: 'en', question: 'Do you provide a complimentary portrait proof, what should I send, and is next-day delivery guaranteed?',
+    documents: 'Clients may send their design brief through the contact form.',
+    prompt: 'A portrait proof is complimentary if the client supplies their brand name. Delivery dates depend on review.',
+    reply: 'A portrait proof is complimentary if you send your brand name. ⟦N1|E2⟧ You may send your design brief using the contact form. ⟦N2|E1⟧ I cannot confirm next-day delivery. ⟦N3|⟧',
+    needs: [answer(1, 'sample requirements', ['E2']), answer(2, 'submission method', ['E1']), absent(3, 'delivery date')],
+    expected: ['complimentary if you send your brand name', 'contact form', 'cannot confirm next-day delivery'] },
+  { language: 'ar', question: 'هل يجوز ترك الطفل وحده في صالة الانتظار؟',
+    documents: 'Barn under 14 år får inte lämnas utan uppsikt i väntrummet.',
+    reply: 'لا يجوز ترك الأطفال دون سن أربعة عشر عامًا بمفردهم في صالة الانتظار. ⟦N1|E1⟧',
+    needs: [answer(1, 'الإشراف على الأطفال', ['E1'])] },
+  { language: 'es', question: 'Si me retraso, ¿pierdo mi cita sin más?',
+    documents: 'Vid en försening på mer än tretton minuter behöver personalen göra en bedömning. Besöket avbokas inte automatiskt.',
+    reply: 'Si el retraso supera los 13 minutos, el personal debe evaluar el caso. ⟦N1|E1⟧ La cita no se cancela automáticamente. ⟦N2|E2⟧',
+    needs: [answer(1, 'evaluación del caso', ['E1']), answer(2, 'cancelación automática', ['E2'])] },
+  { language: 'sv', question: 'Jag har 1 800 SEK i budget. Hur mycket blir kvar efter två Video Consultation och två Video for Instagram, och vad är den sammanlagda tjänstetiden?',
+    reply: '[[calculation]] ⟦N1|C1⟧ [[calculation]] ⟦N2|C2⟧ [[calculation]] ⟦N3|C3⟧',
+    needs: [answer(1, 'totalpris', ['S1', 'S3']), answer(2, 'tjänstetid', ['S2', 'S4']), answer(3, 'budget', ['S1', 'S3'])],
+    expected: ['1600 SEK', '122 min', '200 SEK'], forbiddenReply: ['[[calculation]]'],
+    calculations: [
+      { id: 'C1', operation: 'sum_products', operands: [operand('S1', 300, 'SEK'), operand('Q', 2, 'count'), operand('S3', 500, 'SEK'), operand('Q', 2, 'count')], result: 1600, unit: 'SEK' },
+      { id: 'C2', operation: 'sum_products', operands: [operand('S2', 60, 'min'), operand('Q', 2, 'count'), operand('S4', 1, 'min'), operand('Q', 2, 'count')], result: 122, unit: 'min' },
+      { id: 'C3', operation: 'budget_difference', operands: [operand('Q', 1800, 'SEK'), operand('C1', 1600, 'SEK')], result: 200, unit: 'SEK' },
+    ] },
+  { language: 'ar', question: 'أريد تكلفة جلستين من Video Consultation. كم يكون المجموع؟',
+    reply: 'تبلغ التكلفة الإجمالية ٦٠٠ SEK. ⟦N1|C1⟧', needs: [answer(1, 'التكلفة الإجمالية', ['S1'])],
+    calculations: [{ id: 'C1', operation: 'multiply', operands: [operand('S1', 300, 'SEK'), operand('Q', 2, 'count')], result: 600, unit: 'SEK' }] },
+
 ];
 
 const repairCatalog = [
@@ -103,18 +134,30 @@ const repairExample: Example = {
   needs: [answer(1, 'تكلفة ومدة الضبط', ['S1', 'S2']), answer(2, 'تكلفة ومدة التجميع', ['S3', 'S4'])],
 };
 
+const repairBudget: Example = {
+  language: 'ar', question: 'أريد جلستين من Workshop Tune إلى جانب Wheel Build. كم تبلغ التكلفة والمدة؟ ميزانيتي ٣٬٦٠٠ يورو، فكم يبقى؟',
+  reply: '[[calculation]] ⟦N1|C1⟧ [[calculation]] ⟦N2|C2⟧ [[calculation]] ⟦N3|C3⟧',
+  needs: [answer(1, 'إجمالي التكلفة', ['S1', 'S3']), answer(2, 'إجمالي مدة الخدمات', ['S2', 'S4']), answer(3, 'المتبقي من الميزانية', ['S1', 'S3'])],
+  expected: ['٣٢٤١٫٢٥ EUR', '١٧٠ دقيقة', '٣٥٨٫٧٥ EUR'], forbiddenReply: ['[[calculation]]'],
+  calculations: [
+    { id: 'C1', operation: 'sum_products', operands: [operand('S1', 1250.5, 'EUR'), operand('Q', 2, 'count'), operand('S3', 740.25, 'EUR'), operand('I', 1, 'count')], result: 3241.25, unit: 'EUR' },
+    { id: 'C2', operation: 'sum_products', operands: [operand('S2', 45, 'min'), operand('Q', 2, 'count'), operand('S4', 80, 'min'), operand('I', 1, 'count')], result: 170, unit: 'min' },
+    { id: 'C3', operation: 'budget_difference', operands: [operand('Q', 3600, 'EUR'), operand('C1', 3241.25, 'EUR')], result: 358.75, unit: 'EUR' },
+  ],
+};
+
 function routing(example: Example) {
   const hasBooking = !!(example.bookingOnly || example.bookingSpan);
-  const primaryIntent = example.bookingOnly ? 'new_booking' : example.bookingSpan ? 'mixed' : 'business_information';
+  const primaryIntent = example.lookup ? 'booking_lookup' : example.bookingOnly ? 'new_booking' : example.bookingSpan ? 'mixed' : 'business_information';
   return {
     primaryIntent, secondaryIntents: example.bookingSpan ? ['business_information', 'new_booking'] : [],
-    confidence: 0.99, requestsMutation: hasBooking, asksInformation: !example.bookingOnly, confirmation: 'none',
+    confidence: 0.99, requestsMutation: hasBooking, asksInformation: !example.bookingOnly && !example.lookup, confirmation: 'none',
     continuesActiveBooking: false, language: example.assigned ?? example.language, resolvedQuestion: example.question,
     referencesResolved: example.question.includes('that service'), languageSwitch: false,
     mixedParts: { informationSpan: example.infoSpan ?? '', bookingSpan: example.bookingSpan ?? '', informationQuestion: example.infoSpan ?? '' },
     bookingRequest: { serviceMention: hasBooking ? 'Video Consultation' : '', affirmative: hasBooking },
     clarificationCandidates: [],
-    evidence: [...(!example.bookingOnly ? [{ quote: example.infoSpan ?? example.question, intent: 'business_information' }] : []),
+    evidence: [...(example.lookup ? [{ quote: example.question, intent: 'booking_lookup' }] : !example.bookingOnly ? [{ quote: example.infoSpan ?? example.question, intent: 'business_information' }] : []),
       ...(hasBooking ? [{ quote: example.bookingSpan ?? example.question, intent: 'new_booking' }] : [])],
     informationRequest: { serviceMention: example.configuredService ?? '', attributes: example.configuredService ? ['price', 'duration'] : [], otherNeeds: false, premise: null, requirements: [] },
   };
@@ -157,6 +200,14 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
   let history: KnowledgeInput['history'] = [];
   const sends: string[] = [];
   let forbiddenCalls = 0;
+  let lookupReads = 0;
+  const eventDate = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+  const appointment = (id: string, userId: string, hour: string) => ({
+    id, summary: 'Synthetic rental', start: { dateTime: `${eventDate}T${hour}:00:00+01:00` },
+    end: { dateTime: `${eventDate}T${hour}:45:00+01:00` },
+    description: `BusinessId: ${scope.businessId}\nPlatform: ${channel}\nUserId: ${userId}`,
+    extendedProperties: { private: { businessId: String(scope.businessId), platform: channel, userId } },
+  });
   const forbidden = async () => {
     forbiddenCalls++;
     assert.fail('Unexpected unmanaged call or booking mutation');
@@ -204,19 +255,29 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
       classifier: { classify: async () => ({ output: routing(example) }) },
     }),
     semanticLanguageResolver: async () => {
-      assert.ok(example.bookingOnly, 'knowledge turns reuse the native routing language');
+      assert.ok(example.bookingOnly || example.lookup, 'knowledge turns reuse the native routing language');
       return { language: 'en', confidence: 1 };
     },
-    postProcess: async () => {}, incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
+    postProcess: async () => {}, incrementUsage: async () => ({ allowed: !example.usageLimited, count: 1, limit: 100 }),
     knowledgeSearch: forbidden, semanticKnowledgeSearch: forbidden, aiGenerate: forbidden, geminiGenerate: forbidden,
-    calendarAdapter: { getCalendarId: () => 'synthetic', getEvents: async () => [], checkSlots: async () => [],
+    calendarAdapter: { getCalendarId: () => 'synthetic', getEvents: async () => {
+      lookupReads++;
+      return example.lookup ? [appointment('own-booking', recipient, '10'), appointment('other-booking', '46700000002', '16')] : [];
+    }, checkSlots: async () => [],
       insertAppointment: forbidden, cancelAppointment: forbidden, updateAppointment: forbidden },
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as never);
 
-  for (example of channel === 'telegram' ? examples : [repairExample]) {
+  for (example of channel === 'telegram' ? examples : [repairExample, repairBudget]) {
+    const priorTimingPolicy = process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY;
+    const priorTimingTenants = process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS;
+    if (example.usageLimited) {
+      process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY = 'accuracy-first-v1';
+      process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS = String(scope.businessId);
+    }
     attached = undefined;
     const before = sends.length;
+    const readsBefore = lookupReads;
     const event = String(++eventId);
     const timestamp = Math.floor(Date.now() / 1000);
     if (channel === 'telegram') await boundary.telegramInbound({ update_id: event, message: { chat: { id: recipient },
@@ -224,6 +285,22 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     else await boundary.whatsappInbound({ id: event, from: recipient, text: { body: example.question }, type: 'text',
       timestamp: String(timestamp) }, { phone_number_id: scope.providerAccount }, config);
     assert.equal(forbiddenCalls, 0, 'neither information nor a booking start can mutate an appointment');
+    if (example.usageLimited) {
+      if (priorTimingPolicy === undefined) delete process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY;
+      else process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY = priorTimingPolicy;
+      if (priorTimingTenants === undefined) delete process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS;
+      else process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS = priorTimingTenants;
+      assert.equal(attached, undefined);
+      assert.match(sends.at(-1) ?? '', /Dagens samtalsgräns är nådd/);
+      continue;
+    }
+    if (example.lookup) {
+      assert.equal(attached, undefined);
+      assert.ok(lookupReads > readsBefore, 'authorized lookup reads the calendar');
+      assert.match(sends.at(-1) ?? '', /10:00/);
+      assert.doesNotMatch(sends.at(-1) ?? '', /16:00|vilken tjänst/i);
+      continue;
+    }
     if (example.bookingOnly) {
       assert.equal(attached, undefined);
       assert.equal(sends.length, before + 1);
@@ -251,11 +328,18 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
       assert.equal(id, scope.businessId);
       return policyQuery;
     }, abortSignal: () => policyQuery, maybeSingle: async () => ({ data: rawPolicy, error: null }) };
+    const fixtureSource = (id: string, title: string, content: string) => ({
+      id, title, content, status: 'ready' as const, type: 'text' as const, businessId: scope.businessId,
+      updatedAt: '2026-01-01T10:00:00Z', createdAt: '2026-01-01T10:00:00Z', metadata: {},
+    });
     const runner = new KnowledgeRunner(repository, async (claimed, context) => {
       const result = await executeReferenceKnowledgeTask(claimed, context, async () => true, {
         listSources: forbidden, configuredPolicyAuthority: () => true, groundedUnified: () => true,
+        ...(example.prompt ? { groundedBusinessPrompt: async () => ({
+          content: example.prompt!, revision: businessPromptRevision(example.prompt!),
+        }) } : {}),
         mixedAuthority: { requirePartition: true, generation: async () => 1, services: async () => config.services,
-          excluded: () => false, configuredPolicy: () => false, documents: async () => [],
+          excluded: () => false, configuredPolicy: () => false, documents: async () => example.documents ? [fixtureSource('fixture-doc', 'Customer guide', example.documents)] : [],
           configuredRequest: (candidate, services) => {
             const checked = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, {
               ...scope, account: scope.providerAccount, eventId: candidate.eventId,
@@ -303,7 +387,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
               output_tokens_details: { reasoning_tokens: 0 } } } };
         },
       });
-      assert.ok(result.admitted && result.result);
+      assert.ok(result.admitted && result.result, JSON.stringify({ question: example.question, engineResults, stages }));
       published = result.result.text;
       if (readsConfiguredCancellationPolicy(example.question))
         assert.ok(result.result.sources.some(pin => pin.id === `business-cancellation-configuration:${scope.businessId}`));

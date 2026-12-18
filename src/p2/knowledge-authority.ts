@@ -3,7 +3,7 @@ import { knowledgeDatabaseRead, knowledgeOperation } from './knowledge-operation
 import { knowledgeSourceRevision, SupabaseKnowledgeStorage, type KnowledgeService } from '../../knowledge';
 import { cancellationPolicySnapshot, cancellationPolicySourceId } from '../ai/configured-cancellation-evidence';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
-import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, SNAPSHOT_PIN_ID, isReservedPin, snapshotRevision } from './reference-snapshot';
+import { AUTHORITY_GENERATION_PIN_ID, BUSINESS_PROMPT_PIN_ID, businessPromptRevision, CORPUS_PIN_ID, SNAPSHOT_PIN_ID, isReservedPin, snapshotRevision } from './reference-snapshot';
 import { safeUnavailableKnowledge, type KnowledgeAuthority, type KnowledgeTask } from './knowledge-lifecycle';
 import type { KnowledgeDatabase } from './supabase-knowledge-lifecycle-repository';
 
@@ -30,6 +30,20 @@ export async function knowledgeGenerationCurrent(db: KnowledgeDatabase, business
   if (!/^[1-9][0-9]{0,15}$/u.test(revision)) return false;
   const { data, error } = await knowledgeDatabaseRead(db.rpc('odin_mixed_authority_generation_v1', { p_business: businessId }));
   return !error && String(data) === revision;
+}
+
+export async function readKnowledgeBusinessPrompt(db: KnowledgeDatabase, businessId: number, signal?: AbortSignal) {
+  const query = db.from('businesses').select('id,custom_system_prompt').eq('id', businessId);
+  const { data, error } = await knowledgeDatabaseRead((signal ? query.abortSignal(signal) : query).maybeSingle());
+  if (error || !data || Number(data.id) !== businessId) return null;
+  const prompt = String(data.custom_system_prompt ?? '');
+  return { prompt, revision: businessPromptRevision(prompt) };
+}
+
+export async function knowledgeBusinessPromptCurrent(db: KnowledgeDatabase, businessId: number,
+  sources: readonly {id: string; revision: string}[]): Promise<boolean> {
+  const pin = sources.find(source => source.id === BUSINESS_PROMPT_PIN_ID);
+  return !pin || (await readKnowledgeBusinessPrompt(db, businessId))?.revision === pin.revision;
 }
 
 export async function readKnowledgeCancellationPolicy(db: KnowledgeDatabase, businessId: number, signal?: AbortSignal) {
@@ -66,6 +80,8 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
     const corpusPin = task.result.sources.find(s => s.id === CORPUS_PIN_ID);
     const generationPin = task.result.sources.find(s => s.id === AUTHORITY_GENERATION_PIN_ID);
     if (generationPin && (typed || !corpusPin || !/^[1-9][0-9]{0,15}$/u.test(generationPin.revision))) return false;
+    const promptPin = task.result.sources.find(s => s.id === BUSINESS_PROMPT_PIN_ID);
+    if (promptPin && (!generationPin || !/^[a-f0-9]{64}$/u.test(promptPin.revision))) return false;
     const catalogId = `configured-services:${scope.businessId}`;
     const catalogPin = task.result.sources.find(s => s.id === catalogId);
     const policyId = cancellationPolicySourceId(scope.businessId);
@@ -117,6 +133,7 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
       if (current?.sourceId !== catalogPin.id || current.version !== catalogPin.revision) return false;
     }
     if (generationPin && !await knowledgeGenerationCurrent(db, scope.businessId, generationPin.revision)) return false;
+    if (promptPin && !await knowledgeBusinessPromptCurrent(db, scope.businessId, task.result.sources)) return false;
     if (policyPin && !await knowledgeCancellationCurrent(db, scope.businessId, task.result.sources)) return false;
     // Source checks follow provider I/O; do not reuse a preflight source snapshot.
     // Recheck after async evidence/provider reads. SQL then atomically rechecks

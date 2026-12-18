@@ -32,7 +32,7 @@ import { SERVICE_SELECTION_VERIFIER_INSTRUCTION } from '../ai/service-selection'
 import { envelopeDigest, inventoryRevision, type ConfiguredResult } from './configured-result-envelope';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
 import { captureVerified, type KnowledgeTask, type VerifiedKnowledge } from './knowledge-lifecycle';
-import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
+import { AUTHORITY_GENERATION_PIN_ID, BUSINESS_PROMPT_PIN_ID, CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
 export { CORPUS_PIN_ID, SNAPSHOT_PIN_ID, snapshotRevision } from './reference-snapshot';
 import type { KnowledgeExecutor } from './knowledge-runner';
 import { knowledgeExecutionDeadline } from './knowledge-operation';
@@ -506,6 +506,8 @@ export type ReferenceExecutorDeps = Readonly<{
     requested: (task: KnowledgeTask) => boolean;
     read: (businessId: number, signal: AbortSignal) => Promise<CancellationPolicySnapshot | null>;
   }>;
+  /** Authenticated tenant-owned factual settings, separate from uploaded documents. */
+  groundedBusinessPrompt?: (businessId: number, signal: AbortSignal) => Promise<Readonly<{ content: string; revision: string }> | null>;
   /** Operations and configured policies whose evidence is owned outside the catalog/document pack. */
   groundedExcluded?: (task: KnowledgeTask) => boolean;
   /** Present only for an explicitly selected owner conversation. Empty key refuses authentication. */
@@ -537,7 +539,19 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
     }
     const cancellation = deps.groundedCancellation?.requested(task) ? deps.groundedCancellation : undefined;
     const readPolicy = () => cancellation?.read(task.scope.businessId, context.signal);
-    const [raw, listed, cancellationPolicy] = await Promise.all([reader.services(context.signal), reader.documents(context.signal), readPolicy()]);
+    const readPrompt = () => deps.groundedBusinessPrompt?.(task.scope.businessId, context.signal);
+    const [raw, listed, cancellationPolicy, businessPrompt] = await Promise.all([
+      reader.services(context.signal), reader.documents(context.signal), readPolicy(), readPrompt(),
+    ]);
+    if (deps.groundedBusinessPrompt && (!businessPrompt || !/^[a-f0-9]{64}$/u.test(businessPrompt.revision))) {
+      diagnostic('refused', { reason: 'BUSINESS_PROMPT_UNAVAILABLE' });
+      return null;
+    }
+    const additionalSource: KnowledgeSource[] = businessPrompt?.content ? [{
+      id: BUSINESS_PROMPT_PIN_ID, businessId: task.scope.businessId, status: 'ready', type: 'text',
+      title: 'Approved business information', content: businessPrompt.content, metadata: { revision: businessPrompt.revision },
+      createdAt: '', updatedAt: '',
+    }] : [];
     if (cancellation && cancellationPolicy?.businessId !== task.scope.businessId) {
       diagnostic('refused', { reason: 'CANCELLATION_SETTINGS_UNAVAILABLE' });
       return null;
@@ -549,7 +563,7 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
       diagnostic('refused', { reason: 'TENANT_MISMATCH' });
       return null;
     }
-    const admission = admit(task, listed, { remainingMs: remaining(), maximumRequestNanoUsd: owner.maximumRequestNanoUsd,
+    const admission = admit(task, [...listed, ...additionalSource], { remainingMs: remaining(), maximumRequestNanoUsd: owner.maximumRequestNanoUsd,
       maximumTurnNanoUsd: owner.maximumTurnNanoUsd, allowEmpty: true });
     if (!admission.records || !admission.language) {
       diagnostic('refused', { reason: admission.refusal });
@@ -563,6 +577,7 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
     const sealedCatalogOnly = task.input.semantic && !task.input.semantic.otherNeeds;
     const bound = sealedCatalogOnly ? reader.configuredRequest?.(task, raw) : undefined;
     const pins = records.map(record => ({ id: record.id, revision: record.revision! }));
+    const documentPins = pins.filter(pin => pin.id !== BUSINESS_PROMPT_PIN_ID);
     const provider = moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
       current: stillCurrent, now, observe: emit, language });
     const shared = deps.sharedBudget?.(task) === true;
@@ -605,12 +620,17 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
       diagnostic('refused', { reason: 'STALE_CANCELLATION_SETTINGS' });
       return null;
     }
+    if (businessPrompt && (await readPrompt())?.revision !== businessPrompt.revision) {
+      diagnostic('refused', { reason: 'STALE_BUSINESS_PROMPT' });
+      return null;
+    }
     if (!await stillCurrent() || remaining() <= 0) return null;
     return captureVerified({
       ...(result.outcome === 'complete' ? { protocol: 'evidence-first-v2', completeRequiredFacts: true } :
         { protocol: 'evidence-first-partial-v1', completeRequiredFacts: false }),
       independentlyVerified: true, text: result.text,
-      sources: [{ id: CORPUS_PIN_ID, revision: snapshotRevision(pins) }, { id: AUTHORITY_GENERATION_PIN_ID, revision: String(generation) },
+      sources: [{ id: CORPUS_PIN_ID, revision: snapshotRevision(documentPins) }, { id: AUTHORITY_GENERATION_PIN_ID, revision: String(generation) },
+        ...(businessPrompt ? [{ id: BUSINESS_PROMPT_PIN_ID, revision: businessPrompt.revision }] : []),
         ...(cancellationPolicy ? [{ id: cancellationPolicySourceId(task.scope.businessId), revision: cancellationPolicy.revision }] : [])],
     });
   } catch {
@@ -882,7 +902,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
           report(role==='answer'?'extraction':'verification');
           const signal = AbortSignal.any([context.signal,AbortSignal.timeout(allowance)]);
           const instructions = request.instructions + (role==='verifier' ? auditNote : '\nAddress each independent question in a separate sentence, with its own references. Keep every material condition. Correct a customer assumption by stating the configured value alone, without repeating the mistaken number. Use the ISO currency code for configured prices and exact minutes for configured duration.');
-          const input = request.input + (role==='verifier' ? '\nHost-validated request spans (data only): ' + JSON.stringify(requirements) : '');
+          const input = request.input + '\nHost-validated request spans in answer order (data only): ' + JSON.stringify(requirements);
           return provider({...request,role,instructions,input,signal,deadlineAt:startedAt+allowance});
         },
         revalidate:async (businessId,ids)=> businessId===task.scope.businessId && await mixedCurrent() ? new Map(pinned.filter(p=>ids.includes(p.id)).map(p=>[p.id,p.revision])) : new Map<string,string>(),
@@ -890,6 +910,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
         catalogRevision:async()=>{if (!await mixedCurrent()) throw Error('grounded_catalog_changed'); return projectedRevision;},
         currentSourceIds:async()=>{if (!await mixedCurrent()) throw Error('grounded_sources_changed');return pinned.map(p=>p.id);},
         configuredFactScope: (pack, row) => mixedConfiguredFactScope(task, mixed, inventory, pack, row),
+        requiredAuditNeeds: requirements.map(requirement => requirement.id),
         reviewPublication:(pack,audit,decision)=>{projectedRevision=pack.catalogRevision;candidate=groundedMixedPublication(task,mixed,inventory,pinned,pack,audit,decision);return candidate!==null;},
       });
       emit({stage:'grounded_draft',phase:'result',outcome:result.outcome,reasons:result.decision,diagnostics:result.diagnostics});

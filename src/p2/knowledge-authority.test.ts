@@ -1,7 +1,7 @@
 import { cancellationPolicySnapshot, cancellationPolicySourceId } from '../ai/configured-cancellation-evidence';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AUTHORITY_GENERATION_PIN_ID, CORPUS_PIN_ID, snapshotRevision } from './reference-snapshot';
+import { AUTHORITY_GENERATION_PIN_ID, BUSINESS_PROMPT_PIN_ID, businessPromptRevision, CORPUS_PIN_ID, snapshotRevision } from './reference-snapshot';
 import { createKnowledgeAuthority } from './knowledge-authority';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
 import { knowledgeSourceRevision, type KnowledgeSource } from '../../knowledge';
@@ -17,6 +17,7 @@ function fixture(duringEligibility?:()=>void) {
   let current = structuredClone(source); let eligible = true;
   let catalog: { id: number; services: unknown } | null = { id: 77, services: [service] };
   let policy = { ...cancellationRow };
+  let prompt = { id: 77, custom_system_prompt: 'An assessment includes a written summary.' };
   let catalogError: Error | null = null;
   let generation = 8;
   let catalogReads = 0, documentReads = 0;
@@ -32,12 +33,13 @@ function fixture(duringEligibility?:()=>void) {
     return { data: generation, error: null };
   }, from: (table: string) => {
     assert.ok(['odin_conversations','businesses'].includes(table));
-    let policyRead = false;
+    let policyRead = false, promptRead = false;
     const query = {
       select: (columns: string) => {
         if (table === 'businesses') {
           policyRead = columns.startsWith('id,allow_cancellation,');
-          if (!policyRead) assert.equal(columns, 'id,services');
+          promptRead = columns === 'id,custom_system_prompt';
+          if (!policyRead && !promptRead) assert.equal(columns, 'id,services');
         }
         return query;
       },
@@ -47,6 +49,7 @@ function fixture(duringEligibility?:()=>void) {
       },
       maybeSingle: async () => {
         if (policyRead) return { data: policy, error: null };
+        if (promptRead) return { data: prompt, error: null };
         if (table==='businesses') {
           catalogReads++;
           return { data: catalog, error: catalogError };
@@ -58,7 +61,7 @@ function fixture(duringEligibility?:()=>void) {
   } };
   const authority = createKnowledgeAuthority(db, { list: async id => { assert.equal(id, 77); documentReads++; return [current]; } },
     { canonicalConversationKey: async () => 'canonical', eligible: async () => {duringEligibility?.();return eligible;} });
-  return { task, authority, setPolicy: (next: typeof policy) => { policy = next; }, advanceGeneration: () => { generation++; }, catalog: (entry: typeof catalog) => { catalog = entry; },
+  return { task, authority, setPrompt: (next: typeof prompt) => { prompt = next; }, setPolicy: (next: typeof policy) => { policy = next; }, advanceGeneration: () => { generation++; }, catalog: (entry: typeof catalog) => { catalog = entry; },
     failCatalog: () => { catalogError = Error('synthetic unavailable'); },
     reads: () => ({ catalogReads,documentReads }),
     change: (patch: Partial<KnowledgeSource>) => { current = { ...current, ...patch }; },
@@ -204,4 +207,23 @@ test('configured cancellation pins are tenant-bound and rechecked even when the 
   assert.equal(await f.authority(task, 'send'), false);
   const foreign = verifiedCatalog(f.task, 'Unsupported.', [...pins.slice(0, 2), { ...pins[2], id: cancellationPolicySourceId(91) }]);
   assert.equal(await f.authority(foreign, 'finalize'), false);
+});
+
+test('approved business facts require the exact tenant prompt revision through delivery', async () => {
+  const f = fixture();
+  const prompt = 'An assessment includes a written summary.';
+  const pins = [
+    { id: CORPUS_PIN_ID, revision: snapshotRevision([{ id: source.id, revision: knowledgeSourceRevision(source) }]) },
+    { id: AUTHORITY_GENERATION_PIN_ID, revision: '8' },
+    { id: BUSINESS_PROMPT_PIN_ID, revision: businessPromptRevision(prompt) },
+  ];
+  const task = verifiedCatalog(f.task, prompt, pins);
+  assert.equal(await f.authority(task, 'finalize'), true);
+  assert.equal(await f.authority(task, 'send'), true);
+  f.setPrompt({ id: 91, custom_system_prompt: prompt });
+  assert.equal(await f.authority(task, 'finalize'), false);
+  f.setPrompt({ id: 77, custom_system_prompt: 'A written summary is optional.' });
+  assert.equal(await f.authority(task, 'send'), false);
+  const unbound = verifiedCatalog(f.task, prompt, pins.filter(pin => pin.id !== AUTHORITY_GENERATION_PIN_ID));
+  assert.equal(await f.authority(unbound, 'finalize'), false);
 });

@@ -10,9 +10,9 @@
 import { createHash } from 'node:crypto';
 import { hasServiceName } from '../../ai/source-aware-service-proposal';
 import { groundedNumbers, normalizeText } from '../knowledge-reference/text-checks';
-import { configuredFactText } from './localization';
+import { calculationText, configuredFactText, COPY } from './localization';
 import { disclosesProtected } from '../knowledge-reference/secrets';
-import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, COMPOSE_SCHEMA, COMPOSE_SCHEMA_NAME, CONFIGURED_FACT_SLOT, LIMITS, MAX_OUTPUT, parseAuditDetailed, parseComposeDetailed, parseReply } from './contracts';
+import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, CALCULATION_SLOT, COMPOSE_SCHEMA, COMPOSE_SCHEMA_NAME, CONFIGURED_FACT_SLOT, LIMITS, MAX_OUTPUT, parseAuditDetailed, parseComposeDetailed, parseReply } from './contracts';
 import { buildPack } from './pack';
 import { configuredValueStated, gateSentences } from './gate';
 import { reviewAudit } from './audit';
@@ -41,6 +41,9 @@ export type GroundedOptions = Readonly<{
   catalogOnly?: boolean;
   /** A host-sealed request restricts the rows eligible for projection and supplies the exact premise scope. */
   configuredFactScope?: (pack: AuthorityPack, row: ConfiguredRow) => string | null;
+  /** Authenticated request inventory, when supplied. Missing audit rows can
+   * only be disclosed as unverified. */
+  requiredAuditNeeds?: readonly string[];
   /** Optional host publication witness: can refuse, never modify, the audited reply. */
   reviewPublication?: (pack: AuthorityPack, audit: AuditWire, decision: Decision) => boolean;
 }>;
@@ -59,7 +62,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     for (const code of codes) {
       if (code === 'INPUT_REFUSED') diagnostics.push({ stage: 'input', code });
       if (code === 'NOTHING_VERIFIED' || code === 'MISLEADING_AS_WHOLE') diagnostics.push({ stage: 'decision', code });
-      if (code === 'FINAL_GUARD' || code === 'STALE_SOURCE' || code === 'REVALIDATION_UNAVAILABLE')
+      if (code === 'FINAL_GUARD' || code === 'STALE_SOURCE' || code === 'REVALIDATION_UNAVAILABLE' || code === 'PUBLICATION_WITNESS_REFUSED')
         diagnostics.push({ stage: 'publication', code });
     }
     return Object.freeze({ outcome: 'fallback', text: null, needs: [], diagnostics,
@@ -106,10 +109,19 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     let sentences = parsed.sentences;
     let gate = check(sentences);
     const projectedRows = new Map<number, string>();
+    let renderedCalculation = false;
     if (!gate.failures.some(failure => failure.sentence === 0)) {
       const projected = sentences.map(sentence => {
         if (sentence.refs.length !== 1) return sentence;
-        const row = pack.configuredByRef.get(sentence.refs[0]);
+        const ref = sentence.refs[0];
+        if (normalizeText(sentence.text) === CALCULATION_SLOT) {
+          const calculation = gate.calculations.get(ref);
+          const text = calculation && calculationText(calculation, pack.language);
+          if (!text) return sentence;
+          renderedCalculation = true;
+          return { ...sentence, text };
+        }
+        const row = pack.configuredByRef.get(ref);
         if (!row) return sentence;
         const scope = options.configuredFactScope ? options.configuredFactScope(pack, row) : pack.question;
         if (scope === null || !options.configuredFactScope && pack.configured.some(other =>
@@ -130,7 +142,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
         projectedRows.set(sentence.index, row.ref);
         return { ...sentence, text: configuredFactText(row, pack.language) };
       });
-      if (projectedRows.size) {
+      if (projectedRows.size || renderedCalculation) {
         sentences = projected;
         gate = check(sentences);
       }
@@ -146,14 +158,23 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       stages[stages.length - 1] = { ...stages[stages.length - 1], outcome: 'malformed' };
       return none(['AUDIT_MALFORMED'], base);
     }
-    const audit = checked.value;
-    const review = reviewAudit(audit, sentences, wire.calculations, pack);
+    const review = reviewAudit(checked.value, sentences, wire.calculations, pack);
     if (review.ok === false) {
       // review.detail consists only of a fixed subtype and, where applicable, a validated A[1-9] position.
       diagnostics.push({ stage: review.code === 'AUDIT_INCONSISTENT' ? 'consistency' : 'coverage',
         code: review.code, detail: review.detail });
       return none([review.code], base);
     }
+    const required = options.requiredAuditNeeds;
+    const audited = checked.value;
+    const missingNeeds = required && audited.needs.every(need => required.includes(need.id))
+      ? required.filter(id => !audited.needs.some(need => need.id === id)) : [];
+    const audit: AuditWire = missingNeeds.length ? { ...audited,
+      needs: [...audited.needs, ...missingNeeds.map(id => ({
+        id, label: COPY[pack.language].rest, availability: 'partial' as const, verdict: 'not_addressed' as const,
+        material: [], coveredBy: [], missing: [], dependsOn: [],
+      }))],
+    } : audited;
     const verified = new Set(gate.ok);
     // A rendered row is still only a candidate. Its independent audit must
     // bind the exact configured citation to an available customer need.
@@ -182,7 +203,8 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
   const fields = { gate: chosen.gate, repaired, needs: d?.needs ?? [] };
   if (!d || d.outcome === 'fallback' || d.text === null) return empty(chosen.codes.length ? chosen.codes : ['NOTHING_VERIFIED'], fields);
 
-  if (options.reviewPublication && (!chosen.audit || !options.reviewPublication(pack, chosen.audit, d))) return empty(['NOTHING_VERIFIED'], fields);
+  if (options.reviewPublication && (!chosen.audit || !options.reviewPublication(pack, chosen.audit, d)))
+    return empty(['PUBLICATION_WITNESS_REFUSED'], fields);
 
   // Final guard on the exact text: no marker, no protected information.
   if (/[⟦⟧]/u.test(d.text) || disclosesProtected(d.text, pack.corpus.protectedTokens)) return empty(['FINAL_GUARD'], fields);

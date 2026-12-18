@@ -3,7 +3,7 @@
  * label, published only if it passes labelSafe() (no numbers, no secrets, plausible language, short); otherwise a generic phrase is used.
  * NEEDS NATIVE REVIEW for all six languages before any customer use.
  */
-import type { ConfiguredRow } from './types';
+import type { Calculation, ConfiguredRow } from './types';
 import { languagePlausible, numbersIn, normalizeText } from '../knowledge-reference/text-checks';
 import { disclosesProtected } from '../knowledge-reference/secrets';
 import type { Language } from './types';
@@ -70,4 +70,29 @@ export function configuredFactText(row: ConfiguredRow, language: Language): stri
   const name = rtl ? `\u2068${row.serviceName}\u2069` : row.serviceName;
   const amount = rtl && row.attribute === 'price' ? `\u2066${value} ${unit}\u2069` : `${value} ${unit}`;
   return `${name} — ${label}: ${amount}.`;
+}
+
+const calculationLabels: Record<Language, readonly [total: string, difference: string, remaining: string, over: string]> = {
+  en: ['Total', 'Difference', 'Budget remaining', 'Over budget'],
+  sv: ['Totalt', 'Skillnad', 'Kvar av budgeten', 'Över budget'],
+  de: ['Gesamt', 'Differenz', 'Verbleibendes Budget', 'Über dem Budget'],
+  es: ['Total', 'Diferencia', 'Presupuesto restante', 'Por encima del presupuesto'],
+  fa: ['مجموع', 'اختلاف', 'بودجه باقی‌مانده', 'بیشتر از بودجه'],
+  ar: ['المجموع', 'الفرق', 'المتبقي من الميزانية', 'فوق الميزانية'],
+};
+
+/** The gate has already recomputed the result. Direction is derived from its
+ * sign so that the reply cannot invert the meaning of a balance. */
+export function calculationText(calculation: Calculation, language: Language): string | null {
+  const { operation, result, unit } = calculation;
+  const currency = /^[A-Z]{3}$/u.test(unit);
+  if (!currency && unit !== 'min' || result < 0 && operation !== 'budget_difference') return null;
+  const [total, difference, remaining, over] = calculationLabels[language];
+  const label = operation === 'budget_difference' ? result < 0 ? over : remaining : operation === 'subtract' ? difference :
+    unit === 'min' ? configuredLabels[language][1] : total;
+  const value = new Intl.NumberFormat(language === 'ar' ? 'ar-u-nu-arab' : language, {
+    useGrouping: false, maximumSignificantDigits: 21,
+  }).format(Math.abs(result));
+  const amount = value + ' ' + (currency ? unit : configuredLabels[language][2]);
+  return `${label}: ${currency && (language === 'ar' || language === 'fa') ? '\u2066' + amount + '\u2069' : amount}.`;
 }

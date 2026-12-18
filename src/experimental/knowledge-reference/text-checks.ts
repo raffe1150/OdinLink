@@ -33,21 +33,35 @@ export const MIN_QUOTE_CHARS = 15;
 type WordTable = Readonly<Record<string, number>>;
 /** Unambiguous number words (cardinal and ordinal). Words that double as articles or "other" are excluded. */
 const NUMBER_WORDS: Readonly<Record<Language, WordTable>> = {
-  sv: { två: 2, tre: 3, fyra: 4, fem: 5, sex: 6, sju: 7, åtta: 8, nio: 9, tio: 10, elva: 11, tolv: 12, femton: 15, tjugo: 20, tjugoen: 21, trettio: 30,
+  sv: { två: 2, tre: 3, fyra: 4, fem: 5, sex: 6, sju: 7, åtta: 8, nio: 9, tio: 10, elva: 11, tolv: 12, tretton: 13, fjorton: 14, femton: 15, sexton: 16, sjutton: 17, arton: 18, nitton: 19, tjugo: 20, tjugoen: 21, trettio: 30,
     tredje: 3, fjärde: 4, femte: 5, första: 1, kvart: 15 },
-  en: { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20,
+  en: { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20,
     'twenty-one': 21, thirty: 30, first: 1, second: 2, third: 3, fourth: 4, fifth: 5, quarter: 15 },
-  de: { zwei: 2, drei: 3, vier: 4, fünf: 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, elf: 11, zwölf: 12, fünfzehn: 15, zwanzig: 20,
+  de: { zwei: 2, drei: 3, vier: 4, fünf: 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, elf: 11, zwölf: 12, dreizehn: 13, vierzehn: 14, fünfzehn: 15, sechzehn: 16, siebzehn: 17, achtzehn: 18, neunzehn: 19, zwanzig: 20,
     einundzwanzig: 21, dreißig: 30, ersten: 1, erste: 1, zweiten: 2, zweite: 2, dritten: 3, dritte: 3, viertelstunde: 15 },
-  es: { dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12, quince: 15, veinte: 20,
+  es: { dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12, trece: 13, catorce: 14, quince: 15, dieciséis: 16, diecisiete: 17, dieciocho: 18, diecinueve: 19, veinte: 20,
     veintiuno: 21, veintiún: 21, treinta: 30, primera: 1, primer: 1, primero: 1, segunda: 2, segundo: 2, tercera: 3, tercer: 3 },
-  fa: { دو: 2, سه: 3, چهار: 4, پنج: 5, شش: 6, هفت: 7, هشت: 8, ده: 10, یازده: 11, دوازده: 12, پانزده: 15, بیست: 20, سی: 30,
+  fa: { دو: 2, سه: 3, چهار: 4, پنج: 5, شش: 6, هفت: 7, هشت: 8, ده: 10, یازده: 11, دوازده: 12, سیزده: 13, چهارده: 14, پانزده: 15, شانزده: 16, هفده: 17, هجده: 18, نوزده: 19, بیست: 20, سی: 30,
     اول: 1, دوم: 2, سوم: 3, ربع: 15 },
   ar: { اثنان: 2, اثنين: 2, ثلاث: 3, ثلاثة: 3, أربع: 4, أربعة: 4, خمس: 5, خمسة: 5, ست: 6, ستة: 6, سبع: 7, سبعة: 7, ثماني: 8, ثمانية: 8,
     تسع: 9, تسعة: 9, عشر: 10, عشرة: 10, عشرين: 20, عشرون: 20, ثلاثين: 30, الأول: 1, الأولى: 1, الثاني: 2, الثانية: 2, الثالث: 3, ربع: 15 },
 };
 /** Source-side extras: words that are ambiguous in customer text but count as evidence when present in a quote. */
 const SOURCE_EXTRA: WordTable = { andra: 2, ett: 1, en: 1, one: 1, ein: 1, eine: 1, un: 1, una: 1, uno: 1, یک: 1, واحد: 1, نه: 9 }; // Persian «نه» also means "no".
+
+// Longest phrases are recognized before individual words so a translated
+// threshold such as «أربعة عشر» cannot be mistaken for 4 and 10.
+const ARABIC_COMPOUND_CARDINALS: Readonly<Record<string, number>> = {
+  'أحد عشر': 11, 'إحدى عشرة': 11, 'اثنا عشر': 12, 'اثني عشر': 12, 'اثنتا عشرة': 12, 'اثنتي عشرة': 12,
+  'ثلاثة عشر': 13, 'ثلاث عشرة': 13, 'أربعة عشر': 14, 'أربع عشرة': 14,
+  'خمسة عشر': 15, 'خمس عشرة': 15, 'ستة عشر': 16, 'ست عشرة': 16, 'سبعة عشر': 17, 'سبع عشرة': 17,
+  'ثمانية عشر': 18, 'ثماني عشرة': 18, 'تسعة عشر': 19, 'تسع عشرة': 19,
+};
+const ARABIC_COMPOUND = new RegExp(
+  `(?<![\\p{L}\\p{N}])(?:[وبل])?(${Object.keys(ARABIC_COMPOUND_CARDINALS).join('|')})(?![\\p{L}\\p{N}])`, 'gu');
+// Arabic dual is unambiguous for these time and item-count nouns. Arbitrary
+// words with a similar suffix do not confer quantitative authority.
+const ARABIC_DUAL = /(?<![\p{L}\p{N}])(?:[وبل])?(?:جلست|خدمت|دورت|حصت|وحدت|زيارت|مرت|موعد|عنصر|منتج|طلب|ساعت|دقيقت|يوم)(?:ين|ان)(?![\p{L}\p{N}])/gu;
 
 const tokens = (text: string): string[] => normalizeText(text).toLowerCase().split(/[^\p{L}\p{N}\u200C-]+/u).filter(Boolean);
 
@@ -90,7 +104,12 @@ export function groundedNumbers(text: string, language?: Language, sourceSide = 
     malformed = true;
     return ' ';
   });
-  const values = numbersIn(parsed, language && !multilingualWords ? [language] : ALL_LANGUAGES, sourceSide, true);
+  const languages = language && !multilingualWords ? [language] : ALL_LANGUAGES;
+  const normalizedWords = languages.includes('ar') ? parsed
+    .replace(/(?<=[\p{Script=Arabic}])[\u064B-\u065F\u0670]+/gu, '')
+    .replace(ARABIC_COMPOUND, (_matched, phrase: string) => ' ' + ARABIC_COMPOUND_CARDINALS[phrase] + ' ')
+    .replace(ARABIC_DUAL, ' 2 ') : parsed;
+  const values = numbersIn(normalizedWords, languages, sourceSide, true);
   // A malformed output number cannot silently disappear from the citation check.
   if (malformed && !sourceSide) values.add(Number.NaN);
   return values;

@@ -63,6 +63,13 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
     const clarify = decision('clarify', 'deny', true, [], 'model_clarification');
     return u.clarificationCandidates ? Object.freeze({ ...clarify, clarificationCandidates: u.clarificationCandidates }) : clarify;
   }
+  // A separately evidenced lookup stays read-only even when the classifier
+  // also suggests a new booking. This turn can never start that booking.
+  if (intents.has('booking_lookup') && !intents.has('reschedule') && !intents.has('cancellation') &&
+      u.confirmation === 'none' && u.evidence.some(entry => entry.intent === 'booking_lookup')) {
+    return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'existing_appointment_lookup'),
+      booking: { intent: 'booking_lookup' as const, serviceMention: null, affirmative: false } });
+  }
   if (u.primaryIntent === 'mixed') {
     if (!hasInfo || !hasBooking || !u.asksInformation) return decision('clarify', 'deny', true, [], 'mixed_incomplete');
     if (!u.mixedParts) return decision('clarify', 'deny', true, [], 'mixed_without_parts');

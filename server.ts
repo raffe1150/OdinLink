@@ -54,7 +54,7 @@ import { captureVerified, type KnowledgeInput, type KnowledgeTask, type Verified
 import { correctnessTask } from './src/p2/correctness-first';
 import { REFERENCE_ADMISSION, executeReferenceKnowledgeTask, referenceEngineConfig, referenceSharedBudgetSelected, referenceWaitingSelected, referenceEngineSelected, type ReferenceExecutorDeps } from './src/p2/reference-knowledge-executor';
 import OpenAIClient from 'openai';
-import { readKnowledgeCancellationPolicy } from './src/p2/knowledge-authority';
+import { readKnowledgeBusinessPrompt, readKnowledgeCancellationPolicy } from './src/p2/knowledge-authority';
 import { brainV2ProductionWiring, CONVERSATION_TRANSPORT_TIMEOUT_MS } from './src/ai/brain-v2-production-wiring';
 import { assessGeneralReply, generalConversationBody, GENERAL_CLARIFICATION, supportedLanguage, SUPPORTED_LANGUAGES, type ConversationContextSource,
   type ConversationTurnText } from './src/ai/understanding/conversation/managed-general';
@@ -5487,6 +5487,13 @@ function formatDailyLimitMessage(language: string = 'en'): string {
   return 'Today’s chat limit has been reached 😊 Please message us again tomorrow and we’ll continue helping you.';
 }
 
+function dailyUsageLimitReply(language: string): string {
+  const reply = formatDailyLimitMessage(language);
+  const state = knowledgeTurnScope.getStore();
+  if (state) state.fixedKnowledgeReplyText = reply;
+  return reply;
+}
+
 async function checkAndIncrementDailyUsage(params: { businessId?: string | number | null; platform: string; userId: string; language?: string; limit?: number; }) {
   if (priority1hTestDependencies?.incrementUsage) return priority1hTestDependencies.incrementUsage(params);
   const limit = Number(params.limit || DAILY_CUSTOMER_MESSAGE_LIMIT || 15);
@@ -5610,7 +5617,7 @@ const businessInformationTurns: Record<string, BusinessInformationTurn> = {};
 // Opt-in shared rollout. No per-channel overrides; no persistent answer/unit cache.
 type NativeKnowledgeEvent = {eventId:string;account:string;recipient:string;order:NativeKnowledgeOrder|null};
 type KnowledgeTurnState = { /** Authenticated inbound event of a durable task (canonical per-message spend identity). */
-  spendIdentity?: { channel: string; account: string; eventId: string; acceptedAt?: number | null }; readonly modelProfile?: KnowledgeModelProfile; readonly extractionProtocol?: KnowledgeExtractionProtocol; readonly verificationProtocol?: KnowledgeVerificationProtocol; nativeEvent?: NativeKnowledgeEvent; nativeAsync?: {runtime:NativeKnowledgeRuntime|null;admission:NativeKnowledgeAdmission|null;failed:boolean}; durableCheckpoint?: (stage: 'extraction') => Promise<void>; durableProgress?: Parameters<KnowledgeExecutor>[1]['progress']; durableCurrent?: () => Promise<boolean>; mixedRequest?: boolean; requiresReferenceResolution?: boolean; unresolvedReference?: boolean; referenceClarificationText?: string; migrated?: boolean; budget?: InformationBudget; facets?: Facet[]; oversized?: boolean; evidence?: Evidence[];
+  spendIdentity?: { channel: string; account: string; eventId: string; acceptedAt?: number | null }; readonly modelProfile?: KnowledgeModelProfile; readonly extractionProtocol?: KnowledgeExtractionProtocol; readonly verificationProtocol?: KnowledgeVerificationProtocol; nativeEvent?: NativeKnowledgeEvent; nativeAsync?: {runtime:NativeKnowledgeRuntime|null;admission:NativeKnowledgeAdmission|null;failed:boolean}; durableCheckpoint?: (stage: 'extraction') => Promise<void>; durableProgress?: Parameters<KnowledgeExecutor>[1]['progress']; durableCurrent?: () => Promise<boolean>; mixedRequest?: boolean; requiresReferenceResolution?: boolean; unresolvedReference?: boolean; fixedKnowledgeReplyText?: string; migrated?: boolean; budget?: InformationBudget; facets?: Facet[]; oversized?: boolean; evidence?: Evidence[];
   ownsDurableLease?: () => Promise<boolean>;
   /** Durable execution only: the configured-service request bound from this task's validated semantic contract (exact question text). */
   configuredRequest?: Readonly<{ question: string; request: BoundConfiguredRequest }>;
@@ -6356,6 +6363,15 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           listSources:businessId=>knowledgeService.list(businessId),
           configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
           groundedUnified:groundedOwnerSelected,
+          groundedBusinessPrompt: async (id, signal) => {
+            const snapshot = await readKnowledgeBusinessPrompt(supabase!, id, signal);
+            if (!snapshot) return null;
+            const facts = extractBusinessFactualPromptEvidence(snapshot.prompt);
+            const buffer = resolveBusinessBookingBufferMinutes({ systemPrompt: snapshot.prompt });
+            return { revision: snapshot.revision, content: [facts, buffer > 0
+              ? `Configured scheduling buffer between appointments: ${buffer} minutes. This is separate from service duration.`
+              : ''].filter(Boolean).join('\n\n') };
+          },
           groundedCancellation: {
             requested: t => [t.input.question, t.input.interpretation || ''].some(readsConfiguredCancellationPolicy),
             read: (id, signal) => readKnowledgeCancellationPolicy(supabase!, id, signal),
@@ -7623,9 +7639,9 @@ async function securePublicationReply(reply: string, language?: string): Promise
   const publicationTiming=()=>({startedAtMs:publicationStartedAt,startingBudgetMs:publicationStartingBudgetMs,durationMs:Date.now()-publicationStartedAt});
   const scopedTiming = nativeKnowledgeTiming();
   if (scopedTiming?.deliveryAttempted || scopedTiming && scopedTiming.remaining() <= scopedTiming.policy.cleanupMs) return null;
-  // The local clarification carries no factual claim. Only the exact text
-  // issued by the native clarification branch can use this delivery path.
-  if (!scopedTiming?.failure && state?.referenceClarificationText === reply)
+  // Only the exact local clarification or daily limit notice can use this
+  // path. The current request still owns the delivery.
+  if (!scopedTiming?.failure && state?.fixedKnowledgeReplyText === reply)
     return requestSecurity.current() ? reply : null;
   if (scopedTiming && (scopedTiming.failure || !requestSecurity.evidence))
     return knowledgeUnavailableReply(language || capturedSupportLanguage(requestSecurity.evidence?.support));
@@ -16947,6 +16963,9 @@ function selectUniqueOwnedOfferedSlotByTime(time: string, pending: any): OwnedOf
 function isExistingAppointmentLookupIntent(text?: string): boolean {
   const raw = String(text || "").trim().toLowerCase();
   if (!raw) return false;
+  const route = semanticRouteScope.getStore();
+  if (route?.text === normalizeConversationText(String(text ?? '')) &&
+      route.decision?.lane === 'booking' && route.decision.booking?.intent === 'booking_lookup') return true;
   if (isDirectAppointmentLookupPhrase(raw)) return true;
   // A first-person statement supplies context; only a direct existence question
   // or an explicit lookup predicate authorizes reading the appointment record.
@@ -16957,7 +16976,7 @@ function isExistingAppointmentLookupIntent(text?: string): boolean {
     // occur in policy questions ("do I need to cancel my appointment?").
     /\b(do i (?:already )?have|did i (?:already )?(?:book|reserve|schedule)|have i (?:already )?(?:booked|reserved|scheduled|got)|can you check|check if i).*(appointment|booking|booked)\b/i,
     /\b(when is|what time is).*(appointment|booking)\b/i,
-    /\b(har jag|kan du kolla|kan du kontrollera).*(tid|bokning|bokat)\b/i,
+    /\b(har jag|kan (?:du|ni) (?:kolla|kontrollera)).*\b(?:tid(?:er|en)?|bokning(?:ar(?:na)?|en)?|bokat)\b/iu,
     /\b(har jag en tid|har jag bokat|när är min tid|när är min bokning)\b/i,
     /\b(aya|آیا|میشه|می‌شود|میتونی|می‌تونی|mitoni|mishe).*(vaght|وقت|رزرو|booking|boka).*(daram|دارم|kardam|کردم|ya na|یا نه)\b/i,
     /\b(nemidonam|نمی.?دونم|motmaen nistam|مطمئن نیستم).*(vaght|وقت|رزرو|booking|boka)\b/i,
@@ -20440,7 +20459,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     const repeated = Boolean(clarification);
     const reply = referenceClarificationReply(language, repeated, text);
     const state = knowledgeTurnScope.getStore();
-    if (state) state.referenceClarificationText = reply;
+    if (state) state.fixedKnowledgeReplyText = reply;
     nonMutatingSupportTurns[sessionId] = Date.now();
     if (await send(reply) !== false) {
       businessInformationTurns[sessionId] = { savedAt: Date.now(), businessConfig, language,
@@ -20782,6 +20801,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       structuredProviderInput = null;
     }
   }
+  const directAppointmentLookup = isExistingAppointmentLookupIntent(text);
   let normalizedRequest = understandBookingTurn({
     businessId: getBusinessIdFromConfig(businessConfig) || "unscoped", channel: platformName,
     conversationKey: sessionId, inputMode, text,
@@ -20791,7 +20811,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   // An affirmative current-turn booking request may enter the booking flow when the legacy classifier missed it.
   // Existing booking-family intents, authority checks and confirmation requirements still own the operation.
   const semanticBookingIntent = semanticBookingRequest(text);
-  if ((semanticBookingIntent?.intent === "new_booking" || legacyFreshBookingAuthorized) &&
+  if (directAppointmentLookup && !isRescheduleIntent(text) && !isCancellationIntent(text)) {
+    normalizedRequest = { ...normalizedRequest, intent: "booking_lookup" };
+  } else if ((semanticBookingIntent?.intent === "new_booking" || legacyFreshBookingAuthorized) &&
     ["general_question", "unknown", "clarification"].includes(normalizedRequest.intent)) {
     normalizedRequest = { ...normalizedRequest, intent: "new_booking" };
   }
@@ -21577,6 +21599,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   const entryExplicitNewBookingRequest =
     deterministicTransition?.reason !== "slot_confirmation_accepted" &&
     !continuesOwnedBooking &&
+    !directAppointmentLookup &&
     !isRescheduleIntent(text) && !isCancellationIntent(text) &&
     (
       !authoritativeSelectedSlot ||
@@ -23891,9 +23914,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       recoveredServiceForNewBooking =
         recoveryContextBeforeIntent.requestedService;
     }
-    const explicitNewBookingRequested =
-      entryExplicitNewBookingRequest ||
-      forcedNewBookingFromRecovery;
+    const explicitNewBookingRequested = !directAppointmentLookup &&
+      (entryExplicitNewBookingRequest || forcedNewBookingFromRecovery);
     const serviceDurationRequested = isServiceDurationQuestion(text);
 
     // Service information is not an appointment lookup. This must run before lookup,
@@ -24091,8 +24113,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       Boolean(lookupContextForIntent?.historyWindowLimited && isOlderAppointmentHistoryConfirmation(text)) ||
       extractExplicitAppointmentLookupDates(text).length > 0
     );
-    const appointmentLookupRequested = !explicitNewBookingRequested &&
-      (isExistingAppointmentLookupIntent(text) || appointmentLookupFollowUpRequested);
+    const appointmentLookupRequested = !isRescheduleIntent(text) && !isCancellationIntent(text) &&
+      (directAppointmentLookup || !explicitNewBookingRequested && appointmentLookupFollowUpRequested);
     if (appointmentLookupRequested) lockConversationFlowLanguage(sessionId, language, "appointment");
     if (pending && appointmentLookupRequested) {
       console.log("[UnifiedBooking]", { event: "lookup_cleared_pending_booking", platform: platformName, sessionKey: safeLogFingerprint(sessionId) });
@@ -24117,7 +24139,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
 
     // A direct lookup question must interrupt an unfinished reschedule flow.
     // Example: customer first asks to reschedule, then asks "when is my appointment?".
-    if (appointmentLookupRequested && isExistingAppointmentLookupIntent(text)) {
+    if (appointmentLookupRequested && directAppointmentLookup) {
       clearRescheduleContext(sessionId);
       clearCancellationContext(sessionId);
     }
@@ -28601,7 +28623,7 @@ async function processTelegramUpdateClaimedInternal(
       language: inboundUsageLanguage
     });
     if (!inboundUsage.allowed) {
-      const limitText = formatDailyLimitMessage(inboundUsageLanguage);
+      const limitText = dailyUsageLimitReply(inboundUsageLanguage);
       await sendTelegramPreferredReply({
         sessionId: telegramSessionId,
         chatId: chatId.toString(),
@@ -32532,7 +32554,7 @@ async function processWhatsAppMessageClaimedInternal(
       language: userLanguage
     });
     if (!usage.allowed) {
-      const limitText = formatDailyLimitMessage(userLanguage);
+      const limitText = dailyUsageLimitReply(userLanguage);
       await sendWhatsAppConversationReply(limitText, "daily_usage_limit");
       appendLocalHistory(chatId, textMessage, limitText);
       await postProcessMessage(from, platform, textMessage, limitText, businessConfig?.telegramToken, businessConfig?.apiKey, getBusinessIdFromConfig(businessConfig));
@@ -34034,7 +34056,7 @@ async function processMessengerUpdateClaimedInternal(
     language: userLanguage
   });
   if (!inboundUsage.allowed) {
-    const limitText = formatDailyLimitMessage(userLanguage);
+    const limitText = dailyUsageLimitReply(userLanguage);
     await sendMessengerConversationReply(limitText, "daily_usage_limit");
     appendLocalHistory(chatId, textMessage || '[voice]', limitText);
     return;
@@ -34798,7 +34820,7 @@ async function processInstagramUpdateClaimedInternal(
     language: userLanguage
   });
   if (!inboundUsage.allowed) {
-    const limitText = formatDailyLimitMessage(userLanguage);
+    const limitText = dailyUsageLimitReply(userLanguage);
     await sendInstagramConversationReply(limitText, "daily_usage_limit");
     appendLocalHistory(chatId, textMessage || '[voice]', limitText);
     return;

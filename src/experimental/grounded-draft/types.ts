@@ -111,7 +111,7 @@ export type GateCode =
 export type DecisionCode =
   | 'INPUT_REFUSED' | 'COMPOSE_FAILED' | 'COMPOSE_TRUNCATED' | 'COMPOSE_MALFORMED' | 'NO_SENTENCES'
   | 'AUDIT_FAILED' | 'AUDIT_TRUNCATED' | 'AUDIT_MALFORMED' | 'AUDIT_COVERAGE_INCOMPLETE' | 'AUDIT_INCONSISTENT'
-  | 'MISLEADING_AS_WHOLE' | 'NOTHING_VERIFIED' | 'FINAL_GUARD' | 'STALE_SOURCE' | 'REVALIDATION_UNAVAILABLE';
+  | 'MISLEADING_AS_WHOLE' | 'PUBLICATION_WITNESS_REFUSED' | 'NOTHING_VERIFIED' | 'FINAL_GUARD' | 'STALE_SOURCE' | 'REVALIDATION_UNAVAILABLE';
 export type NeedResolution = Readonly<{ id: string; label: string; resolution: 'published' | 'absent_disclosed' | 'clarified' |
   'withheld_unverified' | 'withheld_conflict' | 'withheld_dependency' | 'absent_fixed_notice' }>;
 export type StageTrace = Readonly<{ role: StageRole; requestBytes: number; maxOutputTokens: number; outcome: 'ok' | 'truncated' | 'error' | 'malformed';
