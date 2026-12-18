@@ -3,7 +3,7 @@ import test from 'node:test';
 import { incidentConfig, incidentFlags } from '../../../../tests/helpers/p0-incident-knowledge';
 import { FakeKnowledgeDatabase, FakeKnowledgeLifecycle } from '../../../../tests/helpers/fake-knowledge-lifecycle';
 import { configureDurablePublicationScope } from '../../../p2/durable-publication-scope';
-import { safeUnavailableKnowledge, type KnowledgeInput, type KnowledgeScope, type VerifiedKnowledge } from '../../../p2/knowledge-lifecycle';
+import { safeUnavailableKnowledge, type KnowledgeAuthority, type KnowledgeInput, type KnowledgeScope, type VerifiedKnowledge } from '../../../p2/knowledge-lifecycle';
 import { envelopeDigest, readStoredKnowledgeResult } from '../../../p2/configured-result-envelope';
 import { groundedNumbers } from '../../../experimental/knowledge-reference/text-checks';
 import { KnowledgeRunner, deliverKnowledge } from '../../../p2/knowledge-runner';
@@ -47,7 +47,7 @@ type Case = {
   adaptive?: 'telegram' | 'whatsapp' | 'mismatch'; label: string; detail?: string; wire?: unknown; question?: string; language?: string; count?: number; expected?: string;
   channel?: 'whatsapp';
   correction?: { projectedForAudit?: string[]; service: typeof defaultService; reply: string; expected: string[]; rejected: string[]; document?: string;
-    auditRejects?: number };
+    auditRejects?: number; changeBeforeDelivery?: boolean };
   worker?: 'PARTITION_MISSING' | 'INACTIVE_SCOPE' | 'AUTHORITY_SNAPSHOT_FAILED' | 'CONFIGURED_POLICY_REFUSED' | 'ADMITTED';
 };
 const greeted = { ...price, quote: 'hi,' + price.quote };
@@ -175,6 +175,17 @@ cases.push(
     reply: 'Studio Edit cuesta 418,75 EUR en lugar de 380 EUR. ⟦N1|S1⟧ Studio Edit dura 63 minutos en lugar de 32 minutos. ⟦N2|S2⟧ No puedo confirmar la entrada. ⟦N3|⟧',
     expected: ['418,75 EUR', '63 min'], rejected: ['380', '32'],
   }),
+  correctionCase('ar source-bound slots in the indexed worker', 'ar', arabicCorrection, {
+    service: audioSession,
+    reply: '[[fact]] ⟦N1|S1⟧ [[fact]] ⟦N2|S2⟧ لا أستطيع تأكيد المدخل المناسب. ⟦N3|⟧',
+    projectedForAudit: ['٧٢٥٫٥ AED', '٤٥ دقيقة'],
+    expected: ['٧٢٥٫٥ AED', '٤٥ دقيقة'], rejected: ['٥٩٠', '٢٥'],
+  }),
+  correctionCase('ar catalog generation changes after finalize', 'ar', arabicCorrection, {
+    service: audioSession,
+    reply: '[[fact]] ⟦N1|S1⟧ [[fact]] ⟦N2|S2⟧ لا أستطيع تأكيد المدخل المناسب. ⟦N3|⟧',
+    expected: ['٧٢٥٫٥ AED', '٤٥ دقيقة'], rejected: ['٥٩٠', '٢٥'], changeBeforeDelivery: true,
+  }),
   correctionCase('ar retains an already grounded price sentence', 'ar', arabicCorrection, {
     service: audioSession, reply: arCorrectionReply.replace(' وليس ٥٩٠ AED', ''),
     expected: ['سعر Audio Session هو ٧٢٥٫٥٠ AED.', '٤٥ دقيقة'], rejected: ['٥٩٠', '٢٥'],
@@ -240,15 +251,19 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
   const commands: string[] = [];
   let reserved = 0;
   const mockDb = new FakeKnowledgeDatabase();
-  const repo = new FakeKnowledgeLifecycle(mockDb, Date.now, async () => true, sample.correction ? {
+  let generation = 1;
+  const authorize: KnowledgeAuthority = async candidate =>
+    candidate.result?.protocol !== 'configured-evidence-v1' || candidate.result.inventory.generation === generation;
+  const repo = new FakeKnowledgeLifecycle(mockDb, Date.now, authorize, sample.correction ? {
     // The test repository's legacy type predates typed mixed results. Use the production storage codec and digest.
     capture: result => readStoredKnowledgeResult(result) as VerifiedKnowledge,
-    digest: envelopeDigest, canWithdraw: () => false, commitCurrent: () => true,
+    digest: envelopeDigest, canWithdraw: () => sample.correction?.changeBeforeDelivery === true, commitCurrent: () => true,
   } : undefined);
   let attached: Awaited<ReturnType<typeof repo.accept>> | undefined;
   let prepared: KnowledgeInput | undefined;
   let generationReads = 0, answerReservations = 0;
   const modelCalls: string[] = [];
+  let auditedReply = '';
   const question = sample.question ?? english;
   const language = sample.language ?? 'en';
   const eventId = String(++serial);
@@ -408,9 +423,7 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
         modelCalls.push(compose ? 'compose' : 'audit');
         if (!compose) {
           assert.match(body.input, /Host-validated request spans/);
-          const auditedReply = body.input.split('Reply sentences to audit')[1]?.split('Calculations:')[0] ?? '';
-          for (const text of sample.correction!.projectedForAudit ?? [])
-            assert.ok(auditedReply.includes(text), text);
+          auditedReply = body.input.split('Reply sentences to audit')[1]?.split('Calculations:')[0] ?? '';
         }
         const auditRejects = sample.correction!.auditRejects;
         const diagnosticLabels = ['price', 'duration', 'entrance'];
@@ -434,7 +447,7 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
       diagnostic: event => diagnostics.push(event),
       ...(inactive ? {} : { mixedAuthority: { requirePartition: true, generation: async () => {
         generationReads++;
-        return workerOutcome === 'AUTHORITY_SNAPSHOT_FAILED' ? null : 1;
+        return workerOutcome === 'AUTHORITY_SNAPSHOT_FAILED' ? null : generation;
       }, services: async () => [service], ...(sample.correction ? { documents: async () => [source] } : {}), excluded: () => false, configuredPolicy: () => false,
       configuredRequest: (candidate, catalog) => {
         if (workerOutcome === 'CONFIGURED_POLICY_REFUSED') return null;
@@ -458,10 +471,24 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
     const result = persisted?.result && readStoredKnowledgeResult(persisted.result);
     assert.equal(result?.protocol, 'configured-evidence-v1',
       JSON.stringify(diagnostics.find(event => event.stage === 'grounded_draft' && event.phase === 'result')));
+    for (const text of sample.correction.projectedForAudit ?? [])
+      assert.ok(auditedReply.includes(text), text);
     for (const known of sample.correction.expected) assert.ok(result.text.includes(known), known);
     const shown = groundedNumbers(result.text);
     for (const rejected of sample.correction.rejected)
       for (const number of groundedNumbers(rejected)) assert.ok(!shown.has(number), rejected);
+    if (sample.correction.changeBeforeDelivery) {
+      assert.ok(delivery);
+      generation++;
+      const sent: string[] = [];
+      const delivered = await deliverKnowledge(repo, {
+        authorize, resolve: async () => ({ recipient, channel: scope.channel, providerAccount: scope.providerAccount }),
+        eligible: async () => true,
+        send: async (_target, text) => { sent.push(text); return { kind: 'API_ACCEPTED', providerMessageId: 'offline-ack' }; },
+      }, scope, task.id, delivery.id, 'offline-delivery');
+      assert.equal(delivered?.outcome.kind, 'API_ACCEPTED');
+      assert.deepEqual(sent, [safeUnavailableKnowledge(language).text]);
+    }
     return;
   }
   assert.equal(answerReservations, workerOutcome === 'ADMITTED' ? 1 : 0);

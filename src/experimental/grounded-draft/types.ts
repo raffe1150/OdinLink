@@ -8,7 +8,7 @@ export type CatalogService = Readonly<{ id?: string; name: string; active?: bool
   durationMinutes?: number; duration_minutes?: number; duration?: number }>;
 
 /** One authoritative configured fact, as a typed row with a software-owned reference (S1, S2, …). */
-export type ConfiguredRow = Readonly<{ ref: string; serviceName: string; attribute: 'price' | 'duration'; value: number;
+export type ConfiguredRow = Readonly<{ ref: string; serviceName: string; serviceId?: string; attribute: 'price' | 'duration'; value: number;
   /** ISO currency code for price, 'min' for duration. */
   unit: string }>;
 
@@ -106,7 +106,7 @@ export const OUTCOMES = ['complete', 'complete_relative_to_sources', 'partial', 
 export type Outcome = typeof OUTCOMES[number];
 export type GateCode =
   | 'MARKER_INVALID' | 'UNMARKED_TEXT' | 'TOO_MANY_SENTENCES' | 'SENTENCE_TOO_LONG' | 'REF_UNKNOWN' | 'NEED_UNKNOWN'
-  | 'UNCITED_NUMBER' | 'CONFIGURED_VALUE_NOT_STATED' | 'CONFIGURED_AUTHORITY_CONFLICT' | 'SOCIAL_HAS_CONTENT' | 'LIMITATION_HAS_NUMBER'
+  | 'UNCITED_NUMBER' | 'UNBOUND_CONFIGURED_FACT' | 'CONFIGURED_VALUE_NOT_STATED' | 'CONFIGURED_AUTHORITY_CONFLICT' | 'SOCIAL_HAS_CONTENT' | 'LIMITATION_HAS_NUMBER'
   | 'CALC_INVALID' | 'CALC_NOT_STATED' | 'LANGUAGE_IMPLAUSIBLE' | 'SECRET';
 export type DecisionCode =
   | 'INPUT_REFUSED' | 'COMPOSE_FAILED' | 'COMPOSE_TRUNCATED' | 'COMPOSE_MALFORMED' | 'NO_SENTENCES'

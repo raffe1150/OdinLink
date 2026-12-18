@@ -19,12 +19,13 @@ export function configuredRows(services: readonly CatalogService[]): ConfiguredR
   const rows: ConfiguredRow[] = [];
   for (const s of services) {
     if (!s || typeof s.name !== 'string' || !s.name.trim() || s.active === false) continue;
+    const identity = { serviceName: s.name.trim(), ...(typeof s.id === 'string' && s.id ? { serviceId: s.id } : {}) };
     if (Number.isFinite(s.price) && s.price! >= 0 && typeof s.currency === 'string' && /^[A-Za-z]{3}$/u.test(s.currency))
-      rows.push({ ref: `S${rows.length + 1}`, serviceName: s.name.trim(), attribute: 'price', value: s.price!, unit: s.currency.toUpperCase() });
+      rows.push({ ref: `S${rows.length + 1}`, ...identity, attribute: 'price', value: s.price!, unit: s.currency.toUpperCase() });
     const durations = [s.durationMinutes, s.duration_minutes, s.duration].filter(v => v != null);
     // Conflicting duration fields on one row are not authoritative (the production mixed authority refuses them too).
     if (durations.length && new Set(durations).size === 1 && Number.isFinite(durations[0]) && durations[0]! > 0)
-      rows.push({ ref: `S${rows.length + 1}`, serviceName: s.name.trim(), attribute: 'duration', value: durations[0]!, unit: 'min' });
+      rows.push({ ref: `S${rows.length + 1}`, ...identity, attribute: 'duration', value: durations[0]!, unit: 'min' });
   }
   return rows.map(r => Object.freeze(r));
 }

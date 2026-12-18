@@ -164,6 +164,7 @@ export function parseAudit(text: string): AuditWire | undefined {
 
 // ---------------------------------------------------------------- reply markers
 /** Every sentence ends with ⟦needs|refs⟧ (for example ⟦N1|E3,S2⟧, ⟦N2|⟧) or ⟦-⟧ for a social sentence. */
+export const CONFIGURED_FACT_SLOT = '[[fact]]';
 export const MARKER = /⟦([^⟧]*)⟧/gu;
 const MARKER_BODY = /^(?:-|N[1-9](?:,N[1-9])*\|(?:(?:[ESP][1-9]\d{0,3}|C[1-9])(?:,(?:[ESP][1-9]\d{0,3}|C[1-9]))*)?)$/u;
 

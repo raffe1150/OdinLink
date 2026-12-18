@@ -8,14 +8,17 @@
  *        → final guard → revalidate sources and catalog → result
  */
 import { createHash } from 'node:crypto';
+import { hasServiceName } from '../../ai/source-aware-service-proposal';
+import { groundedNumbers, normalizeText } from '../knowledge-reference/text-checks';
+import { configuredFactText } from './localization';
 import { disclosesProtected } from '../knowledge-reference/secrets';
-import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, COMPOSE_SCHEMA, COMPOSE_SCHEMA_NAME, LIMITS, MAX_OUTPUT, parseAuditDetailed, parseComposeDetailed, parseReply } from './contracts';
+import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, COMPOSE_SCHEMA, COMPOSE_SCHEMA_NAME, CONFIGURED_FACT_SLOT, LIMITS, MAX_OUTPUT, parseAuditDetailed, parseComposeDetailed, parseReply } from './contracts';
 import { buildPack } from './pack';
-import { gateSentences } from './gate';
+import { configuredValueStated, gateSentences } from './gate';
 import { reviewAudit } from './audit';
 import { decide, type Decision } from './decide';
 import { AUDIT_INSTRUCTIONS, COMPOSE_INSTRUCTIONS, REPAIR_INSTRUCTIONS, auditInput, composeInput, repairInput } from './prompts';
-import type { AuthorityPack, DecisionCode, Diagnostic, GroundedInput, GroundedProvider, GroundedResult, RevalidateSources, StageRequest,
+import type { AuthorityPack, ConfiguredRow, DecisionCode, Diagnostic, GroundedInput, GroundedProvider, GroundedResult, RevalidateSources, StageRequest,
   StageTrace, Sentence, Calculation, AuditWire } from './types';
 import type { GateFailure } from './gate';
 
@@ -36,8 +39,8 @@ export type GroundedOptions = Readonly<{
   repair?: boolean;
   /** Catalog-only host adapter: no documentary claims or absence are publishable by its witness. */
   catalogOnly?: boolean;
-  /** Optional host projection of a rejected numeric correction. The replacement is gated and audited before publication. */
-  configuredCorrection?: (pack: AuthorityPack, sentence: Sentence, uncitedNumbers: readonly number[]) => string | null;
+  /** A host-sealed request restricts the rows eligible for projection and supplies the exact premise scope. */
+  configuredFactScope?: (pack: AuthorityPack, row: ConfiguredRow) => string | null;
   /** Optional host publication witness: can refuse, never modify, the audited reply. */
   reviewPublication?: (pack: AuthorityPack, audit: AuditWire, decision: Decision) => boolean;
 }>;
@@ -102,17 +105,32 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     const check = (sentences: readonly Sentence[]) => gateSentences(sentences, wire, pack, parsed.trailing, parsed.invalidMarkers);
     let sentences = parsed.sentences;
     let gate = check(sentences);
-    const correction = options.configuredCorrection;
-    if (correction && gate.failures.length && !gate.failures.some(failure => failure.sentence === 0)) {
+    const projectedRows = new Map<number, string>();
+    if (!gate.failures.some(failure => failure.sentence === 0)) {
       const projected = sentences.map(sentence => {
+        if (sentence.refs.length !== 1) return sentence;
+        const row = pack.configuredByRef.get(sentence.refs[0]);
+        if (!row) return sentence;
+        const scope = options.configuredFactScope ? options.configuredFactScope(pack, row) : pack.question;
+        if (scope === null || !options.configuredFactScope && pack.configured.some(other =>
+          other.ref !== row.ref && other.attribute === row.attribute &&
+          normalizeText(other.serviceName).toLowerCase() === normalizeText(row.serviceName).toLowerCase())) return sentence;
+        const slot = normalizeText(sentence.text) === CONFIGURED_FACT_SLOT;
         const failures = gate.failures.filter(failure => failure.sentence === sentence.index);
-        if (!failures.length || failures.some(failure => failure.code !== 'UNCITED_NUMBER')) return sentence;
-        const uncited = failures.map(failure => Number(failure.detail?.slice('number:'.length)));
-        if (!uncited.every(Number.isFinite)) return sentence;
-        const text = correction(pack, sentence, uncited);
-        return text ? { ...sentence, text } : sentence;
+        if (!slot) {
+          if (!failures.length || failures.some(failure => failure.code !== 'UNCITED_NUMBER') ||
+              !configuredValueStated(sentence.text, pack, row, true) ||
+              !options.configuredFactScope && !hasServiceName(sentence.text, row.serviceName)) return sentence;
+          const customerNumbers = groundedNumbers(scope, pack.language);
+          if (!failures.every(failure => {
+            const number = Number(failure.detail?.slice('number:'.length));
+            return Number.isFinite(number) && customerNumbers.has(number);
+          })) return sentence;
+        }
+        projectedRows.set(sentence.index, row.ref);
+        return { ...sentence, text: configuredFactText(row, pack.language) };
       });
-      if (projected.some((sentence, i) => sentence !== sentences[i])) {
+      if (projectedRows.size) {
         sentences = projected;
         gate = check(sentences);
       }
@@ -136,7 +154,14 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
         code: review.code, detail: review.detail });
       return none([review.code], base);
     }
-    const decision = decide(sentences, gate.ok, audit, [...wire.calculations], pack);
+    const verified = new Set(gate.ok);
+    // A rendered row is still only a candidate. Its independent audit must
+    // bind the exact configured citation to an available customer need.
+    for (const [index, ref] of projectedRows) {
+      if (!audit.needs.some(need => need.availability === 'available' && need.verdict === 'complete' &&
+        need.coveredBy.includes(index) && need.material.includes(ref))) verified.delete(index);
+    }
+    const decision = decide(sentences, verified, audit, [...wire.calculations], pack);
     const codes: DecisionCode[] = decision.misleading ? ['MISLEADING_AS_WHOLE'] : decision.outcome === 'fallback' ? ['NOTHING_VERIFIED'] : [];
     return { decision, audit, codes, ...base, calculations: wire.calculations.filter(c => !gate.failures.some(f => f.code === 'CALC_INVALID' && f.detail === c.id)),
       problems: audit.problems, missing: audit.needs.flatMap(n => n.missing) };

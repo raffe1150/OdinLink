@@ -15,7 +15,7 @@
  */
 import { groundedNumbers, languagePlausible, normalizeText } from '../knowledge-reference/text-checks';
 import { disclosesProtected } from '../knowledge-reference/secrets';
-import { LIMITS } from './contracts';
+import { CONFIGURED_FACT_SLOT, LIMITS } from './contracts';
 import type { AuthorityPack, Calculation, ComposeWire, GateCode, Sentence } from './types';
 
 export type GateFailure = Readonly<{ sentence: number; code: GateCode; detail?: string }>;
@@ -127,6 +127,7 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
   const needIds = new Set(compose.needs.map(n => n.id));
 
   for (const x of sentences) {
+    if (normalizeText(x.text).includes(CONFIGURED_FACT_SLOT)) fail(x.index, 'UNBOUND_CONFIGURED_FACT');
     if (x.text.length > LIMITS.sentenceChars) fail(x.index, 'SENTENCE_TOO_LONG');
     if (disclosesProtected(x.text, pack.corpus.protectedTokens)) fail(x.index, 'SECRET');
     const languageText = withoutServiceLabels(x.text, pack);

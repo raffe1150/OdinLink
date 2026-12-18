@@ -60,11 +60,14 @@ const configuredLabels: Record<Language, readonly [price: string, duration: stri
   ar: ['السعر', 'المدة', 'دقيقة'],
 };
 
-export function configuredCorrectionText(row: ConfiguredRow, language: Language): string {
+export function configuredFactText(row: ConfiguredRow, language: Language): string {
   const [price, duration, minutes] = configuredLabels[language];
   const locale = language === 'ar' ? 'ar-u-nu-arab' : language;
   const value = new Intl.NumberFormat(locale, { useGrouping: false, maximumSignificantDigits: 21 }).format(row.value);
   const label = row.attribute === 'price' ? price : duration;
   const unit = row.attribute === 'price' ? row.unit : minutes;
-  return `${row.serviceName} — ${label}: ${value} ${unit}.`;
+  const rtl = language === 'ar' || language === 'fa';
+  const name = rtl ? `\u2068${row.serviceName}\u2069` : row.serviceName;
+  const amount = rtl && row.attribute === 'price' ? `\u2066${value} ${unit}\u2069` : `${value} ${unit}`;
+  return `${name} — ${label}: ${amount}.`;
 }

@@ -1,3 +1,4 @@
+import { validateConfiguredSemantic } from '../../configured-service-semantics';
 import { readsConfiguredCancellationPolicy } from '../../cancellation-answer-recovery';
 import { readKnowledgeCancellationPolicy } from '../../../p2/knowledge-authority';
 import assert from 'node:assert/strict';
@@ -39,6 +40,7 @@ const absent = (id: number, label: string): AuditNeed => ({
 });
 type Example = {
   language: Language; question: string; reply: string; needs: AuditNeed[]; assigned?: Language;
+  configuredService?: string; expected?: string[]; forbiddenReply?: string[];
   calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
@@ -64,6 +66,20 @@ const examples: Example[] = [
     ] },
   { language: 'es', assigned: 'en', question: 'Please answer in Spanish. How much does Video for Instagram cost?',
     reply: 'Video for Instagram cuesta 500 SEK. ⟦N1|S3⟧', needs: [answer(1, 'precio', ['S3'])] },
+  { language: 'ar', configuredService: 'Video for Instagram',
+    question: 'أظن أن Video for Instagram تكلف ٧٠٠ كرونة وتستغرق ١٥ دقيقة. ما السعر والمدة الصحيحان؟',
+    reply: 'سعرها هو ⁦٥٠٠ SEK⁩ وليس ٧٠٠ SEK. ⟦N1|S3⟧ مدة هذه الخدمة دقيقة واحدة (١)، وليست ١٥ دقيقة. ⟦N2|S4⟧',
+    needs: [answer(1, 'السعر', ['S3']), answer(2, 'المدة', ['S4'])],
+    expected: ['Video for Instagram', '٥٠٠ SEK', '١ دقيقة'], forbiddenReply: ['٧٠٠', '١٥'] },
+  { language: 'ar', question: 'ما سعر مشاورة الفيديو وكم تستغرق؟ وهل هي متاحة عن بُعد؟',
+    reply: '[[fact]] ⟦N1|S1⟧ [[fact]] ⟦N2|S2⟧ لا أستطيع تأكيد إمكانية تقديم الخدمة عن بعد. ⟦N3|⟧',
+    needs: [answer(1, 'السعر', ['S1']), answer(2, 'المدة', ['S2']), absent(3, 'الخدمة عن بعد')],
+    expected: ['Video Consultation', '٣٠٠ SEK', '٦٠ دقيقة', 'لا أستطيع تأكيد'], forbiddenReply: ['[[fact]]'] },
+  { language: 'en', question: 'Could you compare the prices of Video for Instagram and Video Consultation?',
+    reply: '[[fact]] ⟦N1|S3⟧ [[fact]] ⟦N2|S1⟧',
+    needs: [answer(1, 'video price', ['S3']), answer(2, 'consultation price', [])],
+    expected: ['Video for Instagram', '500 SEK', 'consultation price'],
+    forbiddenReply: ['[[fact]]', '300 SEK'] },
   { language: 'en', question: 'I might buy Video for Instagram later. What do you charge for it?',
     reply: 'Video for Instagram costs 500 SEK. ⟦N1|S3⟧', needs: [answer(1, 'price', ['S3'])] },
   { language: 'en', question: 'My budget is 1000 SEK. How much does Video for Instagram cost, and how much would I have left?',
@@ -100,7 +116,7 @@ function routing(example: Example) {
     clarificationCandidates: [],
     evidence: [...(!example.bookingOnly ? [{ quote: example.infoSpan ?? example.question, intent: 'business_information' }] : []),
       ...(hasBooking ? [{ quote: example.bookingSpan ?? example.question, intent: 'new_booking' }] : [])],
-    informationRequest: { serviceMention: '', attributes: [], otherNeeds: false, premise: null, requirements: [] },
+    informationRequest: { serviceMention: example.configuredService ?? '', attributes: example.configuredService ? ['price', 'duration'] : [], otherNeeds: false, premise: null, requirements: [] },
   };
 }
 
@@ -224,7 +240,9 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     if (example.bookingSpan) assert.equal(task.input.question, example.question);
     if (example.question.includes('that service')) assert.ok(task.input.history.some(turn => turn.content.includes('Video Consultation')));
 
+    if (example.configuredService) assert.ok(task.input.semantic?.seal, 'production intake seals configured attributes');
     const stages: string[] = [];
+    const engineResults: unknown[] = [];
     let published = '';
     let policyReads = 0;
     const rawPolicy = { id: scope.businessId, allow_cancellation: true, cancellation_fee_enabled: true,
@@ -237,7 +255,14 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
       const result = await executeReferenceKnowledgeTask(claimed, context, async () => true, {
         listSources: forbidden, configuredPolicyAuthority: () => true, groundedUnified: () => true,
         mixedAuthority: { requirePartition: true, generation: async () => 1, services: async () => config.services,
-          excluded: () => false, configuredPolicy: () => false, documents: async () => [] },
+          excluded: () => false, configuredPolicy: () => false, documents: async () => [],
+          configuredRequest: (candidate, services) => {
+            const checked = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, {
+              ...scope, account: scope.providerAccount, eventId: candidate.eventId,
+            }, candidate.input, candidate.input.semantic, services);
+            return checked.ok ? checked.request : null;
+          } },
+        diagnostic: event => { if (event.stage === 'grounded_unified' && event.phase === 'result') engineResults.push(event); },
         groundedCancellation: {
           requested: candidate => readsConfiguredCancellationPolicy(candidate.input.question),
           read: (id, signal) => {
@@ -257,6 +282,10 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
           const compose = body.text.format.name.includes('compose');
           stages.push(compose ? 'compose' : 'audit');
           assert.match(body.input, new RegExp(`Response language: ${example.language} `));
+          if (!compose && example.reply.includes('[[fact]]')) {
+            const auditReply = body.input.split('Reply sentences to audit')[1]?.split('Calculations:')[0] ?? '';
+            assert.doesNotMatch(auditReply, /\[\[fact\]\]/u, 'auditor sees the exact rendered claims');
+          }
           if (readsConfiguredCancellationPolicy(example.question)) {
             assert.match(body.input, /\[P2\].*175 SEK/);
             assert.match(body.input, /\[P3\].*90 minutes/);
@@ -274,7 +303,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
               output_tokens_details: { reasoning_tokens: 0 } } } };
         },
       });
-      assert.ok(result.admitted && result.result, example.question);
+      assert.ok(result.admitted && result.result);
       published = result.result.text;
       if (readsConfiguredCancellationPolicy(example.question))
         assert.ok(result.result.sources.some(pin => pin.id === `business-cancellation-configuration:${scope.businessId}`));
@@ -288,6 +317,9 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
       assert.match(published, /costs 500 SEK/);
       assert.match(published, /remaining budget/);
       assert.doesNotMatch(published, /600 SEK/);
+    } else if (example.expected) {
+      for (const part of example.expected) assert.ok(published.includes(part), JSON.stringify({part, engineResults}));
+      for (const part of example.forbiddenReply ?? []) assert.ok(!published.includes(part), part);
     } else assert.equal(published, example.reply.replace(/\s*⟦[^⟧]+⟧/gu, ''), example.question);
     assert.equal(policyReads, readsConfiguredCancellationPolicy(example.question) ? 2 : 0);
     history = [...history, { role: 'user' as const, content: example.question }, { role: 'assistant' as const, content: published }].slice(-4);
