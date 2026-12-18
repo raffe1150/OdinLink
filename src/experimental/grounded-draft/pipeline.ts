@@ -36,6 +36,8 @@ export type GroundedOptions = Readonly<{
   repair?: boolean;
   /** Catalog-only host adapter: no documentary claims or absence are publishable by its witness. */
   catalogOnly?: boolean;
+  /** Optional host projection of a rejected numeric correction. The replacement is gated and audited before publication. */
+  configuredCorrection?: (pack: AuthorityPack, sentence: Sentence, uncitedNumbers: readonly number[]) => string | null;
   /** Optional host publication witness: can refuse, never modify, the audited reply. */
   reviewPublication?: (pack: AuthorityPack, audit: AuditWire, decision: Decision) => boolean;
 }>;
@@ -97,10 +99,27 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       diagnostics.push({ stage: compose.role, code: 'NO_SENTENCES' });
       return none(['NO_SENTENCES']);
     }
-    const gate = gateSentences(parsed.sentences, wire, pack, parsed.trailing, parsed.invalidMarkers);
+    const check = (sentences: readonly Sentence[]) => gateSentences(sentences, wire, pack, parsed.trailing, parsed.invalidMarkers);
+    let sentences = parsed.sentences;
+    let gate = check(sentences);
+    const correction = options.configuredCorrection;
+    if (correction && gate.failures.length && !gate.failures.some(failure => failure.sentence === 0)) {
+      const projected = sentences.map(sentence => {
+        const failures = gate.failures.filter(failure => failure.sentence === sentence.index);
+        if (!failures.length || failures.some(failure => failure.code !== 'UNCITED_NUMBER')) return sentence;
+        const uncited = failures.map(failure => Number(failure.detail?.slice('number:'.length)));
+        if (!uncited.every(Number.isFinite)) return sentence;
+        const text = correction(pack, sentence, uncited);
+        return text ? { ...sentence, text } : sentence;
+      });
+      if (projected.some((sentence, i) => sentence !== sentences[i])) {
+        sentences = projected;
+        gate = check(sentences);
+      }
+    }
     for (const { sentence, code } of gate.failures) diagnostics.push({ stage: 'gate', sentence, code });
-    const base = { gate: gate.failures, calculations: wire.calculations, sentences: parsed.sentences };
-    const a = await call({ role: 'audit', instructions: AUDIT_INSTRUCTIONS, input: auditInput(pack, parsed.sentences, wire.calculations),
+    const base = { gate: gate.failures, calculations: wire.calculations, sentences };
+    const a = await call({ role: 'audit', instructions: AUDIT_INSTRUCTIONS, input: auditInput(pack, sentences, wire.calculations),
       schemaName: AUDIT_SCHEMA_NAME, schema: AUDIT_SCHEMA, maxOutputTokens: MAX_OUTPUT.audit });
     if (a.code) return none([a.code === 'truncated' ? 'AUDIT_TRUNCATED' : 'AUDIT_FAILED'], base);
     const checked = parseAuditDetailed(a.text!);
@@ -110,14 +129,14 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       return none(['AUDIT_MALFORMED'], base);
     }
     const audit = checked.value;
-    const review = reviewAudit(audit, parsed.sentences, wire.calculations, pack);
+    const review = reviewAudit(audit, sentences, wire.calculations, pack);
     if (review.ok === false) {
       // review.detail consists only of a fixed subtype and, where applicable, a validated A[1-9] position.
       diagnostics.push({ stage: review.code === 'AUDIT_INCONSISTENT' ? 'consistency' : 'coverage',
         code: review.code, detail: review.detail });
       return none([review.code], base);
     }
-    const decision = decide(parsed.sentences, gate.ok, audit, [...wire.calculations], pack);
+    const decision = decide(sentences, gate.ok, audit, [...wire.calculations], pack);
     const codes: DecisionCode[] = decision.misleading ? ['MISLEADING_AS_WHOLE'] : decision.outcome === 'fallback' ? ['NOTHING_VERIFIED'] : [];
     return { decision, audit, codes, ...base, calculations: wire.calculations.filter(c => !gate.failures.some(f => f.code === 'CALC_INVALID' && f.detail === c.id)),
       problems: audit.problems, missing: audit.needs.flatMap(n => n.missing) };

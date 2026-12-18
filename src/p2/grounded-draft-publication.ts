@@ -1,13 +1,37 @@
 /** Bridge independently audited grounded-draft evidence to the existing durable mixed envelope.
  * No network, persistence, money or delivery. The host still checks freshness and scope. */
-import type { AuthorityPack, AuditWire } from '../experimental/grounded-draft/types';
+import type { AuthorityPack, AuditWire, Sentence } from '../experimental/grounded-draft/types';
 import { hasServiceName } from '../ai/source-aware-service-proposal';
+import { groundedNumbers } from '../experimental/knowledge-reference/text-checks';
+import { configuredCorrectionText } from '../experimental/grounded-draft/localization';
 import { configuredValueStated } from '../experimental/grounded-draft/gate';
 import type { Decision } from '../experimental/grounded-draft/decide';
 import { configuredInputRevision, configuredResultProtocol, inventoryRevision, obligationIdentity, pinKey, readStoredKnowledgeResult, type ConfiguredResult, type ConfiguredCoverage } from './configured-result-envelope';
 import { captureVerified, type KnowledgeTask } from './knowledge-lifecycle';
 import type { MixedAuthority } from './mixed-reference-authority';
 import type { RequirementInventory } from './mixed-requirement-inventory';
+
+function configuredRow(pack: AuthorityPack, plan: MixedAuthority, pin: MixedAuthority['facts'][number]) {
+  const rows = pack.configured.filter(row => row.serviceName === plan.serviceName.trim() &&
+    row.attribute === pin.attribute && row.value === pin.value && row.unit === (pin.attribute === 'price' ? pin.currency : 'min'));
+  return rows.length === 1 ? rows[0] : undefined;
+}
+
+/** Replace a number-bearing correction only when the exact authenticated request span
+ * contains the extra numbers and the original cites and states a single bound catalog fact.
+ * Customer numbers select a rewrite, never supply content to the rewritten sentence. */
+export function mixedConfiguredCorrection(task: KnowledgeTask, plan: MixedAuthority, inventory: RequirementInventory,
+  pack: AuthorityPack, sentence: Sentence, uncited: readonly number[]): string | null {
+  if (pack.businessId !== task.scope.businessId || sentence.refs.length !== 1) return null;
+  const row = pack.configuredByRef.get(sentence.refs[0]);
+  if (!row || !hasServiceName(sentence.text, row.serviceName) || !configuredValueStated(sentence.text, pack, row, true)) return null;
+  const obligation = inventory.meaning.requirements.find(requirement => requirement.kind === row.attribute &&
+    plan.facts.some(pin => pin.businessId === task.scope.businessId && pin.serviceId === requirement.serviceId &&
+      pin.attribute === requirement.kind && configuredRow(pack, plan, pin) === row));
+  if (!obligation) return null;
+  const premiseNumbers = groundedNumbers(obligation.text, pack.language);
+  return uncited.every(number => premiseNumbers.has(number)) ? configuredCorrectionText(row, pack.language) : null;
+}
 
 export function groundedMixedPublication(task: KnowledgeTask, plan: MixedAuthority, inventory: RequirementInventory,
   documents: readonly {id:string;revision:string}[], pack: AuthorityPack, audit: AuditWire, decision: Decision): ConfiguredResult | null {
@@ -30,7 +54,7 @@ export function groundedMixedPublication(task: KnowledgeTask, plan: MixedAuthori
       const idx = plan.facts.findIndex(f=>f.attribute===requirement.kind && f.serviceId===requirement.serviceId);
       if (idx<0) return null;
       const pin = plan.facts[idx]; identity = plan.configuredIdentities[idx];
-      const row = pack.configured.find(r=>r.serviceName===plan.serviceName.trim() && r.attribute===pin.attribute && r.value===pin.value && r.unit===(pin.attribute==='price'?pin.currency:'min'));
+      const row = configuredRow(pack, plan, pin);
       if (!row || refs.some(r=>r!==row.ref)) return null;
       if (verified) {
         const factSentences=sentences.filter(s=>s.refs.includes(row.ref));

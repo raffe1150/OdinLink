@@ -3,6 +3,7 @@
  * label, published only if it passes labelSafe() (no numbers, no secrets, plausible language, short); otherwise a generic phrase is used.
  * NEEDS NATIVE REVIEW for all six languages before any customer use.
  */
+import type { ConfiguredRow } from './types';
 import { languagePlausible, numbersIn, normalizeText } from '../knowledge-reference/text-checks';
 import { disclosesProtected } from '../knowledge-reference/secrets';
 import type { Language } from './types';
@@ -48,4 +49,22 @@ export function disclosure(kind: 'unverified' | 'conflict' | 'absent', labels: r
   // Any unsafe label makes the whole list generic, so no need is ever silently dropped from the disclosure.
   const named = safe.length === labels.length && safe.length ? safe.reduce((a, b, i, all) => i === 0 ? b : i === all.length - 1 ? a + c.and + b : `${a}, ${b}`, '') : c.rest;
   return c[kind](named);
+}
+
+const configuredLabels: Record<Language, readonly [price: string, duration: string, minutes: string]> = {
+  en: ['Price', 'Duration', 'min'],
+  sv: ['Pris', 'Tidsåtgång', 'min'],
+  de: ['Preis', 'Dauer', 'Min'],
+  es: ['Precio', 'Duración', 'min'],
+  fa: ['هزینه', 'مدت‌زمان', 'دقیقه'],
+  ar: ['السعر', 'المدة', 'دقيقة'],
+};
+
+export function configuredCorrectionText(row: ConfiguredRow, language: Language): string {
+  const [price, duration, minutes] = configuredLabels[language];
+  const locale = language === 'ar' ? 'ar-u-nu-arab' : language;
+  const value = new Intl.NumberFormat(locale, { useGrouping: false, maximumSignificantDigits: 21 }).format(row.value);
+  const label = row.attribute === 'price' ? price : duration;
+  const unit = row.attribute === 'price' ? row.unit : minutes;
+  return `${row.serviceName} — ${label}: ${value} ${unit}.`;
 }

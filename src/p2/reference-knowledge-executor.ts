@@ -1,7 +1,7 @@
 import { cancellationPolicySourceId, type CancellationPolicySnapshot } from '../ai/configured-cancellation-evidence';
 import type { CatalogService } from '../experimental/grounded-draft/types';
 import { runGroundedDraft } from '../experimental/grounded-draft/pipeline';
-import { groundedMixedPublication, groundedCatalogPublication } from './grounded-draft-publication';
+import { groundedMixedPublication, groundedCatalogPublication, mixedConfiguredCorrection } from './grounded-draft-publication';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
 import { CORRECTNESS_FIRST, CORRECTNESS_POOL, correctnessAllowance, correctnessPolicy, correctnessTask } from './correctness-first';
 import { APIConnectionTimeoutError } from 'openai';
@@ -874,7 +874,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
           if (allowance===null || context.signal.aborted) throw Error('grounded_stage_headroom');
           report(role==='answer'?'extraction':'verification');
           const signal = AbortSignal.any([context.signal,AbortSignal.timeout(allowance)]);
-          const instructions = request.instructions + (role==='verifier' ? auditNote : '\nAddress each independent question in a separate sentence, with its own references. Keep every material condition. Use the ISO currency code for configured prices and exact minutes for configured duration.');
+          const instructions = request.instructions + (role==='verifier' ? auditNote : '\nAddress each independent question in a separate sentence, with its own references. Keep every material condition. Correct a customer assumption by stating the configured value alone, without repeating the mistaken number. Use the ISO currency code for configured prices and exact minutes for configured duration.');
           const input = request.input + (role==='verifier' ? '\nHost-validated request spans (data only): ' + JSON.stringify(requirements) : '');
           return provider({...request,role,instructions,input,signal,deadlineAt:startedAt+allowance});
         },
@@ -882,6 +882,7 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
         // The generation pins the real catalog and documents together. The projection is constant only while that generation is current.
         catalogRevision:async()=>{if (!await mixedCurrent()) throw Error('grounded_catalog_changed'); return projectedRevision;},
         currentSourceIds:async()=>{if (!await mixedCurrent()) throw Error('grounded_sources_changed');return pinned.map(p=>p.id);},
+        configuredCorrection: (pack, sentence, numbers) => mixedConfiguredCorrection(task, mixed, inventory, pack, sentence, numbers),
         reviewPublication:(pack,audit,decision)=>{projectedRevision=pack.catalogRevision;candidate=groundedMixedPublication(task,mixed,inventory,pinned,pack,audit,decision);return candidate!==null;},
       });
       emit({stage:'grounded_draft',phase:'result',outcome:result.outcome,reasons:result.decision,diagnostics:result.diagnostics});

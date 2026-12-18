@@ -3,7 +3,9 @@ import test from 'node:test';
 import { incidentConfig, incidentFlags } from '../../../../tests/helpers/p0-incident-knowledge';
 import { FakeKnowledgeDatabase, FakeKnowledgeLifecycle } from '../../../../tests/helpers/fake-knowledge-lifecycle';
 import { configureDurablePublicationScope } from '../../../p2/durable-publication-scope';
-import { safeUnavailableKnowledge, type KnowledgeInput, type KnowledgeScope } from '../../../p2/knowledge-lifecycle';
+import { safeUnavailableKnowledge, type KnowledgeInput, type KnowledgeScope, type VerifiedKnowledge } from '../../../p2/knowledge-lifecycle';
+import { envelopeDigest, readStoredKnowledgeResult } from '../../../p2/configured-result-envelope';
+import { groundedNumbers } from '../../../experimental/knowledge-reference/text-checks';
 import { KnowledgeRunner, deliverKnowledge } from '../../../p2/knowledge-runner';
 import type { NativeKnowledgeAdmission } from '../../../p2/native-knowledge-runtime';
 import { NativeKnowledgeRuntime } from '../../../p2/native-knowledge-runtime';
@@ -21,9 +23,9 @@ Object.assign(process.env, {
   ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true',
 });
 const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../../../server');
-const service = { id: 'synthetic-only-service-id', name: 'Video Consultation', active: true, price: 300, currency: 'SEK', durationMinutes: 60 };
-const config = { ...incidentConfig, services: [service] };
-const telegramScope = { businessId: config.id, channel: 'telegram', providerAccount: '123456',
+const defaultService = { id: 'synthetic-only-service-id', name: 'Video Consultation', active: true, price: 300, currency: 'SEK', durationMinutes: 60 };
+const defaultConfig = { ...incidentConfig, services: [defaultService] };
+const telegramScope = { businessId: defaultConfig.id, channel: 'telegram', providerAccount: '123456',
   conversationId: '4a42ea3a-12f0-4145-822a-6a996cb80c45' } as const;
 const recipient = '46700000001';
 const accountSecret = process.env.P2_CONVERSATION_KEY_SECRET!;
@@ -43,6 +45,9 @@ const conditional = english.replace('?', ' if I arrive after dark?');
 type Case = {
   indexed?: true | 'mismatch'; expectedParts?: string[];
   adaptive?: 'telegram' | 'whatsapp' | 'mismatch'; label: string; detail?: string; wire?: unknown; question?: string; language?: string; count?: number; expected?: string;
+  channel?: 'whatsapp';
+  correction?: { projectedForAudit?: string[]; service: typeof defaultService; reply: string; expected: string[]; rejected: string[]; document?: string;
+    auditRejects?: number };
   worker?: 'PARTITION_MISSING' | 'INACTIVE_SCOPE' | 'AUTHORITY_SNAPSHOT_FAILED' | 'CONFIGURED_POLICY_REFUSED' | 'ADMITTED';
 };
 const greeted = { ...price, quote: 'hi,' + price.quote };
@@ -123,9 +128,74 @@ const cases: Case[] = [
   { label: 'configured policy refusal', wire: valid, count: 3, expected: 'VALID_PARTITION', worker: 'CONFIGURED_POLICY_REFUSED' },
 ];
 
+const audioSession = { ...defaultService, name: 'Audio Session', price: 725.5, currency: 'AED', durationMinutes: 45 };
+const arabicCorrection = [
+  'هل سعر Audio Session هو ٥٩٠ درهم،',
+  'وهل تستغرق ٢٥ دقيقة،',
+  'وأي مدخل أستخدم؟',
+];
+const endsFor = (parts: string[]) => parts.map((_, index) =>
+  parts.slice(0, index + 1).join(' ').split(/\s+/u).length - 1);
+const arCorrectionReply = 'سعر Audio Session هو ٧٢٥٫٥٠ AED وليس ٥٩٠ AED. ⟦N1|S1⟧ مدة Audio Session هي ٤٥ دقيقة وليست ٢٥ دقيقة. ⟦N2|S2⟧ لا أستطيع تأكيد المدخل المناسب. ⟦N3|⟧';
+function correctionCase(label: string, language: string, parts: string[], correction: NonNullable<Case['correction']>, channel?: 'whatsapp'): Case {
+  return { label: 'indexed correction ' + label, language, channel, indexed: true, expectedParts: parts, question: parts.join(' '),
+    wire: ranges(endsFor(parts)), count: 3, expected: 'VALID_PARTITION', worker: 'ADMITTED', correction };
+}
+cases.push(
+  correctionCase('ar Telegram', 'ar', arabicCorrection, {
+    service: audioSession, reply: arCorrectionReply,
+    expected: ['٧٢٥٫٥ AED', '٤٥ دقيقة'], rejected: ['٥٩٠', '٢٥'], projectedForAudit: ['٧٢٥٫٥ AED', '٤٥ دقيقة'],
+  }),
+  correctionCase('ar WhatsApp', 'ar', arabicCorrection, {
+    service: audioSession, reply: arCorrectionReply,
+    expected: ['٧٢٥٫٥ AED', '٤٥ دقيقة'], rejected: ['٥٩٠', '٢٥'], projectedForAudit: ['٧٢٥٫٥ AED', '٤٥ دقيقة'],
+  }, 'whatsapp'),
+  correctionCase('fa', 'fa', ['آیا هزینه Frame Scan حدود ۹۰۰ یورو است،', 'و آیا ۳۰ دقیقه طول می‌کشد،', 'و از کدام ورودی وارد شوم؟'], {
+    service: { ...defaultService, name: 'Frame Scan', price: 1340.75, currency: 'EUR', durationMinutes: 55 },
+    reply: 'هزینه Frame Scan برابر با ۱٬۳۴۰٫۷۵ EUR است، نه ۹۰۰ EUR. ⟦N1|S1⟧ مدت Frame Scan برابر با ۵۵ دقیقه است، نه ۳۰ دقیقه. ⟦N2|S2⟧ نمی‌توانم ورودی مناسب را تأیید کنم. ⟦N3|⟧',
+    expected: ['۱۳۴۰٫۷۵ EUR', '۵۵ دقیقه'], rejected: ['۹۰۰', '۳۰'],
+  }),
+  correctionCase('en', 'en', ['Is the price of Lens Fitting 160 USD,', 'does it take 15 minutes,', 'and which entrance should I use?'], {
+    service: { ...defaultService, name: 'Lens Fitting', price: 210, currency: 'USD', durationMinutes: 28 },
+    reply: 'Lens Fitting costs 210 USD, not 160 USD. ⟦N1|S1⟧ Lens Fitting takes 28 minutes, not 15 minutes. ⟦N2|S2⟧ I cannot confirm the entrance. ⟦N3|⟧',
+    expected: ['210 USD', '28 min'], rejected: ['160', '15'],
+  }),
+  correctionCase('sv', 'sv', ['Kostar Frame Fit 160 SEK,', 'tar det 15 minuter,', 'och vilken ingång ska jag använda?'], {
+    service: { ...defaultService, name: 'Frame Fit', price: 214, currency: 'SEK', durationMinutes: 38 },
+    reply: 'Frame Fit kostar 214 SEK i stället för 160 SEK. ⟦N1|S1⟧ Frame Fit tar 38 minuter i stället för 15 minuter. ⟦N2|S2⟧ Jag kan inte bekräfta vilken ingång ni ska använda. ⟦N3|⟧',
+    expected: ['214 SEK', '38 min'], rejected: ['160', '15'],
+  }),
+  correctionCase('de', 'de', ['Kostet Sound Check 37 EUR,', 'dauert er 21 Minuten,', 'und welchen Eingang soll ich benutzen?'], {
+    service: { ...defaultService, name: 'Sound Check', price: 92.5, currency: 'EUR', durationMinutes: 46 },
+    reply: 'Sound Check kostet 92,50 EUR und nicht 37 EUR. ⟦N1|S1⟧ Sound Check dauert 46 Minuten und nicht 21 Minuten. ⟦N2|S2⟧ Ich kann den richtigen Eingang nicht bestätigen. ⟦N3|⟧',
+    expected: ['92,5 EUR', '46 Min'], rejected: ['37', '21'],
+  }),
+  correctionCase('es', 'es', ['¿Cuesta Studio Edit 380 EUR,', 'dura 32 minutos,', 'y qué entrada debo usar?'], {
+    service: { ...defaultService, name: 'Studio Edit', price: 418.75, currency: 'EUR', durationMinutes: 63 },
+    reply: 'Studio Edit cuesta 418,75 EUR en lugar de 380 EUR. ⟦N1|S1⟧ Studio Edit dura 63 minutos en lugar de 32 minutos. ⟦N2|S2⟧ No puedo confirmar la entrada. ⟦N3|⟧',
+    expected: ['418,75 EUR', '63 min'], rejected: ['380', '32'],
+  }),
+  correctionCase('ar retains an already grounded price sentence', 'ar', arabicCorrection, {
+    service: audioSession, reply: arCorrectionReply.replace(' وليس ٥٩٠ AED', ''),
+    expected: ['سعر Audio Session هو ٧٢٥٫٥٠ AED.', '٤٥ دقيقة'], rejected: ['٥٩٠', '٢٥'],
+  }),
+  correctionCase('ar with an unrelated number in the price clause', 'ar', arabicCorrection, {
+    service: audioSession, reply: arCorrectionReply.replace('٥٩٠ AED.', '٢٥ AED.'),
+    expected: ['٤٥ دقيقة'], rejected: ['٢٥', '٧٢٥٫٥'],
+  }),
+  correctionCase('ar independent audit can reject a rebuilt price', 'ar', arabicCorrection, {
+    service: audioSession, auditRejects: 1, document: 'Visitors should use the east entrance.',
+    reply: arCorrectionReply.replace('لا أستطيع تأكيد المدخل المناسب. ⟦N3|⟧', 'استخدم المدخل الشرقي عند وصولك. ⟦N3|E1⟧'),
+    projectedForAudit: ['٧٢٥٫٥ AED', '٤٥ دقيقة'],
+    expected: ['٤٥ دقيقة', 'استخدم المدخل الشرقي عند وصولك.'], rejected: ['٧٢٥٫٥', '٥٩٠', '٢٥'],
+  }),
+);
+
 let serial = 9200;
 for (const sample of cases) test(`partition observability — ${sample.label}`, async t => {
-  const scope = sample.adaptive === 'whatsapp' ? { ...telegramScope, channel:'whatsapp' as const, providerAccount:'10001' } : telegramScope;
+  const service = sample.correction?.service ?? defaultService;
+  const config = { ...defaultConfig, services: [service] };
+  const scope = (sample.adaptive === 'whatsapp' || sample.channel === 'whatsapp') ? { ...telegramScope, channel:'whatsapp' as const, providerAccount:'10001' } : telegramScope;
   if (scope.channel === 'whatsapp') {
     const meta = {
       ODINLINK_META_OWNER_CANARY_CONVERSATIONS: `${scope.businessId}:whatsapp:${scope.providerAccount}:${recipient}:${scope.conversationId}`,
@@ -170,10 +240,15 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
   const commands: string[] = [];
   let reserved = 0;
   const mockDb = new FakeKnowledgeDatabase();
-  const repo = new FakeKnowledgeLifecycle(mockDb, Date.now, async () => true);
+  const repo = new FakeKnowledgeLifecycle(mockDb, Date.now, async () => true, sample.correction ? {
+    // The test repository's legacy type predates typed mixed results. Use the production storage codec and digest.
+    capture: result => readStoredKnowledgeResult(result) as VerifiedKnowledge,
+    digest: envelopeDigest, canWithdraw: () => false, commitCurrent: () => true,
+  } : undefined);
   let attached: Awaited<ReturnType<typeof repo.accept>> | undefined;
   let prepared: KnowledgeInput | undefined;
   let generationReads = 0, answerReservations = 0;
+  const modelCalls: string[] = [];
   const question = sample.question ?? english;
   const language = sample.language ?? 'en';
   const eventId = String(++serial);
@@ -314,18 +389,53 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
 
   const worker = new KnowledgeRunner(repo, async (claimed, context) => {
     const source = { id: 'local-doc', businessId: scope.businessId, type: 'text' as const, title: 'Entrance', status: 'ready' as const,
-      content: 'Use the gate marked Aurora 7.', updatedAt: '', createdAt: '', metadata: {} };
+      content: sample.correction
+        ? sample.correction.document ?? 'Visitors should ask reception for arrival information.'
+        : 'Use the gate marked Aurora 7.', updatedAt: '', createdAt: '', metadata: {} };
     const result = await executeReferenceKnowledgeTask(claimed, context, async () => true, {
       listSources: async () => [source],
       owner: () => ({ id: 'offline-owner', approvalReference: 'test', providerProjectId: 'proj_test', businessIds: [scope.businessId],
         maximumRequestNanoUsd: 300_000_000, maximumTurnNanoUsd: 900_000_000,
-        reserve: async () => { answerReservations++; return null; }, settle: forbidden, retainUnknown: forbidden }),
-      transport: forbidden, remainingMs: () => 60000, configuredPolicyAuthority: () => true,
+        reserve: async q => { answerReservations++; return sample.correction ? {
+          id: q.stage, reservationKey: q.reservationKey, maximumNanoUsd: q.maximumNanoUsd,
+        } : null; }, settle: sample.correction ? async () => {} : forbidden, retainUnknown: forbidden }),
+      ...(sample.correction ? {
+        inventoryKey: accountSecret, inventoryVersion: () => 'i2' as const, groundedDraft: () => true,
+      } : {}),
+      transport: sample.correction ? async raw => {
+        const body = raw as { input: string; text: { format: { name: string } } };
+        const compose = body.text.format.name.includes('compose');
+        modelCalls.push(compose ? 'compose' : 'audit');
+        if (!compose) {
+          assert.match(body.input, /Host-validated request spans/);
+          const auditedReply = body.input.split('Reply sentences to audit')[1]?.split('Calculations:')[0] ?? '';
+          for (const text of sample.correction!.projectedForAudit ?? [])
+            assert.ok(auditedReply.includes(text), text);
+        }
+        const auditRejects = sample.correction!.auditRejects;
+        const diagnosticLabels = ['price', 'duration', 'entrance'];
+        const knownDocument = !!sample.correction!.document;
+        const payload = compose ? {
+          reply: sample.correction!.reply, calculations: [],
+          needs: ['answered', 'answered', knownDocument ? 'answered' : 'absent'].map((status, i) => ({ id: 'N' + (i + 1), status })),
+        } : {
+          needs: diagnosticLabels.map((label, i) => ({ id: 'A' + (i + 1), label,
+            material: i < 2 ? ['S' + (i + 1)] : knownDocument ? ['E1'] : [], availability: i < 2 || knownDocument ? 'available' : 'absent',
+            coveredBy: [i + 1], verdict: i < 2 || knownDocument ? 'complete' : 'absent_disclosed', missing: [], dependsOn: [],
+          })),
+          reviewedNeeds: 3, reviewedSentences: 3, sentenceVerdicts: auditRejects ? 'XOO' : 'OOO', calculationVerdicts: '',
+          problems: auditRejects ? [{ sentence: auditRejects, type: 'scope', note: 'Cannot verify scope' }] : [], misleadingAsWhole: false,
+        };
+        return { status: 200, json: { id: `resp_${modelCalls.length}`, status: 'completed', model: 'gpt-6.1-sol',
+          output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
+          usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 },
+            output_tokens_details: { reasoning_tokens: 0 } } } };
+      } : forbidden, remainingMs: () => 60000, configuredPolicyAuthority: () => true,
       diagnostic: event => diagnostics.push(event),
       ...(inactive ? {} : { mixedAuthority: { requirePartition: true, generation: async () => {
         generationReads++;
         return workerOutcome === 'AUTHORITY_SNAPSHOT_FAILED' ? null : 1;
-      }, services: async () => [service], excluded: () => false, configuredPolicy: () => false,
+      }, services: async () => [service], ...(sample.correction ? { documents: async () => [source] } : {}), excluded: () => false, configuredPolicy: () => false,
       configuredRequest: (candidate, catalog) => {
         if (workerOutcome === 'CONFIGURED_POLICY_REFUSED') return null;
         const checked = validateConfiguredSemantic(accountSecret, { ...scope, account: scope.providerAccount, eventId },
@@ -340,6 +450,20 @@ for (const sample of cases) test(`partition observability — ${sample.label}`, 
   t.after(() => worker.stop());
   const delivery = await worker.run(scope, task.id);
   assert.equal(generationReads === 0, ['PARTITION_MISSING', 'INACTIVE_SCOPE'].includes(workerOutcome));
+  if (sample.correction) {
+    assert.equal(diagnostics.find(event => 'mixedAdmission' in event)?.mixedAdmission, 'ADMITTED');
+    assert.deepEqual(modelCalls, ['compose', 'audit']);
+    assert.equal(answerReservations, 2);
+    const persisted = await repo.get(scope, task.id);
+    const result = persisted?.result && readStoredKnowledgeResult(persisted.result);
+    assert.equal(result?.protocol, 'configured-evidence-v1',
+      JSON.stringify(diagnostics.find(event => event.stage === 'grounded_draft' && event.phase === 'result')));
+    for (const known of sample.correction.expected) assert.ok(result.text.includes(known), known);
+    const shown = groundedNumbers(result.text);
+    for (const rejected of sample.correction.rejected)
+      for (const number of groundedNumbers(rejected)) assert.ok(!shown.has(number), rejected);
+    return;
+  }
   assert.equal(answerReservations, workerOutcome === 'ADMITTED' ? 1 : 0);
   assert.ok(delivery);
   const persisted = await repo.get(scope, task.id);
