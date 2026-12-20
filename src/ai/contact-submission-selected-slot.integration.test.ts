@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { incidentConfig, incidentInbound, incidentSession, interceptedIncidentSend } from '../../tests/helpers/p0-incident-knowledge';
 import type { BookingContactChannel } from './channel-contact';
 
 process.env.NODE_ENV = 'test';
@@ -22,6 +23,7 @@ function fixture(
   withPhone = true,
   inferredPhone?: string,
   inferredPhoneEvidence?: Array<{ start: number; end: number; explicit: boolean }>,
+  nativeTelegram = false,
 ) {
   boundary.reset();
   t.after(() => boundary.reset());
@@ -91,13 +93,31 @@ function fixture(
       emitDecisions: (_correlationId: string, decisions: readonly any[]) => { adoptionDecisions.push(...decisions); },
     } } : {}),
   });
-  const recipientUserId = platformName === 'whatsapp' && withPhone ? '46700000001' : `contact-${platformName}`;
-  const sessionId = platformName === 'telegram'
+  if (nativeTelegram) {
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const saved = { ...incidentConfig };
+    Object.assign(incidentConfig, businessConfig, { id: 7, businessId: 7 });
+    t.after(() => {
+      for (const key of Object.keys(incidentConfig)) delete (incidentConfig as Record<string, unknown>)[key];
+      Object.assign(incidentConfig, saved);
+    });
+    t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+      interceptedIncidentSend(input, init);
+      return Response.json({ ok: true, result: { message_id: 1, chat: { id: 46700000001 } } });
+    });
+  }
+  const recipientUserId = nativeTelegram ? '46700000001' : platformName === 'whatsapp' && withPhone ? '46700000001' : `contact-${platformName}`;
+  const sessionId = nativeTelegram ? incidentSession(boundary, 'telegram', recipientUserId) : platformName === 'telegram'
     ? recipientUserId
     : boundary.channelSessionId(platformName, recipientUserId, businessConfig, 'contact-phone-id');
   const turn = (text: string) => boundary.turn({ sessionId, recipientUserId, platformName, text, businessConfig, now,
     shadowEligibleCustomerTurn: Boolean(inferredPhone) });
-  return { traces, created, recorded, notifications, adoptionDecisions, turn, events, platformName, withPhone, sessionId };
+  const nativeTurn = async (text: string) => {
+    t.mock.timers.tick(2000);
+    await incidentInbound(boundary, 'telegram', text, recipientUserId);
+    return boundary.pendingStateSnapshot(sessionId);
+  };
+  return { nativeTurn, traces, created, recorded, notifications, adoptionDecisions, turn, events, platformName, withPhone, sessionId };
 }
 
 async function select(f: ReturnType<typeof fixture>) {
@@ -574,4 +594,44 @@ test('a real slot correction before a diagnostic boundary still reaches the exis
   const corrected = await f.turn('I want to change the date to 2026-10-02 AIBB c1ea9b33 channel-test.');
   assert.notEqual(corrected.pending?.selectedDate, '2026-10-01');
   assert.equal(f.created.length, 0);
+});
+
+async function reachNativeContact(f: ReturnType<typeof fixture>) {
+  assert.equal((await f.nativeTurn("I'd like to book a Video Consultation. What times are available tomorrow?"))?.status, 'awaiting_time_selection');
+  assert.equal((await f.nativeTurn('14:15 works for me.'))?.status, 'awaiting_confirmation');
+  assert.equal((await f.nativeTurn('Yes, please book it.'))?.status, 'awaiting_contact');
+  assert.equal(f.created.length, 0);
+}
+
+for (const [language, message, name, phone] of [
+  ['sv', 'mitt namn är Björn oac mit nummer är 0434324344', 'Björn', '0434324344'],
+  ['en', 'My name is Mira Holt and my phon number is 0700000031', 'Mira Holt', '0700000031'],
+  ['de', 'Mein Name ist Lena Vogt und meine Telefonnumer ist 0700000042', 'Lena Vogt', '0700000042'],
+  ['es', 'Me llamo Ana Ruiz y mi númer de teléfono es 0700000053', 'Ana Ruiz', '0700000053'],
+  ['fa', 'اسم من مینا احمدی است و شماره تلفنم ۰۷۰۰۰۰۰۰۶۴ است', 'مینا احمدی', '0700000064'],
+  ['ar', 'اسمي نور سالم ورقم هاتفي هو ٠٧٠٠٠٠٠٠٧٥', 'نور سالم', '0700000075'],
+]) {
+  test(`native Telegram/${language}: confirmed booking uses both contact fields in one reply`, async t => {
+    const f = fixture(t, 'telegram', false, undefined, undefined, true);
+    await reachNativeContact(f);
+    const pending = await f.nativeTurn(message);
+    assert.deepEqual(f.created.map(({ name, phone }) => ({ name, phone })), [{ name, phone }],
+      JSON.stringify({ name: pending?.customerName, hasPhone: Boolean(pending?.customerPhone) }));
+    assert.equal(pending, null);
+    assert.equal(f.recorded.length, 1);
+    assert.equal(new Date(f.created[0].dateTime).getTime(), new Date(selectedStart).getTime());
+  });
+}
+
+test('native Telegram asks for a phone number when the contact reply offers two', async t => {
+  const f = fixture(t, 'telegram', false, undefined, undefined, true);
+  await reachNativeContact(f);
+  const pending = await f.nativeTurn('My name is Nadia Hunt and my phone number is 0700000081 or 0700000082');
+  assert.equal(pending?.status, 'awaiting_contact');
+  assert.equal(pending?.customerName, 'Nadia Hunt');
+  assert.equal(pending?.customerPhone ?? null, null);
+  assert.equal(f.created.length, 0);
+  assert.equal(await f.nativeTurn('0700000082'), null);
+  assert.deepEqual(f.created.map(({ name, phone }) => ({ name, phone })), [{ name: 'Nadia Hunt', phone: '0700000082' }]);
+  assert.equal(f.recorded.length, 1);
 });

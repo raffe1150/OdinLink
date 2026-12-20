@@ -152,6 +152,7 @@ import {
 import { beginBusinessInformationTiming, businessInformationTimingContext, clearBusinessInformationTiming,
   markBusinessInformationTiming, timeBusinessInformationDelivery, withBusinessInformationTiming, recordBusinessInformationSendResult, runOptionalDiagnostic, recordKnowledgePolicyStage } from './src/ai/business-information-timing';
 import "dotenv/config";
+import { readLabeledBookingContact } from './src/ai/labeled-booking-contact';
 import { extractExplicitArabicCustomerName, extractStandaloneArabicScriptCustomerName, stripCustomerNameDiagnosticSuffix } from './src/ai/arabic-customer-name';
 import express from "express";
 import cron from "node-cron";
@@ -21509,11 +21510,14 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   let contactSubmissionWhileAwaitingConfirmation = false;
   let contactNameSubmittedAtEntry = false;
 
+  const labeledContact = pending?.operation === "new_booking" &&
+    ["awaiting_contact", "failed_recoverable"].includes(String(pending.status)) ? readLabeledBookingContact(text) : null;
+
   if (pending) {
-    const currentCombinedContact = pending.operation === "new_booking"
+    const currentCombinedContact = pending.operation === "new_booking" && !labeledContact
       ? extractNameAndPhone(text, ["awaiting_contact", "failed_recoverable", "awaiting_confirmation"].includes(String(pending?.status || "")))
       : null;
-    const currentContactName = pending.operation === "new_booking"
+    const currentContactName = labeledContact ? labeledContact.name : pending.operation === "new_booking"
       ? currentCombinedContact?.name || extractPendingBookingCustomerName(text, pending) || controlledUnderstandingCandidates.name
       : null;
     const entryContact = resolveAuthoritativeContact({
@@ -21523,7 +21527,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       storedPhone: pending.customerPhone,
       storedPhoneSource: pending.contactPhoneSource as ContactPhoneSource | null,
       currentName: currentContactName,
-      currentPhone: pending.operation === "new_booking"
+      currentPhone: labeledContact ? labeledContact.phone : pending.operation === "new_booking"
         ? currentCombinedContact?.phone || extractPhoneOnly(text) || controlledUnderstandingCandidates.phone
         : null,
       senderPhone: authoritativeSenderPhone
@@ -22150,7 +22154,12 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     return true;
   }
 
-  const completedBookingStatusContext = !pending
+  // An owned cancellation reply takes priority over support for an earlier
+  // booking, including duplicate confirmation after a verified cancellation.
+  const belongsToCancellation = semanticRouteScope.getStore()?.decision?.reason === "completed_cancellation_reply" ||
+    (ownedCancellationContext(currentAppointmentStateOwner) &&
+      (isCancellationConfirmation(text) || isCancellationRejection(text)));
+  const completedBookingStatusContext = !pending && !belongsToCancellation
     ? getRecentCompletedBooking(sessionId)
     : null;
   if (completedBookingStatusContext?.bookingOperation?.ok) {
@@ -25352,11 +25361,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       storedName: pending?.customerName,
       storedPhone: pending?.customerPhone,
       storedPhoneSource: pending?.contactPhoneSource as ContactPhoneSource | null,
-      currentName:
+      currentName: labeledContact ? labeledContact.name :
         currentTurnCombinedContact?.name ||
         extractPendingBookingCustomerName(text, pending) ||
         controlledUnderstandingCandidates.name,
-      currentPhone:
+      currentPhone: labeledContact ? labeledContact.phone :
         currentTurnCombinedContact?.phone ||
         extractPhoneOnly(text) ||
         controlledUnderstandingCandidates.phone,
@@ -27038,11 +27047,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         storedName: pending.customerName,
         storedPhone: pending.customerPhone,
         storedPhoneSource: pending.contactPhoneSource as ContactPhoneSource | null,
-        currentName:
+        currentName: labeledContact ? labeledContact.name :
           combinedContact?.name ||
           (confirmationTransition ? null : extractPendingBookingCustomerName(text, pending)) ||
           controlledUnderstandingCandidates.name,
-        currentPhone:
+        currentPhone: labeledContact ? labeledContact.phone :
           combinedContact?.phone ||
           (confirmationTransition ? null : extractPhoneOnly(text)) ||
           controlledUnderstandingCandidates.phone,

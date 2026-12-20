@@ -196,3 +196,24 @@ test('native Telegram cancellation rejects a confirmation from the prompt delive
   assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
   assert.equal(f.actions.filter(action => action === 'delete').length, 1);
 });
+
+test('native Telegram confirms cancellation of a recently completed booking', async t => {
+  const row = examples[0];
+  const text = 'Min planering ändrades, jag behöver avboka besöket. Kan ni ordna det?';
+  const f = fixture(t, row, 'lookup', { text, intent: 'cancellation' });
+  await f.turn(text);
+  assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason');
+  await f.turn(row.reason);
+  assert.ok(boundary.cancellationState(f.sessionId)?.confirmation?.deliveredAt);
+  boundary.seedRecentCompletedBooking(f.sessionId, 'sv', {
+    ok: true, bookingId: 'owned-row', businessId: '77', serviceName: 'Frame fitting',
+    startTime: '2026-07-02T15:00:00.000Z', customerName: 'Synthetic Name',
+    customerPhone: '0700000031', sourceChannel: 'telegram',
+  }, 40);
+  await f.turn(row.yes);
+  assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
+  const replies = f.replies.length;
+  await f.turn(row.yes);
+  assert.equal(f.replies.length, replies, 'completed confirmation is suppressed');
+  assert.deepEqual(f.actions, ['delete', 'verify_calendar', 'update_database', 'verify_calendar']);
+});
