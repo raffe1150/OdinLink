@@ -328,6 +328,7 @@ export const ROUTING_SYSTEM_INSTRUCTION = [
   'business_information: asks about the business (hours, arrival, address, parking, prices, preparation, items, policies) without asking to act.',
   'booking_policy_question: asks what the rules are for booking, rescheduling, cancelling, late arrival or fees, without asking to do it now.',
   'new_booking / reschedule / cancellation: the customer asks to do that now (requestsMutation=true). availability: asks for free times.',
+  'Judge cancellation by the whole turn in any language. A present need to cancel an existing appointment plus a request for help can be an affirmative cancellation even without an imperative. Use the customer’s own request as evidence. Questions about rules or fees, possible future actions and negated intentions do not request cancellation now.',
   'booking_lookup: asks about their own existing appointment. If the customer wants to check existing appointments before considering a new one, use booking_lookup as primary, requestsMutation=false and quote the lookup request. A possible later booking is not a request to create one now.',
   'confirmation: answers a pending booking confirmation (set confirmation).',
   'If the preceding assistant reply only offered to start a booking and the latest message unequivocally accepts, classify this as a request to start a new booking. This is never a slot or appointment confirmation.',

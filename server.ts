@@ -8619,14 +8619,20 @@ function clearRescheduleContext(sessionId: string) {
   delete rescheduleContexts[sessionId];
 }
 
-function appliedSemanticCancellation(text?: string): boolean {
+function semanticCancellationIntent(text?: string): boolean | null {
   const route = semanticRouteScope.getStore();
-  return route?.text === normalizeConversationText(String(text ?? '')) && route.decision?.lane === 'booking' &&
-    route.decision.booking?.intent === 'cancellation' && route.decision.booking.affirmative;
+  if (route?.text !== normalizeConversationText(String(text ?? '')) || !route.decision) return null;
+  const decision = route.decision;
+  if (decision.lane === 'general' || decision.lane === 'knowledge' || decision.lane === 'clarify') return false;
+  if (decision.lane === 'booking' && decision.booking) {
+    return decision.booking.intent === 'cancellation' && decision.booking.affirmative;
+  }
+  return null;
 }
 
 function isCancellationIntent(text?: string): boolean {
-  if (appliedSemanticCancellation(text)) return true;
+  const semantic = semanticCancellationIntent(text);
+  if (semantic !== null) return semantic;
   const raw = withoutNegatedBookingClauses(String(text || "")).trim().toLowerCase().normalize("NFKC");
   if (!raw) return false;
   // Cancellation vocabulary is a topic, not operation authority. Honor the
@@ -20860,10 +20866,13 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   // An affirmative current-turn booking request may enter the booking flow when the legacy classifier missed it.
   // Existing booking-family intents, authority checks and confirmation requirements still own the operation.
   const semanticBookingIntent = semanticBookingRequest(text);
-  if (appliedSemanticCancellation(text)) {
+  const semanticCancellation = semanticCancellationIntent(text);
+  if (semanticCancellation === true) {
     normalizedRequest = { ...normalizedRequest, intent: "cancellation" };
   } else if (directAppointmentLookup && !isRescheduleIntent(text) && !isCancellationIntent(text)) {
     normalizedRequest = { ...normalizedRequest, intent: "booking_lookup" };
+  } else if (semanticCancellation === false && normalizedRequest.intent === "cancellation") {
+    normalizedRequest = { ...normalizedRequest, intent: "general_question" };
   } else if ((semanticBookingIntent?.intent === "new_booking" || legacyFreshBookingAuthorized) &&
     ["general_question", "unknown", "clarification"].includes(normalizedRequest.intent)) {
     normalizedRequest = { ...normalizedRequest, intent: "new_booking" };
@@ -22084,7 +22093,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     }
   }
 
-  const concreteRequestedService = extractConcreteRequestedService(text);
+  // A cancellation identifies an existing appointment. Service extraction
+  // here is for starting a new booking and cannot own that request.
+  const concreteRequestedService = semanticCancellation === true ? null : extractConcreteRequestedService(text);
   const initialServiceResolution = !pending && concreteRequestedService
     ? resolveAuthoritativeBookingService(text, businessConfig, false, semanticServicePhrase)
     : null;
@@ -24176,6 +24187,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     // Rescheduling an existing appointment must always win over a stale/new-booking flow.
     // Never ask again for service, duration, name or phone when an existing booking can be found.
     const rescheduleRequested =
+      semanticCancellation !== true &&
       !correctsPendingDraft &&
       !authoritativeTelegramNewBooking &&
       !explicitNewBookingRequested &&

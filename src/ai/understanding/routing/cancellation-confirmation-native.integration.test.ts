@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend } from '../../../../tests/helpers/p0-incident-knowledge';
 import { SemanticRoutingRuntime, readSemanticRoutingConfig, type RoutingBookingSummary } from './runtime';
+import { normalizeConversationText } from '../../booking-intelligence';
 
 incidentFlags();
 const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../../../server');
@@ -17,8 +18,27 @@ const examples = [
   { language: 'ar', yes: 'نعم', no: 'لا', reason: 'لدي التزام عائلي في ذلك الوقت.' },
 ];
 
+const naturalRequests = [
+  ["sv", "Jag har fått förhinder och behöver avboka min tid imorgon.\nKan du hjälpa mig?"],
+  ["sv", "Mitt schema har ändrats. Jag behöver att ni tar bort mitt besök på torsdag."],
+  ["en", "My schedule changed and I won't make Thursday. Would you take my appointment off the calendar?"],
+  ["de", "Mir ist etwas dazwischengekommen. Könnten Sie meinen Termin am Donnerstag aus dem Kalender nehmen?"],
+  ["es", "Me ha surgido un imprevisto. ¿Podrían quitar mi cita del jueves de la agenda?"],
+  ["fa", "برنامه‌ام عوض شده و پنج‌شنبه نمی‌رسم. لطفاً نوبتم را از برنامه بردارید."],
+  ["ar", "طرأ أمر ولن أتمكن من الحضور يوم الخميس. أرجو إزالة موعدي من الجدول."],
+] as const;
+
+const nonActions = [
+  ["sv", "Hur långt i förväg behöver jag avboka för att slippa en avgift?", "booking_policy_question"],
+  ["en", "If I had to cancel next Thursday, would there be a charge?", "booking_policy_question"],
+  ["de", "Ich möchte meinen Termin stornieren können, falls sich meine Pläne später ändern.", "general_conversation"],
+  ["es", "No canceles mi cita del jueves. Te aviso si cambian mis planes.", "general_conversation"],
+  ["fa", "اگر بخواهم نوبتم را لغو کنم، هزینه‌ای دارد؟", "booking_policy_question"],
+  ["ar", "لا أريد إلغاء موعدي الآن، أريد معرفة شروط الإلغاء فقط.", "booking_policy_question"],
+] as const;
+
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation') {
+  operation: 'lookup' | 'cancellation', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' }) {
   boundary.reset();
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-07-01T10:00:00Z') });
   const saved = { ...incidentConfig };
@@ -47,7 +67,6 @@ function fixture(t: TestContext, row: typeof examples[number],
   const actions: string[] = [];
   const replies: string[] = [];
   const summaries = new Map<string, RoutingBookingSummary | null>();
-  const natural = 'Jag behöver avboka min tid imorgon. Kan ni hjälpa mig?';
   t.mock.method(globalThis, 'fetch', async (input, options) => {
     replies.push(interceptedIncidentSend(input, options));
     return Response.json({ ok: true, result: { message_id: replies.length, chat: { id: Number(recipient) } } });
@@ -59,13 +78,15 @@ function fixture(t: TestContext, row: typeof examples[number],
         ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `77:telegram:${recipient}` }),
       classifier: { classify: async ({ message, booking }) => {
         summaries.set(message.trim(), booking);
-        const initial = message === natural;
+        const initial = initialRequest && normalizeConversationText(message) === normalizeConversationText(initialRequest.text);
         const isReason = !initial && message !== row.yes && message !== row.no;
-        const primaryIntent = initial || isReason ? 'cancellation' : message === row.yes ? 'confirmation' : 'clarification';
+        const primaryIntent = initial ? initialRequest.intent : isReason ? 'cancellation'
+          : message === row.yes ? 'confirmation' : 'clarification';
+        const actionable = primaryIntent === 'cancellation';
         return { output: { primaryIntent, secondaryIntents: [], confidence: 0.99,
-          requestsMutation: initial || isReason, asksInformation: false, confirmation: message === row.yes ? 'affirmed' : 'none',
+          requestsMutation: actionable, asksInformation: primaryIntent === 'booking_policy_question', confirmation: message === row.yes ? 'affirmed' : 'none',
           continuesActiveBooking: false, language: row.language, resolvedQuestion: message,
-          referencesResolved: false, languageSwitch: false, bookingRequest: { serviceMention: '', affirmative: initial },
+          referencesResolved: false, languageSwitch: false, bookingRequest: { serviceMention: '', affirmative: !!initial && actionable },
           mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' },
           evidence: [{ quote: message, intent: primaryIntent }] } };
       } },
@@ -73,7 +94,8 @@ function fixture(t: TestContext, row: typeof examples[number],
     semanticLanguageResolver: async () => ({ language: row.language, confidence: 1 }),
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
     postProcess: async () => {}, notifyCancellation: async () => true,
-    knowledgeSearch: forbidden, aiGenerate: forbidden, geminiGenerate: forbidden,
+    knowledgeSearch: initialRequest?.intent === 'booking_policy_question' ? async () => [] : forbidden,
+    aiGenerate: forbidden, geminiGenerate: forbidden,
     calendarAdapter: { getCalendarId: () => calendarId, getEvents: async () => calendarExists ? [event] : [],
       getEventById: async () => calendarExists ? event : null, checkSlots: forbidden, insertAppointment: forbidden,
       updateAppointment: forbidden, cancelAppointment: async (id: string, conditions: { ifMatch: string }) => {
@@ -105,15 +127,30 @@ function fixture(t: TestContext, row: typeof examples[number],
     t.mock.timers.tick(elapsed);
     await incidentInbound(boundary, 'telegram', text);
   };
-  return { turn, natural, sessionId, replies, summaries, actions, state: () => ({ calendarExists, databaseStatus }) };
+  return { turn, sessionId, replies, summaries, actions, state: () => ({ calendarExists, databaseStatus }) };
 }
 
-test('native semantic cancellation starts from a natural request with an owned appointment', async t => {
-  const f = fixture(t, examples[0], 'lookup');
-  await f.turn(f.natural);
-  assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason');
-  assert.deepEqual(f.actions, []);
-});
+for (const [language, text] of naturalRequests) {
+  test(`native natural cancellation request (${language}): ${text.split('\n')[0]}`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'lookup', { text, intent: 'cancellation' });
+    await f.turn(text);
+    assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason', f.replies.join('\n'));
+    assert.deepEqual(f.actions, []);
+    assert.deepEqual(f.state(), { calendarExists: true, databaseStatus: 'booked' });
+  });
+}
+
+for (const [language, text, intent] of nonActions) {
+  test(`native cancellation topic stays read-only (${language}): ${text}`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'lookup', { text, intent });
+    await f.turn(text);
+    assert.equal(boundary.cancellationState(f.sessionId), null, f.replies.join('\n'));
+    assert.deepEqual(f.actions, []);
+    assert.deepEqual(f.state(), { calendarExists: true, databaseStatus: 'booked' });
+  });
+}
 
 for (const row of examples) for (const confirm of [true, false]) {
   test(`native Telegram cancellation ${row.language} ${confirm ? 'confirmation and repeats' : 'rejection and stale confirmation'}`, async t => {
