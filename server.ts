@@ -17495,11 +17495,18 @@ function bookingPresentationLanguageMatches(prose: string, language: string): bo
     }));
 }
 
+const verifiedCancellationDelivery = new AsyncLocalStorage<{ sessionId: string; reply: string }>();
+
+function isVerifiedCancellationDelivery(sessionId: string, reply: string): boolean {
+  const delivery = verifiedCancellationDelivery.getStore();
+  return delivery?.sessionId === sessionId && delivery.reply === reply;
+}
+
 function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLanguage?: string, toneConfig?: unknown, presentationFacts?: BookingReplyFacts, presentationFallback?: string): string {
-  const raw = suppressBookingCtaDuringSupportTurn(
-    sessionId,
-    String(reply || "").trim()
-  );
+  const text = String(reply || "").trim();
+  // A verified terminal outcome outranks an earlier booking snapshot.
+  if (isVerifiedCancellationDelivery(sessionId, text)) return text;
+  const raw = suppressBookingCtaDuringSupportTurn(sessionId, text);
   // When the caller has resolved the language for this inbound turn, that immutable
   // turn decision must win over mutable/restored session state. Send-only callers that
   // have no turn language continue to use the stored flow language.
@@ -17564,13 +17571,10 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
   if (information?.sessionId === sessionId && information.manifest?.text === raw && !containsWebOperationSuccess(raw)) return raw;
   if (nativeIntakeScope.getStore()?.managedReply?.catalogText === raw && !containsWebOperationSuccess(raw)) return raw;
 
-  // Only exact server-rendered cancellation prose gets this preservation path.
-  // Model prose cannot register a confirmation or a verified completion.
+  // Only the exact server-rendered cancellation confirmation is preserved.
   const cancellation = getCancellationContext(sessionId);
   if (pendingCancellationDelivery() && cancellationDeliveryTextComplete(raw)) return raw;
   if (cancellation?.confirmation?.language === language && cancellation.confirmation.reply === raw) return raw;
-  if (cancellation?.lastOperation === 'completed' && raw === formatCancellationSuccess(language,
-    cancellation.feeApplies, cancellation.feeAmount, cancellation.currency)) return raw;
 
   // Configured service names and customer-supplied identity values can legitimately
   // be in another language. Integrity checks above still validate the raw reply;
@@ -20013,7 +20017,8 @@ async function handleUnifiedBookingEngine(params: UnifiedBookingEngineParams): P
         }
 
         let finalReply = String(reply || "").trim();
-        if (semanticRouteScope.getStore()?.clarificationReply === finalReply) return params.send(finalReply);
+        if (semanticRouteScope.getStore()?.clarificationReply === finalReply ||
+            isVerifiedCancellationDelivery(params.sessionId, finalReply)) return params.send(finalReply);
         const isFirstIdentityReply = await isFirstAssistantReplyInConversationWindow(
           params.recipientUserId,
           params.postProcessPlatform,
@@ -22662,22 +22667,18 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       lastOperation: "completed",
       savedAt: Date.now()
     };
-    const localizedSuccessReply = formatCancellationSuccess(
+    const previousBooking = getRecentCompletedBooking(sessionId)?.bookingOperation;
+    if (previousBooking?.ok && String(previousBooking.bookingId) === String(appointmentId) &&
+        String(previousBooking.businessId) === businessId &&
+        normalizePlatformName(previousBooking.sourceChannel) === stateOwner.platform) {
+      delete recentlyCompletedBookings[sessionId];
+    }
+    const successReply = formatCancellationSuccess(
       context.language,
       context.feeApplies,
       context.feeAmount,
       context.currency
     );
-    let successReply = localizedSuccessReply;
-    try {
-      successReply = guardCustomerFacingReply(
-        sessionId,
-        localizedSuccessReply,
-        context.language
-      );
-    } catch {
-      successReply = localizedSuccessReply;
-    }
     const completedCancellation: CompletedCancellationResult = {
       completedAt: Date.now(),
       businessId,
@@ -22699,7 +22700,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     try {
       completedCancellation.replyAttempted = true;
       logCancellationDiagnostic({ successReplyAttempted: true });
-      const deliveryResult = await send(successReply);
+      const deliveryResult = await verifiedCancellationDelivery.run(
+        { sessionId, reply: successReply }, () => send(successReply)
+      );
       if (deliveryResult === false) {
         throw new Error("customer_success_delivery_failed");
       }
@@ -32714,7 +32717,11 @@ async function processWhatsAppMessageClaimedInternal(
     const clarify = semanticRouteScope.getStore()?.decision?.lane === 'clarify' && semanticDecisionApplies(textMessage);
     const whatsappRoutingPlan = clarify ? { authoritativeStatePresent: true, intent: 'normal' as const }
       : await planWhatsAppStateFirstRouting(chatId, textMessage, businessConfig);
-    const whatsappHasAuthoritativeState = whatsappRoutingPlan.authoritativeStatePresent;
+    const whatsappHasAuthoritativeState = whatsappRoutingPlan.authoritativeStatePresent || Boolean(
+      await deterministicCancellationReply(
+        routingAppointmentOwner(chatId, businessConfig, "whatsapp", from), null, textMessage
+      )
+    );
     let whatsappUnifiedAttempted = false;
     if (whatsappHasAuthoritativeState) {
       whatsappUnifiedAttempted = true;

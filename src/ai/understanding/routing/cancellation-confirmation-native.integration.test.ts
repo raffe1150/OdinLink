@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend } from '../../../../tests/helpers/p0-incident-knowledge';
+import { incidentChannels, incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend, type IncidentChannel } from '../../../../tests/helpers/p0-incident-knowledge';
 import { SemanticRoutingRuntime, readSemanticRoutingConfig, type RoutingBookingSummary } from './runtime';
 import { normalizeConversationText } from '../../booking-intelligence';
 
@@ -38,7 +38,8 @@ const nonActions = [
 ] as const;
 
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' }) {
+  operation: 'lookup' | 'cancellation', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' },
+  channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database') {
   boundary.reset();
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-07-01T10:00:00Z') });
   const saved = { ...incidentConfig };
@@ -52,30 +53,33 @@ function fixture(t: TestContext, row: typeof examples[number],
     boundary.reset();
   });
 
-  const sessionId = incidentSession(boundary, 'telegram', recipient);
+  const sessionId = incidentSession(boundary, channel, recipient);
   const appointment = {
     id: 'owned-row', calendarEventId: 'owned-event', source: 'appointments_table', customerName: 'Synthetic Name',
-    phone: '0700000031', platform: 'telegram', userId: recipient, businessId: '77',
+    phone: '0700000031', platform: channel, userId: recipient, businessId: '77',
     service: 'Frame fitting', start: '2026-07-02T15:00:00.000Z', end: '2026-07-02T15:40:00.000Z', status: 'booked',
   };
   const event = { id: appointment.calendarEventId, etag: '"exact-version"', status: 'confirmed',
     start: { dateTime: appointment.start }, end: { dateTime: appointment.end },
-    extendedProperties: { private: { platform: 'telegram', userId: recipient, businessId: '77' } },
+    extendedProperties: { private: { platform: channel, userId: recipient, businessId: '77' } },
   };
   let calendarExists = true;
   let databaseStatus = 'booked';
   const actions: string[] = [];
   const replies: string[] = [];
+  const notifications: string[] = [];
   const summaries = new Map<string, RoutingBookingSummary | null>();
   t.mock.method(globalThis, 'fetch', async (input, options) => {
     replies.push(interceptedIncidentSend(input, options));
-    return Response.json({ ok: true, result: { message_id: replies.length, chat: { id: Number(recipient) } } });
+    return Response.json(channel === 'telegram'
+      ? { ok: true, result: { message_id: replies.length, chat: { id: Number(recipient) } } }
+      : { message_id: String(replies.length), recipient_id: recipient, messages: [{ id: `wamid.synthetic-${replies.length}` }], contacts: [{ wa_id: recipient }] });
   });
   const forbidden = async () => { assert.fail('Unexpected unmanaged call or booking mutation'); };
   boundary.configure({
     semanticRoutingRuntime: new SemanticRoutingRuntime({
       config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '77',
-        ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `77:telegram:${recipient}` }),
+        ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `77:${channel}:${recipient}` }),
       classifier: { classify: async ({ message, booking }) => {
         summaries.set(message.trim(), booking);
         const initial = initialRequest && normalizeConversationText(message) === normalizeConversationText(initialRequest.text);
@@ -93,7 +97,8 @@ function fixture(t: TestContext, row: typeof examples[number],
     }),
     semanticLanguageResolver: async () => ({ language: row.language, confidence: 1 }),
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
-    postProcess: async () => {}, notifyCancellation: async () => true,
+    postProcess: async () => {},
+    notifyCancellation: async () => { notifications.push('owner'); return true; },
     knowledgeSearch: initialRequest?.intent === 'booking_policy_question' ? async () => [] : forbidden,
     aiGenerate: forbidden, geminiGenerate: forbidden,
     calendarAdapter: { getCalendarId: () => calendarId, getEvents: async () => calendarExists ? [event] : [],
@@ -109,7 +114,7 @@ function fixture(t: TestContext, row: typeof examples[number],
       verifyEventDeleted: async (id: string) => {
         assert.equal(id, appointment.calendarEventId);
         actions.push('verify_calendar');
-        return !calendarExists;
+        return unverified !== 'calendar' && !calendarExists;
       },
     },
     validateAppointment: async () => ({ ...appointment, status: databaseStatus }),
@@ -118,16 +123,17 @@ function fixture(t: TestContext, row: typeof examples[number],
       assert.equal(selected.userId, recipient);
       assert.equal(databaseStatus, 'booked');
       actions.push('update_database');
+      if (unverified === 'database') return null;
       databaseStatus = 'cancelled';
-      return { id: appointment.id, business_id: 77, platform: 'telegram', user_id: recipient, status: databaseStatus };
+      return { id: appointment.id, business_id: 77, platform: channel, user_id: recipient, status: databaseStatus };
     },
   } as never);
-  boundary.seedOwnedAppointment({ sessionId, platform: 'telegram', userId: recipient, businessConfig: config, appointment, operation });
+  boundary.seedOwnedAppointment({ sessionId, platform: channel, userId: recipient, businessConfig: config, appointment, operation });
   const turn = async (text: string, elapsed = 2000) => {
     t.mock.timers.tick(elapsed);
-    await incidentInbound(boundary, 'telegram', text);
+    await incidentInbound(boundary, channel, text);
   };
-  return { turn, sessionId, replies, summaries, actions, state: () => ({ calendarExists, databaseStatus }) };
+  return { turn, sessionId, replies, notifications, summaries, actions, state: () => ({ calendarExists, databaseStatus }) };
 }
 
 for (const [language, text] of naturalRequests) {
@@ -197,23 +203,60 @@ test('native Telegram cancellation rejects a confirmation from the prompt delive
   assert.equal(f.actions.filter(action => action === 'delete').length, 1);
 });
 
-test('native Telegram confirms cancellation of a recently completed booking', async t => {
-  const row = examples[0];
-  const text = 'Min planering ändrades, jag behöver avboka besöket. Kan ni ordna det?';
-  const f = fixture(t, row, 'lookup', { text, intent: 'cancellation' });
+const cancellationReplies: Record<string, string> = {
+  sv: 'Din bokning är nu avbokad. ✅',
+  en: 'Your appointment has been cancelled. ✅',
+  de: 'Ihr Termin wurde storniert. ✅',
+  es: 'Tu cita ha sido cancelada. ✅',
+  fa: 'رزرو شما با موفقیت لغو شد. ✅',
+  ar: 'تم إلغاء موعدك. ✅',
+};
+
+async function reachRecentBookingCancellation(f: ReturnType<typeof fixture>, row: typeof examples[number],
+  text: string, channel: IncidentChannel, recentBookingId = 'owned-row') {
   await f.turn(text);
   assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason');
   await f.turn(row.reason);
-  assert.ok(boundary.cancellationState(f.sessionId)?.confirmation?.deliveredAt);
-  boundary.seedRecentCompletedBooking(f.sessionId, 'sv', {
-    ok: true, bookingId: 'owned-row', businessId: '77', serviceName: 'Frame fitting',
+  assert.ok(boundary.cancellationState(f.sessionId)?.confirmation?.deliveredAt, f.replies.join('\n'));
+  boundary.seedRecentCompletedBooking(f.sessionId, row.language, {
+    ok: true, bookingId: recentBookingId, businessId: '77', serviceName: 'Frame fitting',
     startTime: '2026-07-02T15:00:00.000Z', customerName: 'Synthetic Name',
-    customerPhone: '0700000031', sourceChannel: 'telegram',
+    customerPhone: '0700000031', sourceChannel: channel,
   }, 40);
-  await f.turn(row.yes);
-  assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
-  const replies = f.replies.length;
-  await f.turn(row.yes);
-  assert.equal(f.replies.length, replies, 'completed confirmation is suppressed');
-  assert.deepEqual(f.actions, ['delete', 'verify_calendar', 'update_database', 'verify_calendar']);
-});
+}
+
+for (const channel of incidentChannels) {
+  for (const row of channel === 'telegram' ? examples : [examples[0]]) {
+    test(`native ${channel}/${row.language} delivers verified cancellation with recent booking state`, async t => {
+      const text = naturalRequests.find(([language]) => language === row.language)![1];
+      const f = fixture(t, row, 'lookup', { text, intent: 'cancellation' }, channel);
+      await reachRecentBookingCancellation(f, row, text, channel, row.language === 'en' ? 'another-owned-row' : 'owned-row');
+      const replies = f.replies.length;
+      await f.turn(row.yes);
+      assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
+      assert.deepEqual(f.replies.slice(replies), [cancellationReplies[row.language]]);
+      assert.deepEqual(f.notifications, ['owner']);
+      await f.turn(row.yes);
+      assert.equal(f.replies.length, replies + 1, 'completed confirmation is suppressed');
+      assert.deepEqual(f.actions, ['delete', 'verify_calendar', 'update_database', 'verify_calendar']);
+    });
+  }
+}
+
+for (const unverified of ['calendar', 'database'] as const) {
+  test(`native Telegram reports no success when ${unverified} cancellation is unverified`, async t => {
+    const row = examples[0];
+    const text = naturalRequests[0][1];
+    const f = fixture(t, row, 'lookup', { text, intent: 'cancellation' }, 'telegram', unverified);
+    await reachRecentBookingCancellation(f, row, text, 'telegram');
+    const replies = f.replies.length;
+    await f.turn(row.yes);
+    assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'booked' });
+    assert.equal(f.replies.length, replies + 1);
+    assert.match(f.replies.at(-1)!, /^Jag kan inte verifiera avbokningens slutliga status/u);
+    assert.deepEqual(f.notifications, []);
+    assert.deepEqual(f.actions, unverified === 'calendar'
+      ? ['delete', 'verify_calendar']
+      : ['delete', 'verify_calendar', 'update_database']);
+  });
+}
