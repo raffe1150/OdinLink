@@ -38,8 +38,9 @@ const nonActions = [
 ] as const;
 
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation' | 'reschedule', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string },
-  channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database') {
+  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string },
+  channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database',
+  lifecycle?: { booking: string; move: string; cancel: string }) {
   boundary.reset();
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-07-01T10:00:00Z') });
   const saved = { ...incidentConfig };
@@ -47,6 +48,10 @@ function fixture(t: TestContext, row: typeof examples[number],
     language: row.language, googleCalendarId: calendarId, allowCancellation: true, cancellationDeadlineMinutes: 45,
     cancellationFeeEnabled: false, cancellationFeeAmount: 0, cancellationFeeCurrency: 'SEK',
     workingHours: { ...incidentConfig.workingHours, thursday: [{ start: '09:00', end: '20:00' }] },
+  });
+  if (lifecycle) Object.assign(config, {
+    services: [{ id: 'frames', name: 'Frame fitting', durationMinutes: 40 }], defaultBookingService: 'Frame fitting',
+    workingHours: { ...config.workingHours, thursday: [{ start: '14:00', end: '20:00' }] },
   });
   t.after(() => {
     for (const key of Object.keys(incidentConfig)) delete (incidentConfig as Record<string, unknown>)[key];
@@ -66,14 +71,29 @@ function fixture(t: TestContext, row: typeof examples[number],
   };
   let databaseStart = appointment.start;
   let databaseEnd = appointment.end;
-  let calendarExists = true;
+  let calendarExists = !lifecycle;
   let databaseStatus = 'booked';
   const actions: string[] = [];
   const replies: string[] = [];
   const notifications: string[] = [];
+  let failedCustomerReceipt: 'connect' | 'ambiguous' | 'wrong_recipient' | null = null;
+  let ownerNotificationSucceeds = true;
+  let customerReceiptAttempts = 0;
   const summaries = new Map<string, RoutingBookingSummary | null>();
   t.mock.method(globalThis, 'fetch', async (input, options) => {
-    replies.push(interceptedIncidentSend(input, options));
+    const reply = interceptedIncidentSend(input, options);
+    if (reply === cancellationReplies[row.language]) {
+      customerReceiptAttempts++;
+      const failure = failedCustomerReceipt;
+      failedCustomerReceipt = null;
+      if (failure === 'connect' || failure === 'ambiguous') {
+        throw new TypeError('fetch failed', { cause: { code: failure === 'connect' ? 'UND_ERR_CONNECT_TIMEOUT' : 'ECONNRESET' } });
+      }
+      if (failure === 'wrong_recipient') {
+        return Response.json({ ok: true, result: { message_id: 1, chat: { id: 55 } } });
+      }
+    }
+    replies.push(reply);
     return Response.json(channel === 'telegram'
       ? { ok: true, result: { message_id: replies.length, chat: { id: Number(recipient) } } }
       : { message_id: String(replies.length), recipient_id: recipient, messages: [{ id: `wamid.synthetic-${replies.length}` }], contacts: [{ wa_id: recipient }] });
@@ -85,6 +105,17 @@ function fixture(t: TestContext, row: typeof examples[number],
         ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `77:${channel}:${recipient}` }),
       classifier: { classify: async ({ message, booking }) => {
         summaries.set(message.trim(), booking);
+        if (lifecycle) {
+          const matches = (text: string) => message === normalizeConversationText(text);
+          const intent = matches(lifecycle.booking) ? 'new_booking' : matches(lifecycle.move) ? 'reschedule'
+            : matches(lifecycle.cancel) ? 'cancellation' : message === row.yes ? 'confirmation' : 'booking_continuation';
+          const affirmative = ['new_booking', 'reschedule', 'cancellation'].includes(intent);
+          return { output: { primaryIntent: intent, secondaryIntents: [], confidence: 0.99,
+            requestsMutation: affirmative, asksInformation: false, confirmation: intent === 'confirmation' ? 'affirmed' : 'none',
+            continuesActiveBooking: intent === 'booking_continuation', language: row.language, resolvedQuestion: message,
+            referencesResolved: false, languageSwitch: false, bookingRequest: { serviceMention: intent === 'new_booking' ? 'Frame fitting' : '', affirmative },
+            mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, evidence: [{ quote: message, intent }] } };
+        }
         const initial = initialRequest && normalizeConversationText(message) === normalizeConversationText(initialRequest.text);
         const isReason = !initial && message !== row.yes && message !== row.no;
         const primaryIntent = initial ? initialRequest.intent : isReason ? initialRequest?.followUpIntent ?? 'cancellation'
@@ -101,11 +132,21 @@ function fixture(t: TestContext, row: typeof examples[number],
     semanticLanguageResolver: async () => ({ language: row.language, confidence: 1 }),
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
     postProcess: async () => {},
-    notifyCancellation: async () => { notifications.push('owner'); return true; },
+    notifyCancellation: async () => { notifications.push('owner'); return ownerNotificationSucceeds; },
     knowledgeSearch: initialRequest?.intent === 'booking_policy_question' ? async () => [] : forbidden,
     aiGenerate: forbidden, geminiGenerate: forbidden,
     calendarAdapter: { getCalendarId: () => calendarId, getEvents: async () => calendarExists ? [event] : [],
-      getEventById: async () => calendarExists ? event : null, checkSlots: forbidden, insertAppointment: forbidden,
+      getEventById: async () => calendarExists ? event : null, checkSlots: forbidden,
+      insertAppointment: lifecycle ? async (name: string, phone: string, _service: string, start: string, duration: number) => {
+        assert.equal(calendarExists, false);
+        actions.push('create_calendar');
+        appointment.customerName = name;
+        appointment.phone = phone;
+        calendarExists = true;
+        event.start.dateTime = new Date(start).toISOString();
+        event.end.dateTime = new Date(new Date(start).getTime() + duration * 60_000).toISOString();
+        return { success: true, event };
+      } : forbidden,
       updateAppointment: async (id: string, start: string, duration: number) => {
         assert.equal(id, appointment.calendarEventId);
         actions.push('move_calendar');
@@ -126,6 +167,21 @@ function fixture(t: TestContext, row: typeof examples[number],
         return unverified !== 'calendar' && !calendarExists;
       },
     },
+    ...(lifecycle ? {
+      readAppointmentLookupRows: async (businessId: string, from: string, to: string) =>
+        calendarExists && businessId === '77' && databaseStart >= from && databaseStart <= to
+          ? [{ id: appointment.id, business_id: 77, platform: channel, user_id: recipient, service: appointment.service,
+            customer_name: appointment.customerName, phone_number: appointment.phone, start_time: databaseStart, end_time: databaseEnd, status: databaseStatus }] : [],
+      recordAppointment: async () => {
+        actions.push('create_database');
+        databaseStart = event.start.dateTime;
+        databaseEnd = event.end.dateTime;
+        return { id: appointment.id, business_id: 77, platform: channel, user_id: recipient, service: appointment.service,
+          start_time: databaseStart, end_time: databaseEnd, status: databaseStatus };
+      },
+      notifyBooking: async () => true,
+      notifyReschedule: async () => true,
+    } : {}),
     validateAppointment: async () => ({ ...appointment, start: databaseStart, end: databaseEnd, status: databaseStatus }),
     updateAppointmentRow: async (selected: typeof appointment, start: string, end: string) => {
       assert.equal(selected.id, appointment.id);
@@ -145,12 +201,16 @@ function fixture(t: TestContext, row: typeof examples[number],
       return { id: appointment.id, business_id: 77, platform: channel, user_id: recipient, status: databaseStatus };
     },
   } as never);
-  boundary.seedOwnedAppointment({ sessionId, platform: channel, userId: recipient, businessConfig: config, appointment, operation, selectedNewStartTime: initialRequest?.selected });
+  if (operation !== 'new_booking') {
+    boundary.seedOwnedAppointment({ sessionId, platform: channel, userId: recipient, businessConfig: config, appointment, operation, selectedNewStartTime: initialRequest?.selected });
+  }
   const turn = async (text: string, elapsed = 2000) => {
     t.mock.timers.tick(elapsed);
     await incidentInbound(boundary, channel, text);
   };
-  return { turn, sessionId, replies, notifications, summaries, actions, moved: () => ({ calendarStart: event.start.dateTime, databaseStart }), state: () => ({ calendarExists, databaseStatus }) };
+  return { turn, sessionId, replies, notifications, summaries, actions,
+    failReceipt: (fault: 'connect' | 'ambiguous' | 'wrong_recipient') => { failedCustomerReceipt = fault; },
+    failOwner: () => { ownerNotificationSucceeds = false; }, receiptAttempts: () => customerReceiptAttempts, moved: () => ({ calendarStart: event.start.dateTime, databaseStart }), state: () => ({ calendarExists, databaseStatus }) };
 }
 
 for (const [language, text] of naturalRequests) {
@@ -368,3 +428,88 @@ test('native Telegram requests explicit consent after a conditional reschedule r
   assert.deepEqual(f.moved(), { calendarStart: oldStart, databaseStart: oldStart });
   assert.deepEqual(f.actions, []);
 });
+
+test('native Arabic cancellation retries a Telegram failure before a connection is established', async t => {
+  const row = examples[5];
+  const f = fixture(t, row, 'cancellation');
+  await f.turn(row.reason);
+  f.failReceipt('connect');
+  f.failOwner();
+  const replies = f.replies.length;
+  await f.turn(row.yes);
+  assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
+  assert.deepEqual(f.notifications, ['owner']);
+  assert.deepEqual(f.replies.slice(replies), [cancellationReplies.ar]);
+  assert.equal(f.receiptAttempts(), 2);
+  await f.turn(row.yes);
+  assert.equal(f.receiptAttempts(), 2);
+  assert.deepEqual(f.actions, ['delete', 'verify_calendar', 'update_database', 'verify_calendar']);
+});
+
+for (const failure of ['ambiguous', 'wrong_recipient'] as const) {
+  test(`native Arabic cancellation can recover its receipt after ${failure} without repeating the mutation`, async t => {
+    const row = examples[5];
+    const f = fixture(t, row, 'cancellation');
+    await f.turn(row.reason);
+    f.failReceipt(failure);
+    const replies = f.replies.length;
+    await f.turn(row.yes);
+    assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
+    assert.deepEqual(f.notifications, ['owner']);
+    assert.equal(f.receiptAttempts(), 1);
+    assert.equal(f.replies.length, replies);
+    await f.turn(failure === 'ambiguous' ? 'هل تم إلغاء موعدي؟' : row.yes);
+    assert.deepEqual(f.replies.slice(replies), [cancellationReplies.ar]);
+    assert.equal(f.receiptAttempts(), 2);
+    await f.turn(row.yes);
+    assert.equal(f.receiptAttempts(), 2);
+    assert.deepEqual(f.notifications, ['owner']);
+    assert.deepEqual(f.actions, ['delete', 'verify_calendar', 'update_database', 'verify_calendar']);
+  });
+}
+
+const localizedBookings = [
+  ['sv', 'Jag vill boka Frame fitting imorgon. Vilka tider är lediga?', 'Jag heter Elsa Lind och mitt nummer är 0700000051.'],
+  ['en', 'I want to book Frame fitting tomorrow. What times are available?', 'My name is Mira Holt and my phone number is 0700000020.'],
+  ['de', 'Ich möchte Frame fitting morgen buchen. Welche Zeiten sind frei?', 'Mein Name ist Lena Vogt und meine Nummer ist 0700000030.'],
+  ['es', 'Quiero reservar Frame fitting mañana. ¿Qué horas están disponibles?', 'Me llamo Ana Ruiz y mi número es 0700000040.'],
+  ['fa', 'می‌خواهم فردا Frame fitting رزرو کنم. چه ساعت‌هایی خالی است؟', 'اسم من مینا احمدی است و شماره تلفنم ۰۷۰۰۰۰۰۰۵۰ است.'],
+  ['ar', 'أريد حجز Frame fitting غدا. ما المواعيد المتاحة؟', 'اسمي نور سالم ورقم هاتفي هو ٠٧٠٠٠٠٠٠٦٠.'],
+] as const;
+
+for (const [language, booking, contact] of localizedBookings) {
+  test(`native Telegram/${language}: book, reschedule and cancel the same verified appointment`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const [, moveRequest, confirmMove, movedReply] = moveExamples.find(example => example[0] === language)!;
+    const move = moveRequest.replace(/17:00|۱۷:۰۰/u, '14:15');
+    const cancel = naturalRequests.find(([lang]) => lang === language)![1];
+    const f = fixture(t, row, 'new_booking', undefined, 'telegram', undefined, { booking, move, cancel });
+    await f.turn(booking);
+    assert.equal(boundary.pendingStateSnapshot(f.sessionId)?.status, 'awaiting_time_selection', f.replies.at(-1));
+    await f.turn('14:15');
+    assert.equal(boundary.pendingStateSnapshot(f.sessionId)?.status, 'awaiting_confirmation', f.replies.at(-1));
+    await f.turn(row.yes);
+    assert.equal(boundary.pendingStateSnapshot(f.sessionId)?.status, 'awaiting_contact', f.replies.at(-1));
+    await f.turn(contact);
+    assert.deepEqual(f.actions, ['create_calendar', 'create_database'], f.replies.at(-1));
+    assert.deepEqual(f.moved(), { calendarStart: '2026-07-02T12:15:00.000Z', databaseStart: '2026-07-02T12:15:00.000Z' });
+    await f.turn(move);
+    assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+    await f.turn(confirmMove);
+    assert.match(f.replies.at(-1) || '', movedReply);
+    assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
+    await f.turn(cancel);
+    assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason', f.replies.at(-1));
+    await f.turn(row.reason);
+    assert.ok(boundary.cancellationState(f.sessionId)?.confirmation?.deliveredAt, f.replies.at(-1));
+    if (language === 'ar') f.failReceipt('connect');
+    await f.turn(row.yes);
+    assert.equal(f.replies.at(-1), cancellationReplies[language]);
+    await f.turn(row.yes);
+    assert.equal(f.receiptAttempts(), language === 'ar' ? 2 : 1);
+    assert.deepEqual(f.notifications, ['owner']);
+    assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
+    assert.deepEqual(f.actions, ['create_calendar', 'create_database', 'move_calendar', 'move_database',
+      'delete', 'verify_calendar', 'update_database', 'verify_calendar']);
+  });
+}

@@ -1768,6 +1768,7 @@ type Priority1hTestDependencies = {
   supabaseClient?: any;
   recordAppointment?: (params: any) => Promise<any | null>;
   validateAppointment?: (appointment: any) => Promise<any | null>;
+  readAppointmentLookupRows?: (businessId: string, from: string, to: string) => Promise<any[]>;
   updateAppointmentRow?: (appointment: any, start: string, end: string) => Promise<any | null>;
   cancelAppointmentRow?: (appointment: any) => Promise<any | null>;
   claimOperation?: (params: any) => Promise<any>;
@@ -4422,18 +4423,18 @@ async function findCustomerAppointments(
   // First use OdinLink's own appointment records. This is the most reliable identity match
   // for Instagram/Messenger because Google Calendar events may not contain the channel id
   // for older bookings. Fall back to Google Calendar below.
-  if (supabase && businessId) {
+  if ((supabase || priority1hTestDependencies?.readAppointmentLookupRows) && businessId) {
     try {
-      let query = supabase
-        .from("appointments")
-        .select("id,customer_name,phone_number,platform,user_id,service,start_time,end_time,status,business_id")
-        .eq("business_id", String(businessId))
-        .gte("start_time", new Date(rangeStartMs).toISOString())
-        .lte("start_time", new Date(rangeEndMs).toISOString())
-        .order("start_time", { ascending: true })
-        .limit(50);
-
-      const { data: dbRows, error: dbError } = await query;
+      const from = new Date(rangeStartMs).toISOString(), to = new Date(rangeEndMs).toISOString();
+      const { data: dbRows, error: dbError } = priority1hTestDependencies?.readAppointmentLookupRows
+        ? { data: await priority1hTestDependencies.readAppointmentLookupRows(String(businessId), from, to), error: null }
+        : await supabase.from("appointments")
+          .select("id,customer_name,phone_number,platform,user_id,service,start_time,end_time,status,business_id")
+          .eq("business_id", String(businessId))
+          .gte("start_time", from)
+          .lte("start_time", to)
+          .order("start_time", { ascending: true })
+          .limit(50);
       if (dbError) throw dbError;
 
       const securelyScopedRows = normalizedPlatform === "messenger"
@@ -5805,28 +5806,40 @@ function isCancellationReasonReply(context: CancellationContext, text: string): 
     !isBusinessInformationQuestion(text) && !isExplicitBusinessActionRequest(text);
 }
 
+function requestsMissedCancellationReceipt(result: CompletedCancellationResult, sessionId: string, text: string): boolean {
+  const previous = chatSessions[sessionId]?.at(-1);
+  return result.platform === 'telegram' && result.replyAttempted && !result.replySent && Boolean(result.confirmationPrompt) &&
+    previous?.role === 'assistant' && previous.content === result.confirmationPrompt &&
+    (isCancellationConfirmation(text) || (/[?؟]/u.test(text) && isCompletedCancellationStatusQuestion(text)));
+}
+
 async function deterministicAppointmentReply(owner: AppointmentStateOwner, pending: any, text: string): Promise<RouteDecision | null> {
   const active = ownedCancellationContext(owner);
   const reschedule = active ? null : ownedRescheduleContext(owner);
   if (reschedule && (isCancellationRejection(text) || isRescheduleConfirmation(text) || affirmativeRescheduleClock(text)))
     return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
       order: ['booking'], reason: 'owned_reschedule_reply' };
-  const completedReschedule = !active && !reschedule && !pending ? ownedCompletedReschedule(owner) : null;
-  if (completedReschedule && isRescheduleAffirmativeForTime(text, completedReschedule.newStartTime))
-    return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
-      order: ['booking'], reason: 'completed_reschedule_reply' };
   const confirm = isCancellationConfirmation(text);
-  if (!confirm && !isCancellationRejection(text) && !(active && isCancellationReasonReply(active, text))) return null;
-  if (!active) {
-    const previous = chatSessions[owner.sessionId]?.at(-1);
-    if (!confirm || pending || hasAppointmentConversationState(owner.sessionId) || previous?.role !== 'assistant') return null;
-    const completed = await getRecentCompletedCancellation(owner);
-    if (!completed?.replySent || previous.content !== completed.successReply) return null;
+  if (!active && !reschedule && !pending) {
+    if (!hasAppointmentConversationState(owner.sessionId) &&
+        (confirm || owner.platform === 'telegram' && /[?؟]/u.test(text) && isCompletedCancellationStatusQuestion(text))) {
+      const completed = await getRecentCompletedCancellation(owner);
+      const previous = chatSessions[owner.sessionId]?.at(-1);
+      if (completed && (requestsMissedCancellationReceipt(completed, owner.sessionId, text) ||
+          confirm && completed.replySent && previous?.role === 'assistant' && previous.content === completed.successReply))
+        return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
+          order: ['booking'], reason: 'completed_cancellation_reply' };
+    }
+    const completedReschedule = ownedCompletedReschedule(owner);
+    if (completedReschedule && isRescheduleAffirmativeForTime(text, completedReschedule.newStartTime))
+      return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
+        order: ['booking'], reason: 'completed_reschedule_reply' };
   }
+  if (!active || !(confirm || isCancellationRejection(text) || isCancellationReasonReply(active, text))) return null;
   // This only hands the literal message to the engine. A delivered, current
   // confirmation receipt and fresh ownership/policy checks still own mutation.
   return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
-    order: ['booking'], reason: active ? 'owned_cancellation_reply' : 'completed_cancellation_reply' };
+    order: ['booking'], reason: 'owned_cancellation_reply' };
 }
 
 function semanticRoutingConversation(owner: AppointmentStateOwner, pending: any, history: readonly any[], sequence?: number): RoutingConversation {
@@ -7916,6 +7929,7 @@ type CompletedCancellationResult = {
   operationType: "cancel";
   language: string;
   successReply: string;
+  confirmationPrompt?: string;
   replyAttempted: boolean;
   replySent: boolean;
 };
@@ -15502,14 +15516,18 @@ type MessengerReminderAuthorization = {
 };
 
 /** Bound text dispatch and response-body consumption; abort is ambiguous, never retried. */
-async function fetchNativeKnowledgeText(input: string, init: RequestInit): Promise<Response> {
+async function fetchNativeKnowledgeText(input: string, init: RequestInit, canDispatch?: () => boolean): Promise<Response> {
+  const dispatch = (options: RequestInit) => {
+    if (canDispatch && !canDispatch()) throw new Error('telegram_cancellation_reply_superseded');
+    return fetch(input, options);
+  };
   const recoverySignal = nativeIntakeScope.getStore()?.managedReply?.recoverySignal;
   if (recoverySignal) init = { ...init, redirect: 'error', signal: recoverySignal };
   else if (trialEnforced()) init = { ...init, redirect: 'error' };
   const timing=nativeKnowledgeTiming();
   if (!timing) {
     if(!await trialSendAllowed(input,init))throw Error('controlled_trial_delivery_denied');
-    return observeProviderDispatch(input, init, () => fetch(input,init));
+    return observeProviderDispatch(input, init, () => dispatch(init));
   }
   const state=knowledgeTurnScope.getStore();
   let authorizationDeadlineAt=Infinity;
@@ -15545,11 +15563,62 @@ async function fetchNativeKnowledgeText(input: string, init: RequestInit): Promi
       }
     }
     signal.throwIfAborted();
-    const response=await observeProviderDispatch(input, init, () => fetch(input,{...init,signal: recoverySignal ? AbortSignal.any([signal, recoverySignal]) : signal}));
+    const response=await observeProviderDispatch(input, init, () => dispatch({...init,signal: recoverySignal ? AbortSignal.any([signal, recoverySignal]) : signal}));
     const body=await response.arrayBuffer();
     signal.throwIfAborted();
     return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
   },authorizationDeadlineAt);
+}
+
+const TELEGRAM_PRECONNECT_ERRORS = new Set(['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function telegramConnectionWasNeverEstablished(error: unknown): boolean {
+  const cause = error instanceof Error ? error.cause : null;
+  const beforeConnect = (failure: unknown) => failure !== null && typeof failure === 'object' &&
+    'code' in failure && typeof failure.code === 'string' && TELEGRAM_PRECONNECT_ERRORS.has(failure.code);
+  return cause instanceof AggregateError
+    ? cause.errors.length > 0 && cause.errors.every(beforeConnect)
+    : beforeConnect(cause);
+}
+
+async function sendTelegramCancellationReceipt(token: string, recipient: string, text: string, config: any,
+  current: () => boolean): Promise<boolean> {
+  const url = `https://api.telegram.org/bot${token}/sendMessage`;
+  // Telegram has no sendMessage idempotency key. Only a proven connection
+  // setup failure can be replayed automatically; a lost acknowledgement cannot.
+  for (let attempt = 1; attempt <= 2 && current(); attempt++) {
+    let preconnect = false;
+    try {
+      const outcome = await knowledgeOperation(async signal => {
+        let response: Response;
+        try {
+          response = await timeBusinessInformationDelivery(recipient, () => {
+            if (!current()) throw new Error('telegram_cancellation_reply_superseded');
+            return fetchNativeKnowledgeText(url, {
+              method: 'POST', redirect: 'error', signal, headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: recipient, text }),
+            }, () => current() && !signal.aborted);
+          });
+        } catch (error) {
+          preconnect = !signal.aborted && telegramConnectionWasNeverEstablished(error);
+          throw error;
+        }
+        const delivery = classifyNativeSendResponse('telegram', recipient, response, await response.json().catch(() => null));
+        recordBusinessInformationSendResult(response, delivery.kind === 'API_ACCEPTED');
+        return delivery;
+      }, { timeoutMs: KNOWLEDGE_OPERATION_LIMITS.sendMs, factualResult: true });
+      const accepted = outcome.kind === 'API_ACCEPTED';
+      logTelegramMessageSent({ token, config, source: 'verified_cancellation_receipt', success: accepted });
+      if (!accepted) console.warn('[TelegramCancellationReceipt]', { delivery: outcome.kind, attempt });
+      return accepted;
+    } catch (error) {
+      console.warn('[TelegramCancellationReceipt]', {
+        delivery: preconnect ? 'DEFINITIVELY_UNSENT' : 'AMBIGUOUS', attempt, errorCategory: classifyAiFailure(error),
+      });
+      if (!preconnect) return false;
+    }
+  }
+  return false;
 }
 
 async function sendCustomerMessage(
@@ -15560,6 +15629,7 @@ async function sendCustomerMessage(
   outboundContext: MetaOutboundContext,
   reminderDelivery: boolean = false,
   messengerReminderAuthorization?: MessengerReminderAuthorization,
+  telegramReceiptCurrent?: () => boolean,
 ): Promise<boolean> {
   if(trialEnforced()&&outboundContext!=='conversation')return false;
   if (outboundContext === 'conversation') {
@@ -15595,6 +15665,12 @@ async function sendCustomerMessage(
     if (!token) {
       console.error("[ChannelSend] Telegram skipped: missing token");
       return false;
+    }
+    if (telegramReceiptCurrent) {
+      const cancellation = verifiedAppointmentDelivery.getStore();
+      if (outboundContext !== 'conversation' || cancellation?.cancellationRecipient !== recipient ||
+          cancellation.reply !== message) return false;
+      return sendTelegramCancellationReceipt(token, recipient, message, businessConfig, telegramReceiptCurrent);
     }
     try {
       const res = await timeBusinessInformationDelivery(outboundContext === "conversation" ? recipient : "", () => fetchNativeKnowledgeText(`https://api.telegram.org/bot${token}/sendMessage`, {
@@ -17584,7 +17660,11 @@ function bookingPresentationLanguageMatches(prose: string, language: string): bo
     }));
 }
 
-const verifiedAppointmentDelivery = new AsyncLocalStorage<{ sessionId: string; reply: string }>();
+const verifiedAppointmentDelivery = new AsyncLocalStorage<{
+  sessionId: string;
+  reply: string;
+  cancellationRecipient?: string;
+}>();
 
 function isVerifiedAppointmentDelivery(sessionId: string, reply: string): boolean {
   const delivery = verifiedAppointmentDelivery.getStore();
@@ -22821,6 +22901,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       operationType: "cancel",
       language: context.language,
       successReply,
+      confirmationPrompt: receipt.reply,
       replyAttempted: false,
       replySent: false
     };
@@ -22833,7 +22914,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       completedCancellation.replyAttempted = true;
       logCancellationDiagnostic({ successReplyAttempted: true });
       const deliveryResult = await verifiedAppointmentDelivery.run(
-        { sessionId, reply: successReply }, () => send(successReply)
+        { sessionId, reply: successReply, cancellationRecipient: currentAppointmentStateOwner.userId }, () => send(successReply)
       );
       if (deliveryResult === false) {
         throw new Error("customer_success_delivery_failed");
@@ -22849,31 +22930,28 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     }
     await rememberCompletedCancellation(completedCancellation);
     try {
-      await postProcessMessage(
-        recipientUserId,
-        postProcessPlatform,
-        text,
-        successReply,
-        businessConfig?.telegramToken,
-        businessConfig?.apiKey,
-        businessId
-      );
-    } catch (postProcessError) {
-      console.error("[Cancellation] Terminal post-processing failed:", postProcessError);
-    }
-
-    try {
       logCancellationDiagnostic({ adminNotificationAttempted: true });
-      await notifyAdminAboutCancellation(
+      const notified = await notifyAdminAboutCancellation(
         businessConfig,
         platformName,
         appointment,
         context.reason || "Not provided"
       );
-      logCancellationDiagnostic({ adminNotificationSucceeded: true });
+      logCancellationDiagnostic({ adminNotificationSucceeded: notified });
     } catch (notifyError) {
       logCancellationDiagnostic({ adminNotificationSucceeded: false });
       console.error("[CancellationNotify] crashed:", notifyError);
+    }
+
+    if (completedCancellation.replySent) {
+      try {
+        await postProcessMessage(
+          recipientUserId, postProcessPlatform, text, successReply,
+          businessConfig?.telegramToken, businessConfig?.apiKey, businessId
+        );
+      } catch (postProcessError) {
+        console.error("[Cancellation] Terminal post-processing failed:", postProcessError);
+      }
     }
 
     try {
@@ -23688,6 +23766,18 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       !pending &&
       !getRescheduleContext(sessionId)
     ) {
+      if (requestsMissedCancellationReceipt(recentlyCancelled, sessionId, text)) {
+        const { successReply } = recentlyCancelled;
+        const delivered = await verifiedAppointmentDelivery.run(
+          { sessionId, reply: successReply, cancellationRecipient: recentlyCancelled.userId },
+          () => replyAndRecord(successReply, recentlyCancelled.language)
+        );
+        if (delivered) {
+          recentlyCancelled.replySent = true;
+          await rememberCompletedCancellation(recentlyCancelled);
+        }
+        return true;
+      }
       if (
         isCancellationConfirmation(text) ||
         (
@@ -28480,17 +28570,23 @@ async function sendTelegramPreferredReply(params: {
   source: string;
   turnSequence?: number;
 }): Promise<{ sent: boolean; delivery: "text" | "voice" | "none" }> {
+  const verifiedCancellation = verifiedAppointmentDelivery.getStore();
+  const cancellationReceipt = verifiedCancellation?.sessionId === params.sessionId &&
+    verifiedCancellation.cancellationRecipient === params.chatId && verifiedCancellation.reply === params.reply;
   const secured = await securePublicationReply(params.reply);
-  if (secured === null) return { sent: false, delivery: 'none' };
+  if (secured === null || cancellationReceipt && secured !== params.reply) return { sent: false, delivery: 'none' };
   params = { ...params, reply: secured };
   const { sessionId, chatId, reply, inputMode, config, source, turnSequence } = params;
   if (!cancellationDeliveryTextComplete(reply)) return { sent: false, delivery: 'none' };
   if (turnSequence !== undefined && !isCurrentConversationTurn(sessionId, turnSequence)) return { sent: false, delivery: "none" };
   const preference = telegramReplyPreferences[sessionId] ||
     updateTelegramReplyPreference(sessionId, inputMode, "");
-  const delivery = nativeKnowledgeTiming() || trialEnforced() || ownerCanarySpendActive() ? "text" : selectTelegramDeliveryMode(preference, inputMode);
+  const delivery = cancellationReceipt || nativeKnowledgeTiming() || trialEnforced() || ownerCanarySpendActive()
+    ? "text" : selectTelegramDeliveryMode(preference, inputMode);
   if (delivery === "text") {
-    const sent = await sendCustomerMessage("telegram", chatId, reply, config, "conversation");
+    const sent = await sendCustomerMessage("telegram", chatId, reply, config, "conversation", false, undefined,
+      cancellationReceipt ? () => requestSecurity.current() &&
+        (turnSequence === undefined || isCurrentConversationTurn(sessionId, turnSequence)) : undefined);
     if (sent && turnSequence !== undefined) {
       recordDeliveredAssistantResponse({
         businessId: getBusinessIdFromConfig(config),
