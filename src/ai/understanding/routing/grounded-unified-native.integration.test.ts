@@ -42,7 +42,7 @@ const absent = (id: number, label: string): AuditNeed => ({
 type Example = {
   language: Language; question: string; reply: string; needs: AuditNeed[]; assigned?: Language;
   configuredService?: string; expected?: string[]; forbiddenReply?: string[];
-  documents?: string; prompt?: string; lookup?: boolean; usageLimited?: boolean;
+  documents?: string; prompt?: string; lookup?: boolean; calendarFailure?: boolean; auditText?: string; usageLimited?: boolean;
   calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
@@ -95,6 +95,18 @@ const examples: Example[] = [
   { language: 'en', question: 'Please book Video Consultation.', bookingOnly: true, reply: '', needs: [] },
   { language: 'sv', usageLimited: true, question: 'Hur mycket kostar tjänsterna tillsammans om jag köper dem båda?', reply: '', needs: [] },
   { language: 'sv', lookup: true, question: 'Innan vi ordnar en ny tid, kan ni se vilka besök som redan är registrerade på mig?', reply: '', needs: [] },
+  { language: 'sv', lookup: true, calendarFailure: true,
+    question: 'Kan ni kontrollera om jag redan har ett besök inbokat?', reply: '', needs: [] },
+  { language: 'ar', question: 'طفلي عمره 8 سنوات. هل يمكنه الانتظار وحده أثناء زيارتي؟',
+    documents: 'Barn under 14 år får inte lämnas utan uppsikt i väntrummet.',
+    reply: 'طفلك عمره ٨ سنوات، ولا يجوز ترك الأطفال دون سن ١٤ عامًا دون إشراف في صالة الانتظار. ⟦N1|E1⟧',
+    needs: [answer(1, 'الإشراف على الأطفال', ['E1'])],
+    expected: ['دون سن ١٤ عامًا', 'دون إشراف'], forbiddenReply: ['٨ سنوات'], auditText: 'دون سن ١٤ عامًا' },
+  { language: 'ar', question: 'ابني عمره ٨ سنوات. هل سقف العمر في قاعة الانتظار ١٥ سنة؟ وهل أستطيع الاستفسار بالبريد؟',
+    documents: 'Besökare under 14 år måste ha sällskap. Du kan kontakta oss via e-post.',
+    reply: 'طفلك عمره ٨ سنوات، ويجب مرافقة من هم دون ١٦ سنة. ⟦N1|E1⟧ يمكنك التواصل معنا عبر البريد الإلكتروني. ⟦N2|E2⟧',
+    needs: [answer(1, 'الحد العمري', ['E1']), answer(2, 'التواصل', ['E2'])],
+    expected: ['البريد الإلكتروني'], forbiddenReply: ['١٦ سنة', '٨ سنوات'] },
   { language: 'en', question: 'Do you provide a complimentary portrait proof, what should I send, and is next-day delivery guaranteed?',
     documents: 'Clients may send their design brief through the contact form.',
     prompt: 'A portrait proof is complimentary if the client supplies their brand name. Delivery dates depend on review.',
@@ -135,14 +147,14 @@ const repairExample: Example = {
 };
 
 const repairBudget: Example = {
-  language: 'ar', question: 'أريد جلستين من Workshop Tune إلى جانب Wheel Build. كم تبلغ التكلفة والمدة؟ ميزانيتي ٣٬٦٠٠ يورو، فكم يبقى؟',
+  language: 'ar', question: 'أريد جلستين من Workshop Tune وثلاث عمليات Wheel Build. كم تبلغ التكلفة والمدة؟ ميزانيتي ٤٬٠٠٠ يورو، فكم يبقى؟',
   reply: '[[calculation]] ⟦N1|C1⟧ [[calculation]] ⟦N2|C2⟧ [[calculation]] ⟦N3|C3⟧',
   needs: [answer(1, 'إجمالي التكلفة', ['S1', 'S3']), answer(2, 'إجمالي مدة الخدمات', ['S2', 'S4']), answer(3, 'المتبقي من الميزانية', ['S1', 'S3'])],
-  expected: ['٣٢٤١٫٢٥ EUR', '١٧٠ دقيقة', '٣٥٨٫٧٥ EUR'], forbiddenReply: ['[[calculation]]'],
+  expected: ['٤٧٢١٫٧٥ EUR', '٣٣٠ دقيقة', '٧٢١٫٧٥ EUR'], forbiddenReply: ['[[calculation]]'],
   calculations: [
-    { id: 'C1', operation: 'sum_products', operands: [operand('S1', 1250.5, 'EUR'), operand('Q', 2, 'count'), operand('S3', 740.25, 'EUR'), operand('I', 1, 'count')], result: 3241.25, unit: 'EUR' },
-    { id: 'C2', operation: 'sum_products', operands: [operand('S2', 45, 'min'), operand('Q', 2, 'count'), operand('S4', 80, 'min'), operand('I', 1, 'count')], result: 170, unit: 'min' },
-    { id: 'C3', operation: 'budget_difference', operands: [operand('Q', 3600, 'EUR'), operand('C1', 3241.25, 'EUR')], result: 358.75, unit: 'EUR' },
+    { id: 'C1', operation: 'sum_products', operands: [operand('S1', 1250.5, 'EUR'), operand('Q', 2, 'count'), operand('S3', 740.25, 'EUR'), operand('Q', 3, 'count')], result: 4721.75, unit: 'EUR' },
+    { id: 'C2', operation: 'sum_products', operands: [operand('S2', 45, 'min'), operand('Q', 2, 'count'), operand('S4', 80, 'min'), operand('Q', 3, 'count')], result: 330, unit: 'min' },
+    { id: 'C3', operation: 'budget_difference', operands: [operand('Q', 4000, 'EUR'), operand('C1', 4721.75, 'EUR')], result: -721.75, unit: 'EUR' },
   ],
 };
 
@@ -262,6 +274,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     knowledgeSearch: forbidden, semanticKnowledgeSearch: forbidden, aiGenerate: forbidden, geminiGenerate: forbidden,
     calendarAdapter: { getCalendarId: () => 'synthetic', getEvents: async () => {
       lookupReads++;
+      if (example.calendarFailure) throw Object.assign(new Error('invalid_grant'), { response: { data: { error: 'invalid_grant' } } });
       return example.lookup ? [appointment('own-booking', recipient, '10'), appointment('other-booking', '46700000002', '16')] : [];
     }, checkSlots: async () => [],
       insertAppointment: forbidden, cancelAppointment: forbidden, updateAppointment: forbidden },
@@ -297,7 +310,8 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     if (example.lookup) {
       assert.equal(attached, undefined);
       assert.ok(lookupReads > readsBefore, 'authorized lookup reads the calendar');
-      assert.match(sends.at(-1) ?? '', /10:00/);
+      assert.match(sends.at(-1) ?? '', example.calendarFailure ? /kan inte kontrollera din bokning/iu : /10:00/);
+      if (example.calendarFailure) assert.doesNotMatch(sends.at(-1) ?? '', /10:00|bokningsuppgifter finns kvar/i);
       assert.doesNotMatch(sends.at(-1) ?? '', /16:00|vilken tjänst/i);
       continue;
     }
@@ -369,6 +383,11 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
           if (!compose && example.reply.includes('[[fact]]')) {
             const auditReply = body.input.split('Reply sentences to audit')[1]?.split('Calculations:')[0] ?? '';
             assert.doesNotMatch(auditReply, /\[\[fact\]\]/u, 'auditor sees the exact rendered claims');
+          }
+          if (!compose && example.auditText) {
+            const auditReply = body.input.split('Reply sentences to audit')[1]?.split('Calculations:')[0] ?? '';
+            assert.ok(auditReply.includes(example.auditText));
+            for (const omitted of example.forbiddenReply ?? []) assert.ok(!auditReply.includes(omitted));
           }
           if (readsConfiguredCancellationPolicy(example.question)) {
             assert.match(body.input, /\[P2\].*175 SEK/);

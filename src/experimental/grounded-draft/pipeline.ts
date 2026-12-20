@@ -108,8 +108,16 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     const check = (sentences: readonly Sentence[]) => gateSentences(sentences, wire, pack, parsed.trailing, parsed.invalidMarkers);
     let sentences = parsed.sentences;
     let gate = check(sentences);
-    const projectedRows = new Map<number, string>();
+    const projectedFacts = new Map<number, string>();
     let renderedCalculation = false;
+    const uncitedCustomerNumbers = (failures: readonly GateFailure[], scope: string) => {
+      if (!failures.length || failures.some(failure => failure.code !== 'UNCITED_NUMBER')) return false;
+      const customerNumbers = groundedNumbers(scope, pack.language);
+      return failures.every(failure => {
+        const value = Number(failure.detail?.slice('number:'.length));
+        return Number.isFinite(value) && customerNumbers.has(value);
+      });
+    };
     if (!gate.failures.some(failure => failure.sentence === 0)) {
       const projected = sentences.map(sentence => {
         if (sentence.refs.length !== 1) return sentence;
@@ -121,6 +129,24 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
           renderedCalculation = true;
           return { ...sentence, text };
         }
+        const failures = gate.failures.filter(failure => failure.sentence === sentence.index);
+        // A documentary rule and a recap of the customer's example sometimes
+        // share one marker. Keep a single source-cited clause only when its
+        // sibling fails solely for echoing numbers from this turn. The audit
+        // then checks that the exact retained clause answers the full need.
+        if (ref.startsWith('E') && uncitedCustomerNumbers(failures, pack.question)) {
+          const parts = sentence.text.split(/[,،;؛]\s+/u);
+          if (parts.length !== 2 || parts.some(part => !/\p{L}/u.test(part))) return sentence;
+          const candidates = parts.map(text => {
+            const clause = text.trim();
+            return { ...sentence, text: /[.!?؟]$/u.test(clause) ? clause : clause + '.' };
+          });
+          const candidateChecks = candidates.map(candidate => check([candidate]));
+          const valid = candidateChecks.findIndex(result => result.failures.length === 0);
+          if (valid === -1 || !uncitedCustomerNumbers(candidateChecks[1 - valid].failures, pack.question)) return sentence;
+          projectedFacts.set(sentence.index, ref);
+          return candidates[valid];
+        }
         const row = pack.configuredByRef.get(ref);
         if (!row) return sentence;
         const scope = options.configuredFactScope ? options.configuredFactScope(pack, row) : pack.question;
@@ -128,21 +154,13 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
           other.ref !== row.ref && other.attribute === row.attribute &&
           normalizeText(other.serviceName).toLowerCase() === normalizeText(row.serviceName).toLowerCase())) return sentence;
         const slot = normalizeText(sentence.text) === CONFIGURED_FACT_SLOT;
-        const failures = gate.failures.filter(failure => failure.sentence === sentence.index);
-        if (!slot) {
-          if (!failures.length || failures.some(failure => failure.code !== 'UNCITED_NUMBER') ||
-              !configuredValueStated(sentence.text, pack, row, true) ||
-              !options.configuredFactScope && !hasServiceName(sentence.text, row.serviceName)) return sentence;
-          const customerNumbers = groundedNumbers(scope, pack.language);
-          if (!failures.every(failure => {
-            const number = Number(failure.detail?.slice('number:'.length));
-            return Number.isFinite(number) && customerNumbers.has(number);
-          })) return sentence;
-        }
-        projectedRows.set(sentence.index, row.ref);
+        if (!slot && (!uncitedCustomerNumbers(failures, scope) ||
+            !configuredValueStated(sentence.text, pack, row, true) ||
+            !options.configuredFactScope && !hasServiceName(sentence.text, row.serviceName))) return sentence;
+        projectedFacts.set(sentence.index, ref);
         return { ...sentence, text: configuredFactText(row, pack.language) };
       });
-      if (projectedRows.size || renderedCalculation) {
+      if (projectedFacts.size || renderedCalculation) {
         sentences = projected;
         gate = check(sentences);
       }
@@ -176,9 +194,9 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       }))],
     } : audited;
     const verified = new Set(gate.ok);
-    // A rendered row is still only a candidate. Its independent audit must
-    // bind the exact configured citation to an available customer need.
-    for (const [index, ref] of projectedRows) {
+    // A projected fact is still only a candidate. Its independent audit must
+    // bind the exact citation to an available customer need.
+    for (const [index, ref] of projectedFacts) {
       if (!audit.needs.some(need => need.availability === 'available' && need.verdict === 'complete' &&
         need.coveredBy.includes(index) && need.material.includes(ref))) verified.delete(index);
     }

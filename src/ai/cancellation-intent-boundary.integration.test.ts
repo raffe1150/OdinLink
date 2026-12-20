@@ -135,10 +135,10 @@ for (const row of matrix) {
             // Some adapters collect identity before attempting a lookup.
             assert.equal(f.knowledgeReads(), 0, 'Real appointment lookup must stay outside business information');
             assert.equal(b.businessInformationState(id), null);
-            if (f.reads.length) assert.ok(f.trace.some(([label]) => label === 'Google Calendar getEvents Error:'));
+            if (f.reads.length) assert.ok(f.trace.some(([label, fields]) => label === '[GoogleCalendarRead]' && fields?.code === 'calendar_authentication_required'));
           } else {
             assert.ok(f.reads.length > 0, 'A genuine operation still reads Calendar and fails closed');
-            assert.ok(f.trace.some(([label]) => label === 'Google Calendar getEvents Error:'));
+            assert.ok(f.trace.some(([label, fields]) => label === '[GoogleCalendarRead]' && fields?.code === 'calendar_authentication_required'));
             if (kind === 'mixed' || kind === 'mixed_action_first' || kind === 'compound_action') assert.ok(b.businessInformationState(id), 'Mixed request also preserves the policy question');
           }
         } finally { Object.assign(incidentConfig, saved); delete (incidentConfig as any).allowCancellation; delete (incidentConfig as any).allowRescheduling; b.reset(); }

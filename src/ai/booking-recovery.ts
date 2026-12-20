@@ -62,6 +62,19 @@ export function formatDeterministicRecovery(category: DeterministicFailureCatego
   return localized[category] || messages.en[category];
 }
 
+const appointmentLookupUnavailable: Record<string, string> = {
+  en: 'I can’t check your existing appointment right now. Please contact the business to confirm it.',
+  sv: 'Jag kan inte kontrollera din bokning just nu. Kontakta gärna verksamheten för att få den bekräftad.',
+  de: 'Ich kann Ihren bestehenden Termin gerade nicht prüfen. Bitte wenden Sie sich zur Bestätigung an den Betrieb.',
+  es: 'En este momento no puedo consultar tu cita. Contacta con el negocio para confirmarla.',
+  fa: 'در حال حاضر نمی‌توانم نوبت قبلی شما را بررسی کنم. برای تأیید آن با مجموعه تماس بگیرید.',
+  ar: 'لا أستطيع التحقق من موعدك الحالي الآن. يرجى التواصل مع المنشأة لتأكيده.',
+};
+
+export function formatAppointmentLookupUnavailable(language: string): string {
+  return appointmentLookupUnavailable[language] || appointmentLookupUnavailable.en;
+}
+
 export function isGenericBookingRetry(text?: string | null): boolean {
   const value = String(text || '').normalize('NFKC').trim().toLowerCase()
     .replace(/[!?.،,؛]+/gu, ' ').replace(/\s+/g, ' ');

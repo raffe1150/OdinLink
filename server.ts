@@ -128,7 +128,7 @@ import {
 } from './src/ai/grounded-booking-composition';
 import type { UnifiedAiGenerationRequest, UnifiedAiGenerationResponse, UnifiedAiStructuredOutputRequest } from './src/ai/providers/provider';
 import { containsWebOperationSuccess } from "./src/ai/web-response-integrity";
-import { CalendarReadError, requireCalendarEvents } from "./src/calendar/read-contract";
+import { calendarReadFailureCode, CalendarReadError, requireCalendarEvents } from "./src/calendar/read-contract";
 import { sendWhatsAppAppointmentTemplate } from "./src/runtime/whatsapp-reminder-template";
 import {
   buildConfiguredServiceCatalogPlan,
@@ -273,7 +273,7 @@ import {
   type UnderstandingAdoptionRuntime,
 } from "./src/ai/understanding/adoption";
 import { CURRENT_BOOKING_STATE_VERSION, normalizePendingBookingState, operationFromCurrentIntent, resolveAuthoritativeOperation } from "./src/ai/booking-operation-state";
-import { formatDeterministicRecovery, isGenericBookingRetry, type DeterministicFailureCategory } from "./src/ai/booking-recovery";
+import { formatAppointmentLookupUnavailable, formatDeterministicRecovery, isGenericBookingRetry, type DeterministicFailureCategory } from "./src/ai/booking-recovery";
 import {
   advanceUnresolvedDateConflictClarification,
   beginOrAdvanceDateConflictClarification,
@@ -3413,8 +3413,9 @@ class GoogleCalendarAdapter implements CalendarAdapter {
       } while (pageToken);
       return events;
     } catch(e: any) {
-      console.error("Google Calendar getEvents Error:", e.message);
-      throw e;
+      const code = calendarReadFailureCode(e);
+      console.error("[GoogleCalendarRead]", { code });
+      throw new CalendarReadError(code);
     }
   }
 
@@ -4621,8 +4622,8 @@ async function findCustomerAppointments(
     console.error("[AppointmentLookup] Refusing unscoped appointments-table lookup: business id is missing.");
   }
 
-  const events = await adapter.getEvents(startDate, endDate);
-  const eligibleEvents = (Array.isArray(events) ? events : []).filter((event: any) =>
+  const events = await requireCalendarEvents(adapter, startDate, endDate);
+  const eligibleEvents = events.filter((event: any) =>
     !isLikelyWorkingHoursMarker(event) &&
     calendarEventBusinessMarkerMatches(event, getAppointmentBusinessScope(businessConfig))
   );
@@ -25190,14 +25191,17 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         lookupText: text,
         lookupPath: "unified_direct_lookup"
       };
-      const lookupResult = await findCustomerAppointments(
-        adapter,
-        lookupArgs,
-        recipientUserId,
-        platformName,
-        businessConfig,
-        appointmentTurnNow
-      );
+      let lookupResult: Awaited<ReturnType<typeof findCustomerAppointments>>;
+      try {
+        lookupResult = await findCustomerAppointments(adapter, lookupArgs, recipientUserId, platformName, businessConfig, appointmentTurnNow);
+      } catch (error) {
+        if (!(error instanceof CalendarReadError)) throw error;
+        console.warn("[AppointmentLookupReadFailed]", {
+          businessId: currentAppointmentStateOwner.businessId, channel: platformName, code: error.code,
+        });
+        await replyAndRecord(formatAppointmentLookupUnavailable(language));
+        return true;
+      }
       rememberAppointmentContext(sessionId, lookupResult, language, currentAppointmentStateOwner);
       if (lookupResult?.found) clearAppointmentLookupContext(sessionId);
       else rememberAppointmentLookupContext(

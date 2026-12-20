@@ -1,4 +1,4 @@
-export type CalendarReadFailureCode = 'calendar_unavailable' | 'calendar_timeout' | 'calendar_malformed' | 'calendar_incomplete';
+export type CalendarReadFailureCode = 'calendar_unavailable' | 'calendar_authentication_required' | 'calendar_timeout' | 'calendar_malformed' | 'calendar_incomplete';
 export class CalendarReadError extends Error {
   constructor(readonly code: CalendarReadFailureCode = 'calendar_unavailable') {
     super(code);
@@ -8,6 +8,15 @@ export class CalendarReadError extends Error {
 export type CalendarReadResult =
   | { ok: true; events: any[]; empty: boolean }
   | { ok: false; code: CalendarReadFailureCode };
+
+export function calendarReadFailureCode(error: unknown): CalendarReadFailureCode {
+  if (error instanceof CalendarReadError) return error.code;
+  const providerError = error as { name?: string; message?: string; response?: { data?: { error?: string } } } | undefined;
+  if (providerError?.response?.data?.error === 'invalid_grant' || providerError?.message === 'invalid_grant')
+    return 'calendar_authentication_required';
+  return providerError?.name === 'AbortError' || providerError?.name === 'TimeoutError'
+    ? 'calendar_timeout' : 'calendar_unavailable';
+}
 
 export async function readCalendarEvents(
   adapter: { getEvents(start: string, end: string, options?: { throwOnReadFailure?: boolean }): any },
@@ -27,9 +36,7 @@ export async function readCalendarEvents(
     }
     return { ok: true, events, empty: events.length === 0 };
   } catch (error) {
-    const name = (error as { name?: string })?.name;
-    return { ok: false, code: error instanceof CalendarReadError ? error.code
-      : name === 'AbortError' || name === 'TimeoutError' ? 'calendar_timeout' : 'calendar_unavailable' };
+    return { ok: false, code: calendarReadFailureCode(error) };
   } finally { clearTimeout(timer); }
 }
 

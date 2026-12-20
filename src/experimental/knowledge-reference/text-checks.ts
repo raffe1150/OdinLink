@@ -63,6 +63,12 @@ const ARABIC_COMPOUND = new RegExp(
 // words with a similar suffix do not confer quantitative authority.
 const ARABIC_DUAL = /(?<![\p{L}\p{N}])(?:[وبل])?(?:جلست|خدمت|دورت|حصت|وحدت|زيارت|مرت|موعد|عنصر|منتج|طلب|ساعت|دقيقت|يوم)(?:ين|ان)(?![\p{L}\p{N}])/gu;
 
+// Recognize attached conjunctions only when the remainder is a known
+// non-ordinal Arabic numeral. Never strip prefixes from arbitrary Arabic words.
+const ARABIC_CONJOINED_CARDINAL = new RegExp(
+  `(?<![\\p{L}\\p{N}])[وف](${Object.keys(NUMBER_WORDS.ar)
+    .filter(word => !word.startsWith('ال') && word !== 'ربع').join('|')})(?![\\p{L}\\p{N}])`, 'gu');
+
 const tokens = (text: string): string[] => normalizeText(text).toLowerCase().split(/[^\p{L}\p{N}\u200C-]+/u).filter(Boolean);
 
 /** Numbers a text asserts: digits plus unambiguous number words of the given languages. "21-dagars" → 21. */
@@ -108,7 +114,8 @@ export function groundedNumbers(text: string, language?: Language, sourceSide = 
   const normalizedWords = languages.includes('ar') ? parsed
     .replace(/(?<=[\p{Script=Arabic}])[\u064B-\u065F\u0670]+/gu, '')
     .replace(ARABIC_COMPOUND, (_matched, phrase: string) => ' ' + ARABIC_COMPOUND_CARDINALS[phrase] + ' ')
-    .replace(ARABIC_DUAL, ' 2 ') : parsed;
+    .replace(ARABIC_DUAL, ' 2 ')
+    .replace(ARABIC_CONJOINED_CARDINAL, (_matched, word: string) => ' ' + NUMBER_WORDS.ar[word] + ' ') : parsed;
   const values = numbersIn(normalizedWords, languages, sourceSide, true);
   // A malformed output number cannot silently disappear from the citation check.
   if (malformed && !sourceSide) values.add(Number.NaN);
