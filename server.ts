@@ -1982,8 +1982,24 @@ type TimeBoundary = {
   time: string;
 };
 
+const RESCHEDULE_INSTEAD_OF = /\s+(?:instead of|rather than|i\s*stället för|istället för|statt|anstelle von|en vez de|en lugar de|به جای|به جایِ|بدلا من|عوضا عن)\s+/iu;
+const RESCHEDULE_FROM_TO = /\s+(?:from|från|von|de|از|من)\s+(.+?)\s+(?:to|till|auf|a|به|إلى|الى)\s+(.+)/iu;
+
+function rescheduleTargetText(text: string): string {
+  const raw = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
+  const instead = RESCHEDULE_INSTEAD_OF.exec(raw);
+  if (instead && inferRequestedTimeFromText(raw.slice(instead.index + instead[0].length))) {
+    return raw.slice(0, instead.index);
+  }
+  const transfer = RESCHEDULE_FROM_TO.exec(raw);
+  if (transfer && inferRequestedTimeFromText(transfer[1]) && inferRequestedTimeFromText(transfer[2])) {
+    return transfer[2];
+  }
+  return text;
+}
+
 function parseRescheduleTimeFollowUp(text?: string): RescheduleTimeFollowUp {
-  const raw = normalizeLocalizedDigits(String(text || ""))
+  const raw = normalizeLocalizedDigits(rescheduleTargetText(String(text || "")))
     .trim()
     .toLowerCase()
     .replace(/\u200c/g, " ")
@@ -5784,10 +5800,23 @@ function ownedCancellationContext(owner: AppointmentStateOwner) {
     ? getCancellationContext(owner.sessionId) : null;
 }
 
-async function deterministicCancellationReply(owner: AppointmentStateOwner, pending: any, text: string): Promise<RouteDecision | null> {
-  const confirm = isCancellationConfirmation(text);
-  if (!confirm && !isCancellationRejection(text)) return null;
+function isCancellationReasonReply(context: CancellationContext, text: string): boolean {
+  return context.awaitingReason && !/[?؟]/u.test(text) && !isInvalidCancellationReason(text) && !isThanksOnlyText(text) &&
+    !isBusinessInformationQuestion(text) && !isExplicitBusinessActionRequest(text);
+}
+
+async function deterministicAppointmentReply(owner: AppointmentStateOwner, pending: any, text: string): Promise<RouteDecision | null> {
   const active = ownedCancellationContext(owner);
+  const reschedule = active ? null : ownedRescheduleContext(owner);
+  if (reschedule && (isCancellationRejection(text) || isRescheduleConfirmation(text) || affirmativeRescheduleClock(text)))
+    return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
+      order: ['booking'], reason: 'owned_reschedule_reply' };
+  const completedReschedule = !active && !reschedule && !pending ? ownedCompletedReschedule(owner) : null;
+  if (completedReschedule && isRescheduleAffirmativeForTime(text, completedReschedule.newStartTime))
+    return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
+      order: ['booking'], reason: 'completed_reschedule_reply' };
+  const confirm = isCancellationConfirmation(text);
+  if (!confirm && !isCancellationRejection(text) && !(active && isCancellationReasonReply(active, text))) return null;
   if (!active) {
     const previous = chatSessions[owner.sessionId]?.at(-1);
     if (!confirm || pending || hasAppointmentConversationState(owner.sessionId) || previous?.role !== 'assistant') return null;
@@ -5804,6 +5833,8 @@ function semanticRoutingConversation(owner: AppointmentStateOwner, pending: any,
   const { sessionId } = owner;
   const cancellation = ownedCancellationContext(owner);
   const cancellationPhase = cancellation && resolveAuthoritativeOperation({ cancellation }).phase;
+  const reschedule = ownedRescheduleContext(owner);
+  const reschedulePhase = reschedule && resolveAuthoritativeOperation({ reschedule }).phase;
   const phase = pending ? getBookingPhase(pending) : null;
   const known = pending ? (['service', 'date', 'time', 'name', 'phone'] as const).filter(field =>
     field === 'service' ? !!pending.service : field === 'date' ? !!(pending.selectedDate || pending.dateTime) : field === 'time' ? !!pending.dateTime :
@@ -5820,6 +5851,10 @@ function semanticRoutingConversation(owner: AppointmentStateOwner, pending: any,
       phase: cancellationPhase, operation: 'cancellation', knownFields: [],
       awaitingConfirmation: cancellationPhase === 'awaiting_cancellation_confirmation' &&
         cancellation.confirmation?.deliveredAt != null && !cancellation.confirmation.consumed,
+    } : reschedule && reschedulePhase ? {
+      phase: reschedulePhase, operation: 'reschedule', knownFields: [],
+      awaitingConfirmation: Boolean(reschedule.selectedNewStartTime &&
+        ['awaiting_confirmation', 'update_failed', 'verification_failed'].includes(reschedule.lastOperation)),
     } : phase && !['idle', 'completed'].includes(phase) ? { phase, operation: pending?.operation ? String(pending.operation) : null, knownFields: known,
       awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null,
     conversationLanguage: getStoredFlowLanguage(sessionId), pendingClarification: clarification ? String(clarification).slice(0, 600) : null };
@@ -6255,7 +6290,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
   catch { return { text: routedText, decision: null, legacyBookingFallback: routing.mode !== 'shadow' }; }
   const appointmentOwner = routingAppointmentOwner(sessionId, config, channel, event.recipient);
   if (routing.mode !== 'shadow') {
-    const decision = await deterministicCancellationReply(appointmentOwner, pending, routedText);
+    const decision = await deterministicAppointmentReply(appointmentOwner, pending, routedText);
     if (decision) return { text: routedText, decision, sessionId, businessId, config };
   }
   const spendKey = routingSpendKey({ businessId, channel, account: String(event.account || ''), eventId: String(event.eventId || '') });
@@ -8616,23 +8651,36 @@ function rescheduleContextOwnerMatches(
   return Boolean(context.originalAppointmentId && context.exactCalendarEventId);
 }
 
+function ownedRescheduleContext(owner: AppointmentStateOwner): RescheduleContext | null {
+  const context = getRescheduleContext(owner.sessionId);
+  return context && !isRescheduleContextStale(context) &&
+    rescheduleContextOwnerMatches(context, owner, appointmentStateOwners[owner.sessionId]) ? context : null;
+}
+
+function ownedCompletedReschedule(owner: AppointmentStateOwner) {
+  const completed = recentlyCompletedReschedules[owner.sessionId];
+  return completed && Date.now() - completed.completedAt <= RESCHEDULE_CONTEXT_TTL_MS &&
+    completed.businessId === owner.businessId && completed.platform === owner.platform &&
+    completed.userId === owner.userId ? completed : null;
+}
+
 function clearRescheduleContext(sessionId: string) {
   delete rescheduleContexts[sessionId];
 }
 
-function semanticCancellationIntent(text?: string): boolean | null {
+function semanticAppointmentIntent(intent: 'cancellation' | 'reschedule', text?: string): boolean | null {
   const route = semanticRouteScope.getStore();
   if (route?.text !== normalizeConversationText(String(text ?? '')) || !route.decision) return null;
   const decision = route.decision;
   if (decision.lane === 'general' || decision.lane === 'knowledge' || decision.lane === 'clarify') return false;
   if (decision.lane === 'booking' && decision.booking) {
-    return decision.booking.intent === 'cancellation' && decision.booking.affirmative;
+    return decision.booking.intent === intent && decision.booking.affirmative;
   }
   return null;
 }
 
 function isCancellationIntent(text?: string): boolean {
-  const semantic = semanticCancellationIntent(text);
+  const semantic = semanticAppointmentIntent('cancellation', text);
   if (semantic !== null) return semantic;
   const raw = withoutNegatedBookingClauses(String(text || "")).trim().toLowerCase().normalize("NFKC");
   if (!raw) return false;
@@ -8992,6 +9040,8 @@ function isAppointmentNameQuestion(text?: string): boolean {
 }
 
 function isRescheduleIntent(text?: string): boolean {
+  const semantic = semanticAppointmentIntent('reschedule', text);
+  if (semantic !== null) return semantic;
   const raw = withoutNegatedBookingClauses(String(text || "")).trim().toLowerCase();
   if (!raw) return false;
   if (detectNormalizedIntent(raw) === "reschedule") return true;
@@ -9082,6 +9132,18 @@ function formatAppointmentNameReply(appointment: any, language: string): string 
   if (language === "fa") return `این رزرو به نام ${name} ثبت شده است. 📅`;
   if (language === "sv") return `Bokningen är registrerad i namnet ${name}. 📅`;
   return `The booking is registered under the name ${name}. 📅`;
+}
+
+function formatRescheduleKept(language: string): string {
+  const replies: Record<string, string> = {
+    sv: "Okej, bokningen behålls på sin nuvarande tid.",
+    en: "Okay, the appointment will remain at its current time.",
+    de: "Der Termin bleibt zur bisherigen Uhrzeit bestehen.",
+    es: "La cita se mantiene a la hora actual.",
+    fa: "باشه، رزرو در زمان فعلی باقی می‌ماند.",
+    ar: "سيبقى الموعد في وقته الحالي.",
+  };
+  return replies[language] || replies.en;
 }
 
 function formatRescheduleSuccess(language: string, dateTime: string): string {
@@ -9312,8 +9374,31 @@ function isCompoundAffirmativeReply(text?: string): boolean {
 
 function isRescheduleConfirmation(text?: string): boolean {
   const raw = normalizeConfirmationReply(text);
-  if (/^(?:bekrafta|تایید|لغو کن)$/u.test(raw)) return true;
+  if (/^(?:bekrafta|تایید)$/u.test(raw)) return true;
   return isCompoundAffirmativeReply(raw);
+}
+
+function confirmsRescheduleTarget(text: string, context: RescheduleContext): boolean {
+  return Boolean(context.selectedNewStartTime &&
+    ['awaiting_confirmation', 'update_failed', 'verification_failed'].includes(context.lastOperation) &&
+    isRescheduleAffirmativeForTime(text, context.selectedNewStartTime));
+}
+
+function isRescheduleAffirmativeForTime(text: string, selected: string): boolean {
+  if (/[?؟]/u.test(text)) return false;
+  if (isRescheduleConfirmation(text)) return true;
+  const time = affirmativeRescheduleClock(text);
+  return Boolean(time && time === getStockholmTimeFromIso(selected));
+}
+
+function affirmativeRescheduleClock(text: string): string | null {
+  // An affirmative may restate the move and clock. Accept only the selected
+  // target and a bounded affirmative construction, with no trailing condition.
+  const raw = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
+  const match = raw.match(/^(yes|ja|sí|si|بله|نعم)[,،]?\s+(?:(?:please|gärna|bitte|por favor|لطفا|من فضلك)[,،]?\s+)?(?:(?:move (?:my|the) appointment to|flytta (?:min tid|min bokning) till|verschieben Sie (?:meinen|den) Termin auf|(?:mueve|cambia) mi cita a|(?:نوبتم|وقتم) را منتقل کن(?:ید)? به|(?:انقل|أنقل|غير|غيّر) موعدي إلى)\s+)?(?:at |kl\.? |klockan |um |las |الساعة |ساعت )?([01]?\d|2[0-3]):([0-5]\d)\s*(?:uhr)?[.!]*$/iu);
+  if (match) return `${match[2].padStart(2, '0')}:${match[3]}`;
+  const acceptance = raw.match(/^(?:at |kl\.? |klockan |um |a las |الساعة |ساعت )?([01]?\d|2[0-3]):([0-5]\d)\s*(?:uhr\s+)?(?:works(?: for me)?|passar(?: bra| mig)?|passt(?: mir)?|me va bien|خوبه|مناسب است|يناسبني|مناسب)[.!]*$/iu);
+  return acceptance ? `${acceptance[1].padStart(2, '0')}:${acceptance[2]}` : null;
 }
 
 function isLaterRescheduleRequest(text?: string): boolean {
@@ -16837,6 +16922,7 @@ function fallbackSlotNoLongerAvailable(
 }
 
 function resolveRescheduleDate(text: string, appointment?: any): string | null {
+  text = rescheduleTargetText(text);
   const explicit = resolveExplicitBookingDate(text);
   if (explicit) return explicit;
 
@@ -17495,17 +17581,17 @@ function bookingPresentationLanguageMatches(prose: string, language: string): bo
     }));
 }
 
-const verifiedCancellationDelivery = new AsyncLocalStorage<{ sessionId: string; reply: string }>();
+const verifiedAppointmentDelivery = new AsyncLocalStorage<{ sessionId: string; reply: string }>();
 
-function isVerifiedCancellationDelivery(sessionId: string, reply: string): boolean {
-  const delivery = verifiedCancellationDelivery.getStore();
+function isVerifiedAppointmentDelivery(sessionId: string, reply: string): boolean {
+  const delivery = verifiedAppointmentDelivery.getStore();
   return delivery?.sessionId === sessionId && delivery.reply === reply;
 }
 
 function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLanguage?: string, toneConfig?: unknown, presentationFacts?: BookingReplyFacts, presentationFallback?: string): string {
   const text = String(reply || "").trim();
   // A verified terminal outcome outranks an earlier booking snapshot.
-  if (isVerifiedCancellationDelivery(sessionId, text)) return text;
+  if (isVerifiedAppointmentDelivery(sessionId, text)) return text;
   const raw = suppressBookingCtaDuringSupportTurn(sessionId, text);
   // When the caller has resolved the language for this inbound turn, that immutable
   // turn decision must win over mutable/restored session state. Send-only callers that
@@ -17524,6 +17610,12 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
   presentationFacts ||= currentPresentation?.facts;
   presentationFallback ||= currentPresentation?.fallback;
 
+  const preparedReschedule = getRescheduleContext(sessionId);
+  const reschedulePrompt = preparedReschedule?.lastOperation === "awaiting_confirmation" && preparedReschedule.selectedNewStartTime
+    ? fallbackRescheduleConfirmation(getRescheduleReplyLanguage(preparedReschedule), preparedReschedule.selectedNewStartTime)
+    : null;
+  if (raw === reschedulePrompt) return raw;
+
   const recentCompleted = getRecentCompletedBooking(sessionId);
   const completedSupport = completedBookingSupportTurns[sessionId];
   const recentConflict = recentCompleted?.bookingOperation?.ok
@@ -17534,6 +17626,8 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
       )
     : null;
   if (recentConflict) {
+    if (reschedulePrompt && presentationFacts?.operation === "reschedule" &&
+        presentationFacts.kind === "confirm_slot" && presentationFallback === reschedulePrompt) return reschedulePrompt;
     console.warn("[BookingIntegrity]", {
       operation: "recent_completed_support_reply",
       verifiedSuccessPresent: true,
@@ -20018,7 +20112,7 @@ async function handleUnifiedBookingEngine(params: UnifiedBookingEngineParams): P
 
         let finalReply = String(reply || "").trim();
         if (semanticRouteScope.getStore()?.clarificationReply === finalReply ||
-            isVerifiedCancellationDelivery(params.sessionId, finalReply)) return params.send(finalReply);
+            isVerifiedAppointmentDelivery(params.sessionId, finalReply)) return params.send(finalReply);
         const isFirstIdentityReply = await isFirstAssistantReplyInConversationWindow(
           params.recipientUserId,
           params.postProcessPlatform,
@@ -20104,7 +20198,7 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
   const pending = pendingBookings[params.sessionId] || null;
   const appointmentOwner = routingAppointmentOwner(params.sessionId, params.businessConfig, params.platformName, params.recipientUserId);
   if (routing.mode !== 'shadow') {
-    const decision = await deterministicCancellationReply(appointmentOwner, pending, routedText);
+    const decision = await deterministicAppointmentReply(appointmentOwner, pending, routedText);
     if (decision) return semanticRouteScope.run({ text: routedText, decision }, () => executeLiteralTurn(params));
   }
   const conversation = semanticRoutingConversation(appointmentOwner, pending, params.history);
@@ -20872,9 +20966,17 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   // An affirmative current-turn booking request may enter the booking flow when the legacy classifier missed it.
   // Existing booking-family intents, authority checks and confirmation requirements still own the operation.
   const semanticBookingIntent = semanticBookingRequest(text);
-  const semanticCancellation = semanticCancellationIntent(text);
+  const semanticCancellation = semanticAppointmentIntent('cancellation', text);
+  const ownedRescheduleAtEntry = ownedRescheduleContext(currentAppointmentStateOwner);
+  const completedRescheduleAtEntry = !pending && !ownedRescheduleAtEntry && !getCancellationContext(sessionId)
+    ? ownedCompletedReschedule(currentAppointmentStateOwner) : null;
+  const rescheduleReply = (ownedRescheduleAtEntry &&
+    (isRescheduleConfirmation(text) || affirmativeRescheduleClock(text) || isCancellationRejection(text))) ||
+    (completedRescheduleAtEntry && isRescheduleAffirmativeForTime(text, completedRescheduleAtEntry.newStartTime));
   if (semanticCancellation === true) {
     normalizedRequest = { ...normalizedRequest, intent: "cancellation" };
+  } else if (rescheduleReply || semanticAppointmentIntent('reschedule', text) === true) {
+    normalizedRequest = { ...normalizedRequest, intent: "reschedule" };
   } else if (directAppointmentLookup && !isRescheduleIntent(text) && !isCancellationIntent(text)) {
     normalizedRequest = { ...normalizedRequest, intent: "booking_lookup" };
   } else if (semanticCancellation === false && normalizedRequest.intent === "cancellation") {
@@ -22161,10 +22263,14 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
 
   // An owned cancellation reply takes priority over support for an earlier
   // booking, including duplicate confirmation after a verified cancellation.
-  const belongsToCancellation = semanticRouteScope.getStore()?.decision?.reason === "completed_cancellation_reply" ||
-    (ownedCancellationContext(currentAppointmentStateOwner) &&
-      (isCancellationConfirmation(text) || isCancellationRejection(text)));
-  const completedBookingStatusContext = !pending && !belongsToCancellation
+  const ownedCancellation = ownedCancellationContext(currentAppointmentStateOwner);
+  const ownedReschedule = ownedRescheduleContext(currentAppointmentStateOwner);
+  const appointmentRoute = semanticRouteScope.getStore()?.decision;
+  const belongsToAppointment = appointmentRoute?.reason === "completed_cancellation_reply" ||
+    appointmentRoute?.reason === "completed_reschedule_reply" ||
+    (ownedCancellation && (isCancellationConfirmation(text) || isCancellationRejection(text) || isCancellationReasonReply(ownedCancellation, text))) ||
+    (ownedReschedule && (appointmentRoute?.lane === "booking" || rescheduleReply));
+  const completedBookingStatusContext = !pending && !belongsToAppointment
     ? getRecentCompletedBooking(sessionId)
     : null;
   if (completedBookingStatusContext?.bookingOperation?.ok) {
@@ -22700,7 +22806,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     try {
       completedCancellation.replyAttempted = true;
       logCancellationDiagnostic({ successReplyAttempted: true });
-      const deliveryResult = await verifiedCancellationDelivery.run(
+      const deliveryResult = await verifiedAppointmentDelivery.run(
         { sessionId, reply: successReply }, () => send(successReply)
       );
       if (deliveryResult === false) {
@@ -23314,6 +23420,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     const expectedUserId = normalizePlatformUserId(expectedPlatform, stateOwner!.userId);
     const dbOwnerMatches = Boolean(
       updatedRow &&
+      String(updatedRow.id || "") === String(liveAppointment.id) &&
       String(updatedRow.business_id || "") === businessId &&
       updatedRowPlatform === expectedPlatform &&
       updatedRowUserId === expectedUserId
@@ -23463,7 +23570,18 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       console.error("[RescheduleNotify] crashed:", notifyError);
     }
 
-    await replyAndRecord(formatRescheduleSuccess(lockedLanguage, newStartIso));
+    const previousBooking = getRecentCompletedBooking(sessionId);
+    const previousResult = previousBooking?.bookingOperation;
+    if (previousBooking && previousResult?.ok && String(previousResult.bookingId) === String(updatedRow.id) &&
+        String(previousResult.businessId) === businessId &&
+        normalizePlatformName(previousResult.sourceChannel) === stateOwner.platform) {
+      previousBooking.bookingOperation = { ...previousResult, startTime: authoritativeNewStart };
+      previousBooking.dateTime = authoritativeNewStart;
+    }
+    const successReply = formatRescheduleSuccess(lockedLanguage, authoritativeNewStart);
+    await verifiedAppointmentDelivery.run({ sessionId, reply: successReply }, () =>
+      replyAndRecord(successReply, lockedLanguage)
+    );
     return true;
   };
 
@@ -23575,15 +23693,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         return true;
       }
     }
-    const recentlyRescheduled = recentlyCompletedReschedules[sessionId];
-    if (
-      recentlyRescheduled &&
-      Date.now() - recentlyRescheduled.completedAt <= RESCHEDULE_CONTEXT_TTL_MS &&
-      recentlyRescheduled.businessId === currentAppointmentStateOwner.businessId &&
-      recentlyRescheduled.platform === currentAppointmentStateOwner.platform &&
-      recentlyRescheduled.userId === currentAppointmentStateOwner.userId &&
-      isCompoundAffirmativeReply(text)
-    ) {
+    const recentlyRescheduled = !pending && !getRescheduleContext(sessionId)
+      ? ownedCompletedReschedule(currentAppointmentStateOwner) : null;
+    if (recentlyRescheduled && isRescheduleAffirmativeForTime(text, recentlyRescheduled.newStartTime)) {
       console.log("[Idempotency] Completed reschedule confirmation suppressed.", {
         platform: platformName,
         operation: "reschedule",
@@ -23643,9 +23755,19 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         return true;
       }
 
-      const latestExplicitDate = resolveExplicitBookingDate(text);
+      if (isCancellationRejection(text)) {
+        clearRescheduleContext(sessionId);
+        clearConversationFlowLanguage(sessionId);
+        await replyAndRecord(formatRescheduleKept(lockedLanguage), lockedLanguage);
+        return true;
+      }
+      if (confirmsRescheduleTarget(text, priorityReschedule)) {
+        return executeConfirmedReschedule(priorityReschedule);
+      }
+
+      const latestExplicitDate = resolveExplicitBookingDate(rescheduleTargetText(text));
       const selectedOfferedIso = selectRescheduleOfferedSlot(
-        text,
+        rescheduleTargetText(text),
         priorityReschedule.offeredSlots || []
       );
       if (selectedOfferedIso) {
@@ -23697,17 +23819,6 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         timeFollowUp.explicitTime &&
         timeFollowUp.explicitTime !== selectedTime
       );
-
-      if (
-        timeFollowUp.explicitTime &&
-        timeFollowUp.explicitTime === selectedTime &&
-        isPendingSlotConfirmation(text, {
-          status: "awaiting_confirmation",
-          dateTime: priorityReschedule.selectedNewStartTime
-        })
-      ) {
-        return executeConfirmedReschedule(priorityReschedule);
-      }
 
       if (timeFollowUp.boundary || replacesSelectedTime || rejectsSelectedTime) {
         const requestedDate = latestExplicitDate ||
@@ -23787,15 +23898,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       }
 
       if (isRescheduleConfirmation(text)) {
-        if (
-          priorityReschedule.selectedNewStartTime &&
-          ["awaiting_confirmation", "update_failed", "verification_failed"].includes(
-            priorityReschedule.lastOperation
-          )
-        ) {
-          return executeConfirmedReschedule(priorityReschedule);
-        }
-        await replyAndRecord(formatChooseRescheduleTime(lockedLanguage));
+        await replyAndRecord(priorityReschedule.selectedNewStartTime
+          ? formatRescheduleConfirmation(lockedLanguage, priorityReschedule.selectedNewStartTime)
+          : formatChooseRescheduleTime(lockedLanguage), lockedLanguage);
         return true;
       }
 
@@ -24540,11 +24645,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       if (isCancellationRejection(text)) {
         clearRescheduleContext(sessionId);
         clearConversationFlowLanguage(sessionId);
-        await replyAndRecord(lockedLanguage === "sv"
-          ? "Okej, bokningen behålls på sin nuvarande tid."
-          : lockedLanguage === "fa"
-            ? "باشه، رزرو در زمان فعلی باقی می‌ماند."
-            : "Okay, the appointment will remain at its current time.");
+        await replyAndRecord(formatRescheduleKept(lockedLanguage), lockedLanguage);
         return true;
       }
 
@@ -32718,7 +32819,7 @@ async function processWhatsAppMessageClaimedInternal(
     const whatsappRoutingPlan = clarify ? { authoritativeStatePresent: true, intent: 'normal' as const }
       : await planWhatsAppStateFirstRouting(chatId, textMessage, businessConfig);
     const whatsappHasAuthoritativeState = whatsappRoutingPlan.authoritativeStatePresent || Boolean(
-      await deterministicCancellationReply(
+      await deterministicAppointmentReply(
         routingAppointmentOwner(chatId, businessConfig, "whatsapp", from), null, textMessage
       )
     );

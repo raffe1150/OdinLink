@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { incidentConfig, incidentInbound, incidentSession, interceptedIncidentSend } from '../../tests/helpers/p0-incident-knowledge';
+import { normalizeConversationText } from './booking-intelligence';
+import { SemanticRoutingRuntime, readSemanticRoutingConfig } from './understanding/routing/runtime';
 import type { BookingContactChannel } from './channel-contact';
 
 process.env.NODE_ENV = 'test';
@@ -24,6 +26,7 @@ function fixture(
   inferredPhone?: string,
   inferredPhoneEvidence?: Array<{ start: number; end: number; explicit: boolean }>,
   nativeTelegram = false,
+  routing?: SemanticRoutingRuntime,
 ) {
   boundary.reset();
   t.after(() => boundary.reset());
@@ -32,11 +35,13 @@ function fixture(
   const events = new Map<string, any>();
   const claims = new Map<string, any>();
   const created: any[] = [];
+  const nativeReplies: string[] = [];
   const recorded: any[] = [];
   const notifications: any[] = [];
   const adoptionDecisions: any[] = [];
   boundary.configure({
-    semanticLanguageResolver: async () => null,
+    ...(routing ? { semanticRoutingRuntime: routing } : {}),
+    semanticLanguageResolver: async () => routing ? { language: 'ar', confidence: 1 } : null,
     calendarAdapter: {
       getCalendarId: () => 'cal-7',
       getEvents: async () => [...events.values()],
@@ -102,7 +107,7 @@ function fixture(
       Object.assign(incidentConfig, saved);
     });
     t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
-      interceptedIncidentSend(input, init);
+      nativeReplies.push(interceptedIncidentSend(input, init));
       return Response.json({ ok: true, result: { message_id: 1, chat: { id: 46700000001 } } });
     });
   }
@@ -117,7 +122,7 @@ function fixture(
     await incidentInbound(boundary, 'telegram', text, recipientUserId);
     return boundary.pendingStateSnapshot(sessionId);
   };
-  return { nativeTurn, traces, created, recorded, notifications, adoptionDecisions, turn, events, platformName, withPhone, sessionId };
+  return { nativeTurn, nativeReplies, traces, created, recorded, notifications, adoptionDecisions, turn, events, platformName, withPhone, sessionId };
 }
 
 async function select(f: ReturnType<typeof fixture>) {
@@ -634,4 +639,42 @@ test('native Telegram asks for a phone number when the contact reply offers two'
   assert.equal(await f.nativeTurn('0700000082'), null);
   assert.deepEqual(f.created.map(({ name, phone }) => ({ name, phone })), [{ name: 'Nadia Hunt', phone: '0700000082' }]);
   assert.equal(f.recorded.length, 1);
+});
+
+test('native Telegram Arabic: a booking goal and available times form one calendar turn', async t => {
+  const request = 'أريد حجز Video Consultation غداً بعد الساعة الثالثة عصراً. ما المواعيد المتاحة؟';
+  const routing = new SemanticRoutingRuntime({
+    config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '7',
+      ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: '7:telegram:46700000001' }),
+    classifier: { classify: async ({ message }) => {
+      const first = message === normalizeConversationText(request);
+      const confirmed = message === 'نعم';
+      const intent = first ? 'mixed' : confirmed ? 'confirmation' : 'booking_continuation';
+      return { output: {
+        primaryIntent: intent, secondaryIntents: first ? ['new_booking', 'availability'] : [], confidence: 0.99,
+        requestsMutation: first, asksInformation: first, confirmation: confirmed ? 'affirmed' : 'none',
+        continuesActiveBooking: !first, language: 'ar', resolvedQuestion: message,
+        referencesResolved: false, languageSwitch: false,
+        bookingRequest: { serviceMention: first ? 'Video Consultation' : '', affirmative: first },
+        mixedParts: first ? {
+          bookingSpan: message.split('. ')[0], informationSpan: message.split('. ')[1], informationQuestion: message.split('. ')[1],
+        } : { bookingSpan: '', informationSpan: '', informationQuestion: '' },
+        evidence: first ? [{ quote: message.split('. ')[0], intent: 'new_booking' },
+          { quote: message.split('. ')[1], intent: 'availability' }] : [{ quote: message, intent }],
+      } };
+    } },
+  });
+  const f = fixture(t, 'telegram', false, undefined, undefined, true, routing);
+  const offered = await f.nativeTurn(request);
+  assert.equal(offered?.status, 'awaiting_time_selection', JSON.stringify({ replies: f.nativeReplies, traces: f.traces.filter(trace =>
+    /SemanticRouting|TelegramBookingFlow|BookingOperationRouter|BookingOperationSwitch/u.test(String(trace.label))) }));
+  assert.equal(offered.selectedDate, '2026-10-01');
+  assert.ok(offered.ownedOfferedSlots.length > 0);
+  assert.ok(offered.ownedOfferedSlots.every((slot: any) => new Date(slot.start).getTime() > Date.parse('2026-10-01T15:00:00+02:00')));
+  assert.equal((await f.nativeTurn('١٥:١٥'))?.status, 'awaiting_confirmation');
+  assert.equal((await f.nativeTurn('نعم'))?.status, 'awaiting_contact');
+  assert.equal(await f.nativeTurn('اسمي نور سالم ورقم هاتفي هو ٠٧٠٠٠٠٠٠٧٥'), null);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.recorded.length, 1);
+  assert.equal(new Date(f.created[0].dateTime).getTime(), Date.parse('2026-10-01T15:15:00+02:00'));
 });

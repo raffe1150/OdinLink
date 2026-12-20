@@ -489,3 +489,19 @@ for (const [language, text] of explicitBookingRequests) {
 }
 
 console.log('explicit booking intent regression passed');
+
+// Spoken clocks keep the availability boundary and localized daypart together.
+for (const [phrase, minutes] of [
+  ['efter klockan tre i eftermiddag', 900],
+  ['after four in the afternoon', 960],
+  ['nach zwei Uhr nachmittags', 840],
+  ['después de las cinco de la tarde', 1020],
+  ['بعد از ساعت شش عصر', 1080],
+  ['بعد الساعة السابعة مساءً', 1140],
+] as const) {
+  assert.equal(parseTimeConstraint(phrase)?.kind, 'after', phrase);
+  assert.equal(parseTimeConstraint(phrase)?.startMinutes, minutes, phrase);
+  assert.equal(parseTimeConstraint(phrase)?.startInclusive, false, phrase);
+}
+
+assert.equal(parseTimeConstraint('How do I pay after one week?'), undefined);

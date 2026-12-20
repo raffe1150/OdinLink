@@ -71,6 +71,13 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
       booking: { intent: 'booking_lookup' as const, serviceMention: null, affirmative: false } });
   }
   if (u.primaryIntent === 'mixed') {
+    // Checking available times for the requested booking is a calendar step.
+    const booking = u.bookingRequest;
+    if (intents.size === 3 && intents.has('new_booking') && intents.has('availability') &&
+        u.asksInformation && u.requestsMutation && u.confirmation === 'none' && booking?.affirmative) {
+      return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'booking_with_availability'),
+        booking: { ...booking, intent: 'availability' as const } });
+    }
     if (!hasInfo || !hasBooking || !u.asksInformation) return decision('clarify', 'deny', true, [], 'mixed_incomplete');
     if (!u.mixedParts) return decision('clarify', 'deny', true, [], 'mixed_without_parts');
     // Semantic parts are routing aids for a fresh, affirmative, unconditional booking START only. A non-affirmative (negated, conditional,

@@ -314,7 +314,7 @@ function clockToMinutes(hourText: string, minuteText?: string, meridiemText?: st
   const meridiem = String(meridiemText || '').toLowerCase();
   const daypart = String(daypartText || '').toLowerCase();
   if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59) return null;
-  if ((meridiem === 'pm' || /(?:evening|afternoon|kväll|عصر|بعدازظهر)/u.test(daypart)) && hour < 12) hour += 12;
+  if ((meridiem === 'pm' || /(?:evening|afternoon|eftermiddag|kväll|nachmittag|abend|tarde|noche|عصر|مساء|بعدازظهر)/u.test(daypart)) && hour < 12) hour += 12;
   if (meridiem === 'am' && hour === 12) hour = 0;
   if (hour < 0 || hour > 23) return null;
   return hour * 60 + minute;
@@ -455,12 +455,36 @@ export function hasBookingCorrectionCue(text: string): boolean {
     /(?<![\p{L}\p{M}])(?:نه|منظورم|به جاش|ليس|أقصد|قصدت)(?![\p{L}\p{M}])/u.test(raw);
 }
 
+const CLOCK_HOUR_WORDS = [
+  'one|first|ett|eins|una|uno|اول|الواحدة|الأولى',
+  'two|second|två|zwei|dos|دوم|الثانية|اثنتان',
+  'three|third|tre|drei|tres|سوم|الثالثة|ثلاث',
+  'four|fourth|fyra|vier|cuatro|چهارم|الرابعة|أربع',
+  'five|fifth|fem|fünf|cinco|پنجم|الخامسة|خمس',
+  'six|sixth|sex|sechs|seis|ششم|السادسة|ست',
+  'seven|seventh|sju|sieben|siete|هفتم|السابعة|سبع',
+  'eight|eighth|åtta|acht|ocho|هشتم|الثامنة|ثمان',
+  'nine|ninth|nio|neun|nueve|نهم|التاسعة|تسع',
+  'ten|tenth|tio|zehn|diez|دهم|العاشرة|عشر',
+  'eleven|eleventh|elva|elf|once|یازدهم|الحادية عشرة',
+  'twelve|twelfth|tolv|zwölf|doce|دوازدهم|الثانية عشرة',
+];
+const CLOCK_HOUR_BY_WORD = new Map(CLOCK_HOUR_WORDS.flatMap((words, index) =>
+  words.split('|').map(word => [word, index + 1] as const)));
+const CLOCK_DAYPART = String.raw`morning|(?:in\s+the\s+)?(?:afternoon|evening)|i\s+eftermiddag|morgon|eftermiddag|kväll|nachmittags?|abends?|de\s+la\s+tarde|tarde|noche|صبح|بعدازظهر|عصرا?|(?:ال)?مساء`;
+const SPOKEN_CLOCK_HOUR = new RegExp(
+  String.raw`(?<![\p{L}\p{M}])((?:at|after|before|klockan|kl\.?|efter|före|um|nach|vor|a las?|después de las?|antes de las?|saat|ساعت|الساعة|ساعة)\s+)(${[...CLOCK_HOUR_BY_WORD.keys()].sort((a, b) => b.length - a.length).join('|')})(?=\s+(?:uhr\s+)?(?:am|pm|${CLOCK_DAYPART})(?![\p{L}\p{M}]))`, 'gu',
+);
+
 export function parseTimeConstraint(text: string): NormalizedTimeConstraint | undefined {
   // Preserve the legacy daypart parser on ordinary turns. During explicit
   // broadening, restated dayparts must reach normalization before `none` wins.
   const broadensAvailability = isWholeDayAvailabilityRequest(text);
   const raw = normalizeTranscribedText(text)
     .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/gu, '')
+    .replace(SPOKEN_CLOCK_HOUR, (_match, marker, hour) => marker + CLOCK_HOUR_BY_WORD.get(hour))
+    .replace(/(\d)\s+uhr\s+(?=nachmittags?|abends?)/gu, '$1 ')
     .replace(/بعد\s*(?:از|ال)\s*ظهر/gu, match => broadensAvailability ? 'afternoon' : match)
     .replace(/\bnoon\b/giu, '12:00')
     .replace(/ظهر/gu, '12:00');
@@ -482,7 +506,7 @@ export function parseTimeConstraint(text: string): NormalizedTimeConstraint | un
   );
   if (rejectedExplicitTime.test(raw)) return undefined;
 
-  const token = String.raw`(2[0-3]|[01]?\d)(?:[\.:](\d{2}))?\s*(am|pm)?\s*(morning|afternoon|evening|morgon|eftermiddag|kväll|abend|tarde|noche|صبح|بعدازظهر|عصر|المساء)?`;
+  const token = String.raw`(2[0-3]|[01]?\d)(?:[\.:](\d{2}))?(?!\d)\s*(am|pm)?\s*(${CLOCK_DAYPART})?`;
   const clockMarker = String.raw`(?:klockan|a\s+las?|saat|sate|ساعت|(?:ال)?ساعة)`;
 
   // Preserve the local named-date-range guard so calendar date ranges are not

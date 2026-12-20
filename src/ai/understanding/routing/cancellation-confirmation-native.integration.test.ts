@@ -38,7 +38,7 @@ const nonActions = [
 ] as const;
 
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' },
+  operation: 'lookup' | 'cancellation' | 'reschedule', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string },
   channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database') {
   boundary.reset();
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-07-01T10:00:00Z') });
@@ -46,6 +46,7 @@ function fixture(t: TestContext, row: typeof examples[number],
   const config = Object.assign(incidentConfig, {
     language: row.language, googleCalendarId: calendarId, allowCancellation: true, cancellationDeadlineMinutes: 45,
     cancellationFeeEnabled: false, cancellationFeeAmount: 0, cancellationFeeCurrency: 'SEK',
+    workingHours: { ...incidentConfig.workingHours, thursday: [{ start: '09:00', end: '20:00' }] },
   });
   t.after(() => {
     for (const key of Object.keys(incidentConfig)) delete (incidentConfig as Record<string, unknown>)[key];
@@ -63,6 +64,8 @@ function fixture(t: TestContext, row: typeof examples[number],
     start: { dateTime: appointment.start }, end: { dateTime: appointment.end },
     extendedProperties: { private: { platform: channel, userId: recipient, businessId: '77' } },
   };
+  let databaseStart = appointment.start;
+  let databaseEnd = appointment.end;
   let calendarExists = true;
   let databaseStatus = 'booked';
   const actions: string[] = [];
@@ -84,12 +87,12 @@ function fixture(t: TestContext, row: typeof examples[number],
         summaries.set(message.trim(), booking);
         const initial = initialRequest && normalizeConversationText(message) === normalizeConversationText(initialRequest.text);
         const isReason = !initial && message !== row.yes && message !== row.no;
-        const primaryIntent = initial ? initialRequest.intent : isReason ? 'cancellation'
+        const primaryIntent = initial ? initialRequest.intent : isReason ? initialRequest?.followUpIntent ?? 'cancellation'
           : message === row.yes ? 'confirmation' : 'clarification';
-        const actionable = primaryIntent === 'cancellation';
+        const actionable = primaryIntent === 'cancellation' || primaryIntent === 'reschedule';
         return { output: { primaryIntent, secondaryIntents: [], confidence: 0.99,
           requestsMutation: actionable, asksInformation: primaryIntent === 'booking_policy_question', confirmation: message === row.yes ? 'affirmed' : 'none',
-          continuesActiveBooking: false, language: row.language, resolvedQuestion: message,
+          continuesActiveBooking: primaryIntent === 'booking_continuation', language: row.language, resolvedQuestion: message,
           referencesResolved: false, languageSwitch: false, bookingRequest: { serviceMention: '', affirmative: !!initial && actionable },
           mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' },
           evidence: [{ quote: message, intent: primaryIntent }] } };
@@ -103,7 +106,13 @@ function fixture(t: TestContext, row: typeof examples[number],
     aiGenerate: forbidden, geminiGenerate: forbidden,
     calendarAdapter: { getCalendarId: () => calendarId, getEvents: async () => calendarExists ? [event] : [],
       getEventById: async () => calendarExists ? event : null, checkSlots: forbidden, insertAppointment: forbidden,
-      updateAppointment: forbidden, cancelAppointment: async (id: string, conditions: { ifMatch: string }) => {
+      updateAppointment: async (id: string, start: string, duration: number) => {
+        assert.equal(id, appointment.calendarEventId);
+        actions.push('move_calendar');
+        event.start.dateTime = new Date(start).toISOString();
+        event.end.dateTime = new Date(new Date(start).getTime() + duration * 60_000).toISOString();
+        return { success: true };
+      }, cancelAppointment: async (id: string, conditions: { ifMatch: string }) => {
         assert.equal(id, appointment.calendarEventId);
         assert.equal(conditions.ifMatch, event.etag);
         assert.ok(calendarExists);
@@ -117,7 +126,15 @@ function fixture(t: TestContext, row: typeof examples[number],
         return unverified !== 'calendar' && !calendarExists;
       },
     },
-    validateAppointment: async () => ({ ...appointment, status: databaseStatus }),
+    validateAppointment: async () => ({ ...appointment, start: databaseStart, end: databaseEnd, status: databaseStatus }),
+    updateAppointmentRow: async (selected: typeof appointment, start: string, end: string) => {
+      assert.equal(selected.id, appointment.id);
+      actions.push('move_database');
+      if (unverified === 'database') return null;
+      databaseStart = start;
+      databaseEnd = end;
+      return { id: appointment.id, business_id: 77, platform: channel, user_id: recipient, start_time: start, end_time: end, status: databaseStatus };
+    },
     cancelAppointmentRow: async (selected: typeof appointment) => {
       assert.equal(selected.id, appointment.id);
       assert.equal(selected.userId, recipient);
@@ -128,12 +145,12 @@ function fixture(t: TestContext, row: typeof examples[number],
       return { id: appointment.id, business_id: 77, platform: channel, user_id: recipient, status: databaseStatus };
     },
   } as never);
-  boundary.seedOwnedAppointment({ sessionId, platform: channel, userId: recipient, businessConfig: config, appointment, operation });
+  boundary.seedOwnedAppointment({ sessionId, platform: channel, userId: recipient, businessConfig: config, appointment, operation, selectedNewStartTime: initialRequest?.selected });
   const turn = async (text: string, elapsed = 2000) => {
     t.mock.timers.tick(elapsed);
     await incidentInbound(boundary, channel, text);
   };
-  return { turn, sessionId, replies, notifications, summaries, actions, state: () => ({ calendarExists, databaseStatus }) };
+  return { turn, sessionId, replies, notifications, summaries, actions, moved: () => ({ calendarStart: event.start.dateTime, databaseStart }), state: () => ({ calendarExists, databaseStatus }) };
 }
 
 for (const [language, text] of naturalRequests) {
@@ -184,9 +201,7 @@ for (const row of examples) for (const confirm of [true, false]) {
     await f.turn(row.yes);
     if (confirm) assert.equal(f.replies.length, replies, 'completed confirmation is suppressed');
     assert.equal(f.actions.filter(action => action === 'delete').length, Number(confirm));
-    assert.deepEqual([...f.summaries.values()][0], {
-      phase: 'awaiting_cancellation_reason', operation: 'cancellation', knownFields: [], awaitingConfirmation: false,
-    });
+    assert.equal(f.summaries.has(row.reason), false, 'an owned cancellation reason needs no model decision');
   });
 }
 
@@ -260,3 +275,96 @@ for (const unverified of ['calendar', 'database'] as const) {
       : ['delete', 'verify_calendar', 'update_database']);
   });
 }
+
+test('native Telegram Arabic: an owned cancellation reason outranks recently completed booking support', async t => {
+  const row = { ...examples[5], reason: 'لدي ظرف شخصي ولن أتمكن من الحضور.' };
+  const request = naturalRequests.find(([language]) => language === 'ar')![1];
+  const f = fixture(t, row, 'lookup', { text: request, intent: 'cancellation', followUpIntent: 'booking_continuation' });
+  await f.turn(request);
+  assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason');
+  boundary.seedRecentCompletedBooking(f.sessionId, row.language, {
+    ok: true, bookingId: 'owned-row', businessId: '77', serviceName: 'Frame fitting',
+    startTime: '2026-07-02T15:00:00.000Z', sourceChannel: 'telegram',
+  });
+  await f.turn(row.reason);
+  assert.ok(boundary.cancellationState(f.sessionId)?.confirmation?.deliveredAt, f.replies.at(-1));
+  assert.deepEqual(f.actions, []);
+  await f.turn(row.yes);
+  assert.equal(f.replies.at(-1), cancellationReplies.ar);
+  await f.turn(row.yes);
+  assert.deepEqual(f.actions, ['delete', 'verify_calendar', 'update_database', 'verify_calendar']);
+});
+
+const arabicApproveMove = 'نعم، من فضلك انقل موعدي إلى الساعة 18:15.';
+const movedStart = '2026-07-02T16:15:00.000Z';
+const oldStart = '2026-07-02T15:00:00.000Z';
+const moveExamples = [
+  ['ar', 'هل يمكنني تغيير موعدي إلى الساعة 18:15 غداً بدلاً من 17:00؟', arabicApproveMove, /تم نقل موعدك/u],
+  ['sv', 'Kan du flytta min tid till 18:15 imorgon i stället för 17:00?', 'Ja, flytta min tid till kl. 18:15.', /nu ombokad/u],
+  ['en', 'Can you move my appointment from 17:00 to 18:15 tomorrow?', 'Yes, please move my appointment to 18:15.', /has been rescheduled/u],
+  ['de', 'Können Sie meinen Termin morgen auf 18:15 statt 17:00 verschieben?', 'Ja, bitte verschieben Sie meinen Termin auf 18:15 Uhr.', /wurde.*verschoben/u],
+  ['es', '¿Puedes cambiar mi cita de las 17:00 a las 18:15 mañana?', 'Sí, por favor cambia mi cita a las 18:15.', /se ha cambiado/u],
+  ['fa', 'می‌شود وقت من فردا به ساعت ۱۸:۱۵ به جای ۱۷:۰۰ تغییر کند؟', 'بله، لطفاً وقتم را منتقل کنید به ساعت ۱۸:۱۵.', /با موفقیت.*تغییر کرد/u],
+] as const;
+
+for (const [language, request, confirm, success] of moveExamples) {
+  test(`native Telegram ${language}: a reschedule verifies the destination and suppresses repeated consent`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'lookup', { text: request, intent: 'reschedule', followUpIntent: 'reschedule' });
+    boundary.seedRecentCompletedBooking(f.sessionId, language, {
+      ok: true, bookingId: 'owned-row', businessId: '77', serviceName: 'Frame fitting',
+      startTime: oldStart, sourceChannel: 'telegram',
+    });
+    await f.turn(request);
+    assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+    assert.match(normalizeConversationText(f.replies.at(-1) || ''), /18:15/u);
+    assert.deepEqual(f.actions, []);
+    await f.turn(confirm);
+    assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
+    assert.match(f.replies.at(-1) || '', success);
+    const replies = f.replies.length;
+    await f.turn(confirm);
+    await f.turn(row.yes);
+    assert.equal(f.replies.length, replies);
+    assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
+  });
+}
+
+test('native Telegram Arabic: a different clock in an affirmative reply needs fresh confirmation', async t => {
+  const change = 'نعم، من فضلك انقل موعدي إلى الساعة 18:30.';
+  const row = examples[5];
+  const f = fixture(t, row, 'reschedule', { text: change, intent: 'reschedule', selected: movedStart });
+  await f.turn(change);
+  assert.deepEqual(f.actions, []);
+  assert.match(normalizeConversationText(f.replies.at(-1) || ''), /18:30/u);
+  await f.turn(row.yes);
+  assert.deepEqual(f.moved(), { calendarStart: '2026-07-02T16:30:00.000Z', databaseStart: '2026-07-02T16:30:00.000Z' });
+  assert.match(f.replies.at(-1) || '', /تم نقل موعدك/u);
+});
+
+test('native Telegram Arabic: a verified reply requires both reschedule writes', async t => {
+  const row = examples[5];
+  const f = fixture(t, row, 'reschedule', { text: arabicApproveMove, intent: 'reschedule', selected: movedStart }, 'telegram', 'database');
+  await f.turn(arabicApproveMove);
+  assert.deepEqual(f.moved(), { calendarStart: oldStart, databaseStart: oldStart });
+  assert.doesNotMatch(f.replies.at(-1) || '', /تم نقل موعدك/u);
+  assert.deepEqual(f.actions, ['move_calendar', 'move_database', 'move_calendar']);
+});
+
+test('native Telegram Arabic: the same selected move accepts an affirmative with its clock time', async t => {
+  const row = examples[5];
+  const f = fixture(t, row, 'reschedule', { text: arabicApproveMove, intent: 'reschedule', selected: movedStart });
+  await f.turn(arabicApproveMove);
+  assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
+  await f.turn(row.yes);
+  assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
+});
+
+test('native Telegram requests explicit consent after a conditional reschedule reply', async t => {
+  const row = examples[1];
+  const conditional = 'Yes, please move my appointment to 18:15 if there is no fee.';
+  const f = fixture(t, row, 'reschedule', { text: conditional, intent: 'reschedule', selected: movedStart });
+  await f.turn(conditional);
+  assert.deepEqual(f.moved(), { calendarStart: oldStart, databaseStart: oldStart });
+  assert.deepEqual(f.actions, []);
+});

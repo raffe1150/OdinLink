@@ -333,7 +333,7 @@ export const ROUTING_SYSTEM_INSTRUCTION = [
   'confirmation: answers a pending booking confirmation (set confirmation).',
   'If the preceding assistant reply only offered to start a booking and the latest message unequivocally accepts, classify this as a request to start a new booking. This is never a slot or appointment confirmation.',
   'booking_continuation: supplies requested booking details while booking is active. knowledge_interruption: an information question while booking is active.',
-  'mixed: the customer asks for information and also requests an appointment operation or availability. List both intents in secondaryIntents.',
+  'Asking what times are available for the requested booking is availability within the same calendar workflow. Use mixed only when there is a separate business or policy question.',
   'Interest in buying or possibly booking later does not request an action now. Classify requests for comparisons, totals, budgets and available alternatives as information.',
   'Resolve service references by meaning. A request comparing multiple services is complete enough to route as information, even if one service or one requested fact may be unknown.',
   'Multiple informational questions, including permissions and follow-ups to an earlier clause in the same message, stay together on the information route.',
