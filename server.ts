@@ -42,12 +42,12 @@ import { TelegramPollerLease } from './src/p2/telegram-poller-lease';
 import { NativeIntakeAcknowledgement } from './src/p2/native-intake-acknowledgement';
 import { classifyNativeSendResponse } from './src/p2/native-knowledge-transport';
 import { preflightRejected } from './src/p2/knowledge-preflight-diagnostic';
-import { NativeKnowledgeRuntime, nativeAsyncControls, type NativeKnowledgeAdmission } from './src/p2/native-knowledge-runtime';
+import { NativeIntakeRoutingPending, NativeKnowledgeRuntime, nativeAsyncControls, type NativeKnowledgeAdmission } from './src/p2/native-knowledge-runtime';
 import { nativeKnowledgeOrder, type NativeKnowledgeOrder } from './src/p2/native-knowledge-order';
 import { bindBusinessInformationTurnId } from './src/ai/business-information-timing';
 import { DurableKnowledgeBudget } from './src/p2/durable-knowledge-budget';
 import { KNOWLEDGE_OPERATION_LIMITS, knowledgeDatabaseRead, knowledgeOperation, knowledgeExecutionDeadline } from './src/p2/knowledge-operation';
-import { durableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace';
+import { durableTiming, emitDurableTiming, timeDurableWork } from './src/p2/durable-knowledge-trace';
 import { knowledgeEngineSelection, semanticAuthorityWiring } from './src/p2/knowledge-diagnostics';
 import { routingContractVersion } from './src/ai/understanding/routing/contract';
 import { captureVerified, type KnowledgeInput, type KnowledgeTask, type VerifiedKnowledge } from './src/p2/knowledge-lifecycle';
@@ -6380,6 +6380,7 @@ const nativeIntakeScope = new AsyncLocalStorage<{runtime:NativeKnowledgeRuntime;
   /** Set when the foreground ended without a provider-acknowledged reply. The intake is then not finished as FOREGROUND_HANDLED:
    * it stays ROUTING and the existing recovery scan terminalizes it at its deadline (SUPERSEDED / ROUTING_INTERRUPTED). */
   foregroundUnresolved?:'not_sent'|'provider_rejected'|'ambiguous';
+  recovering?: boolean;
   /** Set once a recovery reply was provider-accepted: its intake finalization is reported separately, only once verified. */
   recoveryAccepted?:(fields:Record<string,unknown>)=>void;
   /** Managed general conversation: the final dispatch authority for this turn's single customer reply (or its unpaid recovery). */
@@ -6509,8 +6510,8 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
     }});
   return hostedNativeKnowledge;
 }
-/** Called only by authenticated native adapters, before their legacy action claim.
- * Duplicates reconcile stored Knowledge only; never enter the foreground action handler. */
+/** Called by authenticated native adapters before their foreground claim.
+ * Telegram may recover ROUTING only by winning the original one-shot claim. */
 async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instagram', event:any, config:any,
   account:string, recipient:string, eventId:string, text:string,
   handler:(checkNativeInbox?:()=>Promise<boolean>)=>Promise<boolean>):Promise<boolean> {
@@ -6576,11 +6577,11 @@ async function runNativeIntake(channel:'telegram'|'whatsapp'|'messenger'|'instag
   }
   const order = nativeKnowledgeOrder(channel, event);
   if (metaTarget && !order) return skipped('provider_order_missing');
-  const intake=await runtime.beginIntake({businessId,channel,account,recipient,eventId,order},text,metaTarget?.conversationId);
+  const intake=await runtime.beginIntake({businessId,channel,account,recipient,eventId,order},text,metaTarget?.conversationId,channel==='telegram');
   if (!intake && metaTarget) return skipped('durable_admission_refused');
   if(!intake)throw new Error('knowledge_intake_unavailable');
   if(!intake.run)return skipped('duplicate_or_stale');
-  return nativeIntakeScope.run({runtime,admission:intake.admission},async()=>{
+  return nativeIntakeScope.run({runtime,admission:intake.admission,recovering:intake.recovering},async()=>{
     if (metaTarget) {
       const admission = intake.admission;
       const identity = admission.result.acceptance?.identity;
@@ -6620,7 +6621,9 @@ async function prepareNativeKnowledgeIngress(businessConfig:any):Promise<boolean
     state.nativeAsync={runtime,admission,failed:false};
     const turnId=admission.result.acceptance?.identity.turnId;
     if(turnId){bindBusinessInformationTurnId(turnId);state.naturalTurnId=turnId;}
-    return ['STALE','DUPLICATE'].includes(admission.result.disposition);
+    // The native foreground handler already owns the claim, even when it
+    // resumed an existing admission. Standalone accept() still rejects duplicates.
+    return !admitted && ['STALE','DUPLICATE'].includes(admission.result.disposition);
   } catch {
     state.nativeAsync={runtime,admission:null,failed:true};
     runOptionalDiagnostic(()=>console.error('[AsyncKnowledge]',{stage:'admission_unavailable'}));
@@ -17948,6 +17951,7 @@ async function claimAtomicOperation(params: {
   platform: string;
   exactId: string;
   businessId?: string;
+  insertOnly?: boolean;
 }): Promise<AtomicClaimHandle> {
   if (priority1hTestDependencies?.claimOperation) {
     const handle = await priority1hTestDependencies.claimOperation(params);
@@ -17973,7 +17977,7 @@ async function claimAtomicOperation(params: {
   const storageId = `${claimPrefix}_${keyHash.slice(0, 48)}`;
   const storagePlatform = `idempotency:${platform}`;
   const existingMemory = atomicClaims.get(keyHash);
-  const existingMemoryRetryMode = existingMemory
+  const existingMemoryRetryMode = existingMemory && !params.insertOnly
     ? atomicClaimRetryMode(existingMemory, now)
     : null;
 
@@ -18056,7 +18060,7 @@ async function claimAtomicOperation(params: {
   }
 
   const storedState = parseAtomicClaimState(storedRow.ai_summary);
-  const storedRetryMode = storedState
+  const storedRetryMode = storedState && !params.insertOnly
     ? atomicClaimRetryMode(storedState, now)
     : null;
   if (!storedState || !storedRetryMode) {
@@ -18454,6 +18458,9 @@ async function runWithInboundMessageClaim(params: {
   handler: () => Promise<void>;
 }): Promise<boolean> {
   const intake = nativeIntakeScope.getStore();
+  const telegramIntake = intake?.admission.scope.channel === 'telegram' ? intake : null;
+  const intakeIdentity = telegramIntake?.admission.result.acceptance?.identity;
+  const intakeExpiry = intakeIdentity?.expiresAt;
   // Historical claims veto native foreground work regardless of their status.
   if (intake && await inboundClaimExists(params.tenantScope,params.platform,params.messageId)) {
     await intake.runtime.finishIntake(intake.admission,'legacy');
@@ -18465,7 +18472,10 @@ async function runWithInboundMessageClaim(params: {
       intake.admission.scope.channel,intake.admission.scope.providerAccount) : params.tenantScope,
     businessId: intake ? String(intake.admission.scope.businessId) : params.businessId,
     platform: params.platform,
-    exactId: params.messageId
+    exactId: params.messageId,
+    // ROUTING is also used while a foreground action or send is in flight.
+    // Once the first Telegram claim exists, its outcome may be ambiguous.
+    insertOnly: Boolean(telegramIntake)
   });
   if (!claim.claimed) {
     console.log("[Idempotency] Duplicate inbound message suppressed.", {
@@ -18483,12 +18493,29 @@ async function runWithInboundMessageClaim(params: {
       platform: normalizePlatformName(params.platform),
       duplicateStatus: claim.duplicateStatus || "processing"
     });
+    if (telegramIntake) {
+      const current = await telegramIntake.runtime.intakeStatus(telegramIntake.admission);
+      if (current.state === 'TERMINAL' || current.state === 'ATTACHED') return true;
+      throw new NativeIntakeRoutingPending(intakeExpiry);
+    }
     return claim.duplicateStatus === "completed";
   }
   try {
     // Native intake writes its inbox before reading the legacy claim. Recheck after
     // claiming legacy to close the race between instances using different modes.
     if(await params.checkNativeInbox?.())return await settleAtomicOperation(claim,"completed");
+    if (telegramIntake && (telegramIntake.recovering || intakeExpiry === undefined || Date.now() >= intakeExpiry)) {
+      const current = await telegramIntake.runtime.intakeStatus(telegramIntake.admission);
+      if (current.state !== 'ROUTING' || current.owner !== telegramIntake.admission.intakeOwner ||
+          intakeExpiry === undefined || Date.now() >= intakeExpiry) {
+        if (current.state === 'TERMINAL' || current.state === 'ATTACHED') return await settleAtomicOperation(claim,"completed");
+        throw new NativeIntakeRoutingPending(intakeExpiry);
+      }
+      if (telegramIntake.recovering && intakeIdentity) {
+        emitDurableTiming({ turnId: intakeIdentity.turnId, acceptedAt: intakeIdentity.acceptedAt, channel: 'telegram' },
+          'intake_foreground_recovered');
+      }
+    }
     await params.handler();
     // Channel error handlers may catch an attachment error. Such a return is
     // never completion authority: an attempted handoff must reconcile from
@@ -19751,7 +19778,6 @@ async function startTelegramPolling(
             continue;
           }
 
-          state.consecutiveErrors = 0;
           for (const update of result) {
             const updateId = Number(update?.update_id);
             if (!Number.isFinite(updateId) || updateId < offset) continue;
@@ -19775,6 +19801,7 @@ async function startTelegramPolling(
               throw processingError;
             }
           }
+          state.consecutiveErrors = 0;
           console.log("[TelegramGetUpdatesOffsetCommitted]", {
             ...pollerContext,
             nextOffset: Math.max(0, state.lastUpdateId + 1),
@@ -19790,11 +19817,10 @@ async function startTelegramPolling(
             null;
           const terminalAuthorizationFailure =
             httpStatus === 401 || httpStatus === 403;
-          const delayMs = getTelegramPollingRetryDelayMs(
-            httpStatus,
-            state.consecutiveErrors,
-            retryAfterSeconds
-          );
+          const backoffMs = getTelegramPollingRetryDelayMs(httpStatus, state.consecutiveErrors, retryAfterSeconds);
+          const delayMs = error instanceof NativeIntakeRoutingPending && error.expiresAt !== undefined
+            ? Math.min(backoffMs, Math.max(1000, error.expiresAt - Date.now()))
+            : backoffMs;
           const safeError = sanitizeTelegramPollingError(error, token);
           console.error("[TelegramGetUpdatesError]", {
             ...pollerContext,

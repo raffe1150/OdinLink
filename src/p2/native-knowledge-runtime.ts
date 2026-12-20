@@ -77,6 +77,10 @@ function sameDispatchAuthority(a:BoundDispatch,b:BoundDispatch):boolean {
 }
 export type NativeKnowledgeIngress = Readonly<{businessId:number;channel:KnowledgeScope['channel'];account:string;recipient:string;eventId:string;order:NativeKnowledgeOrder|null}>;
 export type NativeKnowledgeAdmission = Readonly<{scope:KnowledgeScope;eventId:string;order:NativeKnowledgeOrder|null;result:OrderedAdmission;intakeOwner?:string}>;
+export class NativeIntakeRoutingPending extends Error {
+  constructor(readonly expiresAt: number | undefined) { super('knowledge_intake_still_routing'); }
+}
+
 export class NativeKnowledgeRuntime {
   readonly bindings:NativeKnowledgeBindings;
   readonly repository:SupabaseOrderedKnowledgeRepository;
@@ -255,7 +259,8 @@ export class NativeKnowledgeRuntime {
   private brainV2Tenant(businessId:number):boolean {
     try { return Number.isSafeInteger(businessId) && businessId>0 && this.options.brainV2Tenant?.(businessId)===true; } catch { return false; }
   }
-  async beginIntake(ingress:NativeKnowledgeIngress, context:string, expectedConversationId?:string) {
+  async beginIntake(ingress:NativeKnowledgeIngress, context:string, expectedConversationId?:string,
+    allowTelegramRecovery = false) {
     if(!this.admissionEnabledFor(ingress.businessId,ingress.channel))return null;
     const started = Date.now();
     const {scope,key}=await this.bindings.ensureWithKey(ingress.businessId,ingress.channel,ingress.account,ingress.recipient);
@@ -272,17 +277,32 @@ export class NativeKnowledgeRuntime {
       controls.correctnessOwner === [scope.businessId, scope.channel, scope.conversationId].join(':');
     const accepted=await this.repository.intake(scope,ingress.eventId,ingress.order,'begin',owner,context.slice(0,4000),undefined,
       selected ? CORRECTNESS_FIRST.windowMs : intakeExecutionMs(controls,scope.businessId,maxModels!==undefined&&this.brainV2Tenant(scope.businessId)),maxModels);
-    const admission:NativeKnowledgeAdmission=snapshot({scope,eventId:ingress.eventId,order:ingress.order,result:accepted.result,intakeOwner:accepted.owner});
-    this.historyBindings.set(admission, { recipient: ingress.recipient, key });
+    const admissionFor = (row: typeof accepted): NativeKnowledgeAdmission => {
+      const admission = snapshot({scope,eventId:ingress.eventId,order:ingress.order,result:row.result,intakeOwner:row.owner});
+      this.historyBindings.set(admission, { recipient: ingress.recipient, key });
+      return admission;
+    };
     const run=accepted.result.acceptance?.inserted===true && accepted.state==='ROUTING' && accepted.owner===owner;
     const identity = accepted.result.acceptance?.identity;
     if (identity) emitDurableTiming({ turnId: identity.turnId, acceptedAt: identity.acceptedAt, channel: scope.channel },
       'intake_begin', { durationMs: Date.now() - started, ingressAt: ingress.order?.atMs, expiresAt: identity.expiresAt, routing: run });
-    if(!run && accepted.state!=='TERMINAL' && accepted.state!=='ATTACHED') {
-      const recovered=await this.repository.intake(scope,ingress.eventId,ingress.order,'reconcile',owner);
-      if(!['ATTACHED','TERMINAL'].includes(recovered.state))throw new Error('knowledge_intake_still_routing');
+    if (run || accepted.state === 'TERMINAL' || accepted.state === 'ATTACHED')
+      return {admission: admissionFor(accepted), run, recovering: false};
+
+    const recovered=await this.repository.intake(scope,ingress.eventId,ingress.order,'reconcile',owner);
+    if (recovered.state === 'ATTACHED' || recovered.state === 'TERMINAL')
+      return {admission: admissionFor(recovered), run: false, recovering: false};
+    // Keep the original deadline, sequence and owner. Native ingress must win
+    // the same insert-only foreground claim as the first delivery before it
+    // may use this admission. A duplicate alone grants no execution authority.
+    if (allowTelegramRecovery && scope.channel === 'telegram' && ingress.order && context.trim() &&
+        recovered.state === 'ROUTING' && recovered.result.mayAttach && recovered.owner &&
+        identity && recovered.result.acceptance?.identity.turnId === identity.turnId &&
+        recovered.routingContext === context && Date.now() < identity.expiresAt &&
+        !this.stopped && this.admissionEnabledFor(scope.businessId, scope.channel)) {
+      return {admission: admissionFor(recovered), run: true, recovering: true};
     }
-    return {admission,run};
+    throw new NativeIntakeRoutingPending(identity?.expiresAt);
   }
   async finishIntake(admission:NativeKnowledgeAdmission, command:'finish'|'legacy'|'reconcile'='finish'):Promise<Readonly<{state:string;reason:string|null}>> {
     if(!admission.intakeOwner)throw new Error('knowledge_intake_owner_missing');

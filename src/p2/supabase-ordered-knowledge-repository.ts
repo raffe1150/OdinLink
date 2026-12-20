@@ -42,7 +42,8 @@ export class SupabaseOrderedKnowledgeRepository extends SupabaseKnowledgeLifecyc
     }));
     if (!data || !['ROUTING','PREPARED','ATTACHED','TERMINAL'].includes(data.intakeState)) throw new Error('knowledge_intake_response');
     return snapshot({ result: await this.decodeOrdered(scope, data), state: data.intakeState as 'ROUTING'|'PREPARED'|'ATTACHED'|'TERMINAL',
-      reason: data.intakeReason as string | null, owner: data.intakeOwner as string | undefined });
+      reason: data.intakeReason as string | null, owner: data.intakeOwner as string | undefined,
+      routingContext: typeof data.inbox?.knowledge_intake_context === 'string' ? data.inbox.knowledge_intake_context : null });
   }
   async recoverIntakes(): Promise<void> {
     await this.result(this.db.rpc('odin_recover_native_intakes_v1', {p_limit:16}));
