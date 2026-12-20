@@ -106,7 +106,7 @@ export const OUTCOMES = ['complete', 'complete_relative_to_sources', 'partial', 
 export type Outcome = typeof OUTCOMES[number];
 export type GateCode =
   | 'MARKER_INVALID' | 'UNMARKED_TEXT' | 'TOO_MANY_SENTENCES' | 'SENTENCE_TOO_LONG' | 'REF_UNKNOWN' | 'NEED_UNKNOWN'
-  | 'UNCITED_NUMBER' | 'UNBOUND_CONFIGURED_FACT' | 'CONFIGURED_VALUE_NOT_STATED' | 'CONFIGURED_AUTHORITY_CONFLICT' | 'SOCIAL_HAS_CONTENT' | 'LIMITATION_HAS_NUMBER'
+  | 'UNCITED_NUMBER' | 'UNBOUND_DOCUMENTARY_POLICY' | 'UNBOUND_CONFIGURED_FACT' | 'CONFIGURED_VALUE_NOT_STATED' | 'CONFIGURED_AUTHORITY_CONFLICT' | 'SOCIAL_HAS_CONTENT' | 'LIMITATION_HAS_NUMBER'
   | 'CALC_INVALID' | 'CALC_NOT_STATED' | 'LANGUAGE_IMPLAUSIBLE' | 'SECRET';
 export type DecisionCode =
   | 'INPUT_REFUSED' | 'COMPOSE_FAILED' | 'COMPOSE_TRUNCATED' | 'COMPOSE_MALFORMED' | 'NO_SENTENCES'
@@ -120,7 +120,7 @@ export type StageTrace = Readonly<{ role: StageRole; requestBytes: number; maxOu
 export type Diagnostic =
   | Readonly<{ stage: StageRole; failure: import('./contracts').ParseFailure }>
   | Readonly<{ stage: StageRole; code: 'failed' | 'truncated' | 'NO_SENTENCES' }>
-  | Readonly<{ stage: 'gate'; sentence: number; code: GateCode }>
+  | Readonly<{ stage: 'gate'; sentence: number; code: GateCode; numberOrigin?: 'latest_message' | 'unmatched' | 'malformed' }>
   | Readonly<{ stage: 'coverage' | 'consistency'; code: 'AUDIT_COVERAGE_INCOMPLETE' | 'AUDIT_INCONSISTENT'; detail: string }>
   | Readonly<{ stage: 'input' | 'decision' | 'publication'; code: DecisionCode }>;
 export type GroundedResult = Readonly<{

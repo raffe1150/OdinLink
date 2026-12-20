@@ -12,7 +12,7 @@ import { hasServiceName } from '../../ai/source-aware-service-proposal';
 import { groundedNumbers, normalizeText } from '../knowledge-reference/text-checks';
 import { calculationText, configuredFactText, COPY } from './localization';
 import { disclosesProtected } from '../knowledge-reference/secrets';
-import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, CALCULATION_SLOT, COMPOSE_SCHEMA, COMPOSE_SCHEMA_NAME, CONFIGURED_FACT_SLOT, LIMITS, MAX_OUTPUT, parseAuditDetailed, parseComposeDetailed, parseReply } from './contracts';
+import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, CALCULATION_SLOT, COMPOSE_SCHEMA, COMPOSE_SCHEMA_NAME, CONFIGURED_FACT_SLOT, DOCUMENTARY_POLICY_SLOT, LIMITS, MAX_OUTPUT, parseAuditDetailed, parseComposeDetailed, parseReply } from './contracts';
 import { buildPack } from './pack';
 import { configuredValueStated, gateSentences } from './gate';
 import { reviewAudit } from './audit';
@@ -108,7 +108,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     const check = (sentences: readonly Sentence[]) => gateSentences(sentences, wire, pack, parsed.trailing, parsed.invalidMarkers);
     let sentences = parsed.sentences;
     let gate = check(sentences);
-    const projectedFacts = new Map<number, string>();
+    const projectedFacts = new Map<number, readonly string[]>();
     let renderedCalculation = false;
     const uncitedCustomerNumbers = (failures: readonly GateFailure[], scope: string) => {
       if (!failures.length || failures.some(failure => failure.code !== 'UNCITED_NUMBER')) return false;
@@ -120,6 +120,16 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     };
     if (!gate.failures.some(failure => failure.sentence === 0)) {
       const projected = sentences.map(sentence => {
+        if (sentence.text.includes(DOCUMENTARY_POLICY_SLOT)) {
+          // The prefix is disposable context. Only an independently auditable
+          // standalone rule with the original documentary refs reaches the gate.
+          const policy = sentence.text.split(DOCUMENTARY_POLICY_SLOT);
+          const text = policy[1]?.trim();
+          if (policy.length !== 2 || !text || !/\p{L}/u.test(text) ||
+              !sentence.refs.length || !sentence.refs.every(ref => ref.startsWith('E'))) return sentence;
+          projectedFacts.set(sentence.index, sentence.refs);
+          return { ...sentence, text };
+        }
         if (sentence.refs.length !== 1) return sentence;
         const ref = sentence.refs[0];
         if (normalizeText(sentence.text) === CALCULATION_SLOT) {
@@ -144,7 +154,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
           const candidateChecks = candidates.map(candidate => check([candidate]));
           const valid = candidateChecks.findIndex(result => result.failures.length === 0);
           if (valid === -1 || !uncitedCustomerNumbers(candidateChecks[1 - valid].failures, pack.question)) return sentence;
-          projectedFacts.set(sentence.index, ref);
+          projectedFacts.set(sentence.index, [ref]);
           return candidates[valid];
         }
         const row = pack.configuredByRef.get(ref);
@@ -157,7 +167,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
         if (!slot && (!uncitedCustomerNumbers(failures, scope) ||
             !configuredValueStated(sentence.text, pack, row, true) ||
             !options.configuredFactScope && !hasServiceName(sentence.text, row.serviceName))) return sentence;
-        projectedFacts.set(sentence.index, ref);
+        projectedFacts.set(sentence.index, [ref]);
         return { ...sentence, text: configuredFactText(row, pack.language) };
       });
       if (projectedFacts.size || renderedCalculation) {
@@ -165,7 +175,17 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
         gate = check(sentences);
       }
     }
-    for (const { sentence, code } of gate.failures) diagnostics.push({ stage: 'gate', sentence, code });
+    const latestNumbers = gate.failures.some(failure => failure.code === 'UNCITED_NUMBER')
+      ? groundedNumbers(pack.question, pack.language) : undefined;
+    for (const { sentence, code, detail } of gate.failures) {
+      if (code !== 'UNCITED_NUMBER') {
+        diagnostics.push({ stage: 'gate', sentence, code });
+        continue;
+      }
+      const value = Number(detail?.slice('number:'.length));
+      const numberOrigin = !Number.isFinite(value) ? 'malformed' : latestNumbers?.has(value) ? 'latest_message' : 'unmatched';
+      diagnostics.push({ stage: 'gate', sentence, code, numberOrigin });
+    }
     const base = { gate: gate.failures, calculations: wire.calculations, sentences };
     const a = await call({ role: 'audit', instructions: AUDIT_INSTRUCTIONS, input: auditInput(pack, sentences, wire.calculations),
       schemaName: AUDIT_SCHEMA_NAME, schema: AUDIT_SCHEMA, maxOutputTokens: MAX_OUTPUT.audit });
@@ -196,9 +216,9 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     const verified = new Set(gate.ok);
     // A projected fact is still only a candidate. Its independent audit must
     // bind the exact citation to an available customer need.
-    for (const [index, ref] of projectedFacts) {
+    for (const [index, refs] of projectedFacts) {
       if (!audit.needs.some(need => need.availability === 'available' && need.verdict === 'complete' &&
-        need.coveredBy.includes(index) && need.material.includes(ref))) verified.delete(index);
+        need.coveredBy.includes(index) && refs.every(ref => need.material.includes(ref)))) verified.delete(index);
     }
     const decision = decide(sentences, verified, audit, [...wire.calculations], pack);
     const codes: DecisionCode[] = decision.misleading ? ['MISLEADING_AS_WHOLE'] : decision.outcome === 'fallback' ? ['NOTHING_VERIFIED'] : [];

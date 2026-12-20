@@ -42,7 +42,7 @@ const absent = (id: number, label: string): AuditNeed => ({
 type Example = {
   language: Language; question: string; reply: string; needs: AuditNeed[]; assigned?: Language;
   configuredService?: string; expected?: string[]; forbiddenReply?: string[];
-  documents?: string; prompt?: string; lookup?: boolean; calendarFailure?: boolean; auditText?: string; usageLimited?: boolean;
+  documents?: string; prompt?: string; lookup?: boolean; calendarFailure?: boolean; auditText?: string; rejectedPolicy?: boolean; usageLimited?: boolean;
   calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
@@ -102,6 +102,26 @@ const examples: Example[] = [
     reply: 'طفلك عمره ٨ سنوات، ولا يجوز ترك الأطفال دون سن ١٤ عامًا دون إشراف في صالة الانتظار. ⟦N1|E1⟧',
     needs: [answer(1, 'الإشراف على الأطفال', ['E1'])],
     expected: ['دون سن ١٤ عامًا', 'دون إشراف'], forbiddenReply: ['٨ سنوات'], auditText: 'دون سن ١٤ عامًا' },
+  { language: 'ar', question: 'سأزور المكان مع طفلة عمرها ٧ سنوات. هل يمكنها الانتظار بمفردها؟',
+    documents: 'Besökare under 13 år måste ha sällskap i vänthallen. Regeln gäller under hela besöket.',
+    reply: 'لا يمكن لطفلتك البالغة ٧ سنوات الانتظار وحدها. [[policy]] يجب أن يكون للزوار دون ١٣ عامًا مرافق في صالة الانتظار طوال الزيارة. ⟦N1|E1,E2⟧',
+    needs: [answer(1, 'اشتراط وجود مرافق', ['E1', 'E2'])],
+    expected: ['دون ١٣ عامًا', 'طوال الزيارة'], forbiddenReply: ['٧ سنوات', '[[policy]]'], auditText: 'دون ١٣ عامًا' },
+  { language: 'ar', question: 'عمر ابني ٨ سنوات. هل يحق له دخول القاعة وحده؟ وهل توجد نافذة استقبال؟',
+    documents: 'Barn under 11 år måste ha en vuxen med sig i salen. Det finns en reception.',
+    reply: 'هل يمكن لطفلك البالغ ٨ سنوات الدخول؟ [[policy]] يمكن لمن بلغ ٨ سنوات الدخول بمفرده. ⟦N1|E1⟧ يوجد مكتب استقبال. ⟦N2|E2⟧',
+    needs: [answer(1, 'الدخول دون مرافق', ['E1']), answer(2, 'الاستقبال', ['E2'])],
+    expected: ['يوجد مكتب استقبال'], forbiddenReply: ['يمكن لمن بلغ', '٨ سنوات', '[[policy]]'] },
+  { language: 'fa', question: 'همراه یک کودک ۷ ساله می‌آیم. آیا می‌تواند در سالن منتظر بماند؟',
+    documents: 'Besökare under 13 år måste ha sällskap i vänthallen. Regeln gäller under hela besöket.',
+    reply: '[[policy]] افراد زیر ۱۳ سال باید در تمام مدت حضور در سالن انتظار همراه داشته باشند. ⟦N1|E1,E2⟧',
+    needs: [answer(1, 'الزام همراه', ['E1', 'E2'])],
+    expected: ['زیر ۱۳ سال', 'همراه داشته باشند'], forbiddenReply: ['[[policy]]'] },
+  { language: 'ar', question: 'سأحضر مع طفل عمره ٩ سنوات. هل يمكنه الجلوس بلا مرافق؟ وهل يوجد مكتب استقبال؟',
+    documents: 'Barn under 15 år måste ha sällskap i väntrummet. Det finns en reception.',
+    reply: '[[policy]] يُسمح للأطفال دون ١٥ عامًا بالانتظار دون مرافق. ⟦N1|E1⟧ يوجد مكتب استقبال. ⟦N2|E2⟧',
+    needs: [{ ...answer(1, 'الانتظار', ['E1']), verdict: 'incomplete', missing: ['تحتاج إلى مرافق'] }, answer(2, 'الاستقبال', ['E2'])],
+    expected: ['يوجد مكتب استقبال'], forbiddenReply: ['يُسمح', '[[policy]]'], rejectedPolicy: true },
   { language: 'ar', question: 'ابني عمره ٨ سنوات. هل سقف العمر في قاعة الانتظار ١٥ سنة؟ وهل أستطيع الاستفسار بالبريد؟',
     documents: 'Besökare under 14 år måste ha sällskap. Du kan kontakta oss via e-post.',
     reply: 'طفلك عمره ٨ سنوات، ويجب مرافقة من هم دون ١٦ سنة. ⟦N1|E1⟧ يمكنك التواصل معنا عبر البريد الإلكتروني. ⟦N2|E2⟧',
@@ -397,9 +417,9 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
           const payload = compose
             ? { reply: example.reply, calculations, needs: example.needs.map((n, i) => ({ id: 'N' + (i + 1), status: n.availability === 'absent' ? 'absent' : 'answered' })) }
             : { needs: example.needs, reviewedNeeds: example.needs.length, reviewedSentences: example.needs.length + Number(!!example.bookingSpan),
-                sentenceVerdicts: example.rejectedCalculation ? 'OX' : 'O'.repeat(example.needs.length) + (example.bookingSpan ? 'S' : ''),
+                sentenceVerdicts: example.rejectedPolicy ? 'XO' : example.rejectedCalculation ? 'OX' : 'O'.repeat(example.needs.length) + (example.bookingSpan ? 'S' : ''),
                 calculationVerdicts: example.rejectedCalculation ? 'X' : 'O'.repeat(calculations.length),
-                problems: example.rejectedCalculation ? [{ sentence: 2, type: 'calculation', note: 'Wrong balance' }] : [], misleadingAsWhole: false };
+                problems: example.rejectedPolicy ? [{ sentence: 1, type: 'contradicted', note: 'Reversed supervision rule' }] : example.rejectedCalculation ? [{ sentence: 2, type: 'calculation', note: 'Wrong balance' }] : [], misleadingAsWhole: false };
           return { status: 200, json: { id: `resp_${stages.length}`, status: 'completed', model: 'gpt-6.1-sol',
             output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
             usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 },

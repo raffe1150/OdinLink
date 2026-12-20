@@ -5773,7 +5773,36 @@ function bindNativeRoutingHistory(sessionId: string, scope: string) {
   }
 }
 
-function semanticRoutingConversation(sessionId: string, pending: any, history: readonly any[], sequence?: number): RoutingConversation {
+function routingAppointmentOwner(sessionId: string, businessConfig: any, platform: string, userId: string): AppointmentStateOwner {
+  return { sessionId, businessId: getAppointmentBusinessScope(businessConfig), platform,
+    userId: normalizePlatformUserId(platform, userId) };
+}
+
+function ownedCancellationContext(owner: AppointmentStateOwner) {
+  return appointmentStateOwnerMatches(appointmentStateOwners[owner.sessionId], owner)
+    ? getCancellationContext(owner.sessionId) : null;
+}
+
+async function deterministicCancellationReply(owner: AppointmentStateOwner, pending: any, text: string): Promise<RouteDecision | null> {
+  const confirm = isCancellationConfirmation(text);
+  if (!confirm && !isCancellationRejection(text)) return null;
+  const active = ownedCancellationContext(owner);
+  if (!active) {
+    const previous = chatSessions[owner.sessionId]?.at(-1);
+    if (!confirm || pending || hasAppointmentConversationState(owner.sessionId) || previous?.role !== 'assistant') return null;
+    const completed = await getRecentCompletedCancellation(owner);
+    if (!completed?.replySent || previous.content !== completed.successReply) return null;
+  }
+  // This only hands the literal message to the engine. A delivered, current
+  // confirmation receipt and fresh ownership/policy checks still own mutation.
+  return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
+    order: ['booking'], reason: active ? 'owned_cancellation_reply' : 'completed_cancellation_reply' };
+}
+
+function semanticRoutingConversation(owner: AppointmentStateOwner, pending: any, history: readonly any[], sequence?: number): RoutingConversation {
+  const { sessionId } = owner;
+  const cancellation = ownedCancellationContext(owner);
+  const cancellationPhase = cancellation && resolveAuthoritativeOperation({ cancellation }).phase;
   const phase = pending ? getBookingPhase(pending) : null;
   const known = pending ? (['service', 'date', 'time', 'name', 'phone'] as const).filter(field =>
     field === 'service' ? !!pending.service : field === 'date' ? !!(pending.selectedDate || pending.dateTime) : field === 'time' ? !!pending.dateTime :
@@ -5786,7 +5815,11 @@ function semanticRoutingConversation(sessionId: string, pending: any, history: r
   const previous = getActiveBusinessInformation(sessionId);
   const clarification = semanticClarification || (previous?.referenceClarification ? previous.question : null);
   return { history: boundedRoutingHistory(Array.isArray(history) ? history : []),
-    booking: phase && !['idle', 'completed'].includes(phase) ? { phase, operation: pending?.operation ? String(pending.operation) : null, knownFields: known,
+    booking: cancellation && cancellationPhase ? {
+      phase: cancellationPhase, operation: 'cancellation', knownFields: [],
+      awaitingConfirmation: cancellationPhase === 'awaiting_cancellation_confirmation' &&
+        cancellation.confirmation?.deliveredAt != null && !cancellation.confirmation.consumed,
+    } : phase && !['idle', 'completed'].includes(phase) ? { phase, operation: pending?.operation ? String(pending.operation) : null, knownFields: known,
       awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null,
     conversationLanguage: getStoredFlowLanguage(sessionId), pendingClarification: clarification ? String(clarification).slice(0, 600) : null };
 }
@@ -6219,8 +6252,11 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
   let pending: any;
   try { pending = await loadPendingBooking(sessionId, channel, config, { throwOnReadFailure: true, readOnly: routing.mode !== 'shadow' }); }
   catch { return { text: routedText, decision: null, legacyBookingFallback: routing.mode !== 'shadow' }; }
-  const phase = pending ? getBookingPhase(pending) : null;
-  const active = phase && !['idle', 'completed'].includes(phase) ? { phase, awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null;
+  const appointmentOwner = routingAppointmentOwner(sessionId, config, channel, event.recipient);
+  if (routing.mode !== 'shadow') {
+    const decision = await deterministicCancellationReply(appointmentOwner, pending, routedText);
+    if (decision) return { text: routedText, decision, sessionId, businessId, config };
+  }
   const spendKey = routingSpendKey({ businessId, channel, account: String(event.account || ''), eventId: String(event.eventId || '') });
   const intake = nativeIntakeScope.getStore();
   const admitted = intake?.admission;
@@ -6271,14 +6307,15 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     admitted.scope.providerAccount === event.account && Number(getBusinessIdFromConfig(config)) === businessId &&
     serviceSelectionOwnerScoped({ businessId, channel, conversationId: admitted.scope.conversationId })
     ? buildServiceInventory(businessId, config?.services, text.trim()) ?? undefined : undefined;
+  const conversation = semanticRoutingConversation(appointmentOwner, pending, history ?? foreground, identity?.sequence);
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
     diagnosticTurnId: admitted?.result.acceptance?.identity.turnId,
     mixedOwnerScope: mixedRequirements ? 'selected' : 'inactive',
     ...(mixedTiming ? { mixedTiming } : {}),
     ...(serviceInventory ? { serviceInventory } : {}),
     message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: indexed ? 'indexed-v1' : true } : {}),
-    context: { activeBooking: active },
-    conversation: semanticRoutingConversation(sessionId, pending, history ?? foreground, admitted?.result.acceptance?.identity.sequence),
+    context: { activeBooking: conversation.booking },
+    conversation,
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   if (routed?.outcome === 'skipped') return null;
@@ -8582,7 +8619,14 @@ function clearRescheduleContext(sessionId: string) {
   delete rescheduleContexts[sessionId];
 }
 
+function appliedSemanticCancellation(text?: string): boolean {
+  const route = semanticRouteScope.getStore();
+  return route?.text === normalizeConversationText(String(text ?? '')) && route.decision?.lane === 'booking' &&
+    route.decision.booking?.intent === 'cancellation' && route.decision.booking.affirmative;
+}
+
 function isCancellationIntent(text?: string): boolean {
+  if (appliedSemanticCancellation(text)) return true;
   const raw = withoutNegatedBookingClauses(String(text || "")).trim().toLowerCase().normalize("NFKC");
   if (!raw) return false;
   // Cancellation vocabulary is a topic, not operation authority. Honor the
@@ -20046,8 +20090,12 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
   const routedText = normalizeConversationText(params.text);
   if (routing.mode === 'off' || !routedText || semanticRouteScope.getStore()?.text === routedText) return executeLiteralTurn(params);
   const pending = pendingBookings[params.sessionId] || null;
-  const phase = pending ? getBookingPhase(pending) : null;
-  const active = phase && !['idle', 'completed'].includes(phase) ? { phase, awaitingConfirmation: phase === 'awaiting_slot_confirmation' } : null;
+  const appointmentOwner = routingAppointmentOwner(params.sessionId, params.businessConfig, params.platformName, params.recipientUserId);
+  if (routing.mode !== 'shadow') {
+    const decision = await deterministicCancellationReply(appointmentOwner, pending, routedText);
+    if (decision) return semanticRouteScope.run({ text: routedText, decision }, () => executeLiteralTurn(params));
+  }
+  const conversation = semanticRoutingConversation(appointmentOwner, pending, params.history);
   // Paid classification needs the authenticated inbound event of this turn (canonical per-message spend identity). Without one (non-native
   // callers) the runtime refuses before any hold and the turn keeps legacy routing.
   const inbound = knowledgeTurnScope.getStore()?.nativeEvent ?? (process.env.NODE_ENV === 'test' ? testInboundEventScope.getStore() : undefined);
@@ -20055,7 +20103,7 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
   const spendKey = inbound ? routingSpendKey({ businessId: businessIdForSpend, channel: params.platformName, account: inbound.account, eventId: inbound.eventId }) : undefined;
   const routed = await routing.route({ businessId: Number(getBusinessIdFromConfig(params.businessConfig)), channel: params.platformName, ...(spendKey ? { spendKey } : {}),
     conversationId: String(params.recipientUserId || ''), turnKey: `${params.customerMessageAt || ''}|${crypto.createHash('sha256').update(routedText).digest('hex')}`,
-    message: routedText, signal: nativeKnowledgeTiming()?.signal, context: { activeBooking: active }, conversation: semanticRoutingConversation(params.sessionId, pending, params.history),
+    message: routedText, signal: nativeKnowledgeTiming()?.signal, context: { activeBooking: conversation.booking }, conversation,
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, params.businessConfig), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   return semanticRouteScope.run({ text: routedText, decision: routed?.applied ?? null,
@@ -20812,7 +20860,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   // An affirmative current-turn booking request may enter the booking flow when the legacy classifier missed it.
   // Existing booking-family intents, authority checks and confirmation requirements still own the operation.
   const semanticBookingIntent = semanticBookingRequest(text);
-  if (directAppointmentLookup && !isRescheduleIntent(text) && !isCancellationIntent(text)) {
+  if (appliedSemanticCancellation(text)) {
+    normalizedRequest = { ...normalizedRequest, intent: "cancellation" };
+  } else if (directAppointmentLookup && !isRescheduleIntent(text) && !isCancellationIntent(text)) {
     normalizedRequest = { ...normalizedRequest, intent: "booking_lookup" };
   } else if ((semanticBookingIntent?.intent === "new_booking" || legacyFreshBookingAuthorized) &&
     ["general_question", "unknown", "clarification"].includes(normalizedRequest.intent)) {
