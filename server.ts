@@ -1988,14 +1988,16 @@ const RESCHEDULE_INSTEAD_OF = /\s+(?:instead of|rather than|i\s*stället för|is
 const RESCHEDULE_FROM = /(?:^|\s)(?:from|från|von|del?|از|من)\s+/iu;
 const RESCHEDULE_TO = /\s+(?:to|till|auf|al|a(?!\s+las?\b)|(?:(?:را|رو)\s+)?به|إلى|الى)\s+/giu;
 
-function rescheduleTargetText(text: string): string {
+function rescheduleTargetText(text: string, requireResolvedDates = false): string {
   const raw = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
   const instead = RESCHEDULE_INSTEAD_OF.exec(raw);
   if (instead) {
     const source = raw.slice(instead.index + instead[0].length);
-    if (inferRequestedTimeFromText(withoutRescheduleCalendarDates(source)) || resolveExplicitBookingDate(source)) {
-      return raw.slice(0, instead.index);
-    }
+    const destination = raw.slice(0, instead.index);
+    const resolvedSourceDate = resolveExplicitBookingDate(source);
+    if (requireResolvedDates
+      ? resolvedSourceDate && resolveExplicitBookingDate(destination)
+      : resolvedSourceDate || inferRequestedTimeFromText(withoutRescheduleCalendarDates(source))) return destination;
   }
 
   for (const separator of raw.matchAll(RESCHEDULE_TO)) {
@@ -2004,7 +2006,7 @@ function rescheduleTargetText(text: string): string {
     // Allow a source without an explicit "from" only when both sides
     // independently identify dates in a reschedule request.
     if (isRescheduleIntent(text) && resolveExplicitBookingDate(source) && resolveExplicitBookingDate(destination)) return destination;
-    if (RESCHEDULE_FROM.test(source) && inferRequestedTimeFromText(withoutRescheduleCalendarDates(source)) &&
+    if (!requireResolvedDates && RESCHEDULE_FROM.test(source) && inferRequestedTimeFromText(withoutRescheduleCalendarDates(source)) &&
       inferRequestedTimeFromText(withoutRescheduleCalendarDates(destination))) return destination;
   }
   return text;
@@ -21217,12 +21219,13 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     }
   }
   const directAppointmentLookup = isExistingAppointmentLookupIntent(text);
-  let normalizedRequest = understandBookingTurn({
+  const bookingUnderstandingInput: Parameters<typeof understandBookingTurn>[0] = {
     businessId: getBusinessIdFromConfig(businessConfig) || "unscoped", channel: platformName,
     conversationKey: sessionId, inputMode, text,
     activeLanguage: normalizationActiveLanguage as any, timezone: String(businessConfig?.timezone || "Europe/Stockholm"),
     ...(params.now === undefined ? {} : { now: params.now })
-  }, structuredUnderstandingShadowOptions);
+  };
+  let normalizedRequest = understandBookingTurn(bookingUnderstandingInput, structuredUnderstandingShadowOptions);
   // An affirmative current-turn booking request may enter the booking flow when the legacy classifier missed it.
   // Existing booking-family intents, authority checks and confirmation requirements still own the operation.
   const semanticBookingIntent = semanticBookingRequest(text);
@@ -21554,6 +21557,26 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       });
     }
   };
+
+  // The generic parser can compare the weekday of one endpoint with the
+  // calendar date of the other. Only scope that check to the destination
+  // after independently resolving both dates through the reschedule parser.
+  if (normalizedRequest.intent === "reschedule" && normalizedRequest.dateConflict) {
+    const target = rescheduleTargetText(text, true);
+    if (target !== text) {
+      const destination = understandBookingTurn({ ...bookingUnderstandingInput, text: target });
+      if (destination.date?.value && !destination.dateConflict) {
+        normalizedRequest = {
+          ...normalizedRequest,
+          date: destination.date,
+          timeConstraint: destination.timeConstraint,
+          dateConflict: undefined,
+          requiresClarification: destination.requiresClarification,
+          clarificationReason: destination.clarificationReason,
+        };
+      }
+    }
+  }
 
   const activeDateClarification = isDateConflictClarificationState(
     pending?.dateConflictClarification,

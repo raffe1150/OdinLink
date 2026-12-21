@@ -430,26 +430,49 @@ for (const [language, request, confirm] of moveExamples) {
 }
 
 const namedTransfers = [
-  ['sv', 'Kan du flytta min tid torsdag 2 juli kl. 17:00 till fredag 3 juli kl. 14:00?'],
-  ['en', 'Can you move my appointment from July 2 at 17:00 to July 3 at 14:00?'],
-  ['de', 'Können Sie meinen Termin am 2. Juli um 17:00 Uhr auf den 3. Juli um 14:00 Uhr verschieben?'],
-  ['es', '¿Puedes pasar mi cita del 2 de julio a las 17:00 al 3 de julio a las 14:00?'],
-  ['fa', 'می‌خوام نوبت پنجشنبه ۲ ژوئیه ساعت ۱۷:۰۰ رو به جمعه ۳ ژوئیه ساعت ۱۴:۰۰ تغییر بدم. امکانش هست؟'],
-  ['ar', 'هل يمكن نقل موعدي من ٢ يوليو الساعة ١٧:٠٠ إلى ٣ يوليو الساعة ١٤:٠٠؟'],
+  ['sv', 'Kan du flytta min tid fredag 3 juli kl. 17:00 till torsdag 2 juli kl. 14:00?'],
+  ['en', 'Can you move my appointment from Friday July 3 at 17:00 to Thursday July 2 at 14:00?'],
+  ['de', 'Können Sie meinen Termin am Freitag 3. Juli um 17:00 Uhr auf Donnerstag den 2. Juli um 14:00 Uhr verschieben?'],
+  ['es', '¿Puedes pasar mi cita del viernes 3 de julio a las 17:00 al jueves 2 de julio a las 14:00?'],
+  ['fa', 'می‌خوام نوبت جمعه ۳ ژوئیه ساعت ۱۷:۰۰ رو به پنجشنبه ۲ ژوئیه ساعت ۱۴:۰۰ تغییر بدم. امکانش هست؟'],
+  ['ar', 'هل يمكن نقل موعدي من الجمعة ٣ يوليو الساعة ١٧:٠٠ إلى الخميس ٢ يوليو الساعة ١٤:٠٠؟'],
 ] as const;
 
 for (const [language, text] of namedTransfers) for (const channel of incidentChannels) {
   test(`native ${channel}/${language}: a move between named dates selects only the destination clock`, async t => {
     const row = examples.find(example => example.language === language)!;
-    const f = fixture(t, row, 'lookup', { text, intent: 'reschedule', followUpIntent: 'reschedule' }, channel);
+    const f = fixture(t, row, 'lookup', { text, intent: 'reschedule', followUpIntent: 'reschedule', originalDay: '2026-07-03' }, channel);
     await f.turn(text);
     assert.deepEqual(f.actions, []);
     assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
     await f.turn(row.yes);
-    assert.deepEqual(f.moved(), { calendarStart: '2026-07-03T12:00:00.000Z', databaseStart: '2026-07-03T12:00:00.000Z' });
+    assert.deepEqual(f.moved(), { calendarStart: '2026-07-02T12:00:00.000Z', databaseStart: '2026-07-02T12:00:00.000Z' });
     assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
   });
 }
+
+test('native Persian Telegram: the earlier destination is distinct from the original weekday', async t => {
+  const text = 'می‌خوام نوبت چهارشنبه ۲۳ دسامبر ساعت ۱۴:۰۰ رو به سه‌شنبه ۲۲ دسامبر ساعت ۱۵:۳۰ تغییر بدم. امکانش هست؟';
+  const row = examples.find(example => example.language === 'fa')!;
+  const f = fixture(t, row, 'lookup', { text, intent: 'reschedule', followUpIntent: 'reschedule',
+    now: '2026-12-21T15:25:00Z', originalStart: '2026-12-23T13:00:00.000Z' });
+  await f.turn(text);
+  assert.deepEqual(f.actions, []);
+  assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+  assert.match(normalizeConversationText(f.replies.at(-1) || ''), /22 دسامبر.*15:30/u);
+  await f.turn(row.yes);
+  assert.deepEqual(f.moved(), { calendarStart: '2026-12-22T14:30:00.000Z', databaseStart: '2026-12-22T14:30:00.000Z' });
+});
+
+test('native Telegram: a weekday that conflicts with the destination date still needs clarification', async t => {
+  const text = 'Can you move my appointment from Friday July 3 at 17:00 to Wednesday July 2 at 14:00?';
+  const row = examples.find(example => example.language === 'en')!;
+  const f = fixture(t, row, 'lookup', { text, intent: 'reschedule', originalDay: '2026-07-03' });
+  await f.turn(text);
+  assert.match(f.replies.at(-1) || '', /Do you mean/u);
+  assert.ok(boundary.pendingStateSnapshot(f.sessionId)?.dateConflictClarification);
+  assert.deepEqual(f.actions, []);
+});
 
 test('native Persian Telegram: the December day number cannot become the requested hour', async t => {
   const text = 'می‌خوام نوبت سه‌شنبه ۲۲ دسامبر ساعت ۱۵:۳۰ رو به چهارشنبه ۲۳ دسامبر ساعت ۱۴:۰۰ تغییر بدم. امکانش هست؟';
