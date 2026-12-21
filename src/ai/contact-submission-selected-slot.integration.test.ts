@@ -726,46 +726,58 @@ test('native Telegram: Persian possessive phone label supplies both contact fiel
   assert.equal(f.recorded.length, 1);
 });
 
-test('native Telegram: calendar vacancy cannot bypass a settled appointment record', async t => {
-  const f = fixture(t, 'telegram', false, undefined, undefined, true);
-  await reachNativeContact(f);
-  const details = 'My name is Mira Holt and my phone number is 0700000095.';
-  await f.nativeTurn(details);
-  assert.equal(f.created.length, 1);
-  f.events.clear();
-  boundary.ageRecentCompletedBooking(f.sessionId, 60 * 60 * 1000);
-  await reachNativeContact(f, 1);
-  await f.nativeTurn(details);
-  assert.equal(f.created.length, 1);
-  assert.equal(f.recorded.length, 1);
-  assert.equal(f.recorded[0].status, 'booked');
-});
+for (const movedWithoutSettlement of [false, true]) {
+  test(`native Telegram: an empty calendar cannot bypass a ${movedWithoutSettlement ? 'move without settlement' : 'settled appointment'}`, async t => {
+    const f = fixture(t, 'telegram', false, undefined, undefined, true);
+    await reachNativeContact(f);
+    const details = 'My name is Mira Holt and my phone number is 0700000095.';
+    await f.nativeTurn(details);
+    assert.equal(f.created.length, 1);
+    f.events.clear();
+    if (movedWithoutSettlement) {
+      f.recorded[0].start_time = '2026-10-01T13:15:00.000Z';
+      f.recorded[0].end_time = '2026-10-01T13:45:00.000Z';
+    }
+    boundary.ageRecentCompletedBooking(f.sessionId, 60 * 60 * 1000);
+    await reachNativeContact(f, 1);
+    await f.nativeTurn(details);
+    assert.equal(f.created.length, 1);
+    assert.equal(f.recorded.length, 1);
+    assert.equal(f.recorded[0].status, 'booked');
+  });
+}
 
-test('native Telegram: a fresh authorization can book a previously cancelled slot once', async t => {
-  const f = fixture(t, 'telegram', false, undefined, undefined, true);
-  await reachNativeContact(f);
-  await f.nativeTurn('My name is Mira Holt and my phone number is 0700000095.');
-  assert.equal(f.created.length, 1);
-  // Retain the completed booking claim and its receipt after cancellation.
-  f.events.clear();
-  f.recorded[0].status = 'cancelled';
-  boundary.ageRecentCompletedBooking(f.sessionId, 60 * 60 * 1000);
-  await reachNativeContact(f, 1);
-  const details = 'My name is Mira Holt and my phone number is 0700000095.';
-  const repliesBefore = f.nativeReplies.length;
-  const tracesBefore = f.traces.length;
-  await f.nativeTurn(details);
-  assert.equal(f.created.length, 2, JSON.stringify({
-    replies: f.nativeReplies.slice(repliesBefore),
-    traces: f.traces.slice(tracesBefore).filter(({ label }) => /FinalBookingValidation|Idempotency|BookingOperation|BookingState|Contact|Outbound/iu.test(String(label))),
-  }));
-  assert.equal(f.recorded.length, 2);
-  assert.equal(f.events.size, 1);
-  assert.equal(f.created[0].dateTime, f.created[1].dateTime);
-  const confirmation = /Everything is set.*14:15/su;
-  assert.match(f.nativeReplies.slice(repliesBefore).join(' '), confirmation);
-  await f.nativeTurn(details);
-  assert.equal(f.created.length, 2);
-  assert.equal(f.recorded.length, 2);
-  assert.equal(f.nativeReplies.slice(repliesBefore).filter(reply => confirmation.test(reply)).length, 1);
-});
+for (const movedBeforeCancellation of [false, true]) {
+  test(`native Telegram: a fresh authorization can reuse a cancelled ${movedBeforeCancellation ? 'appointment’s original' : 'appointment'} slot once`, async t => {
+    const f = fixture(t, 'telegram', false, undefined, undefined, true);
+    await reachNativeContact(f);
+    await f.nativeTurn('My name is Mira Holt and my phone number is 0700000095.');
+    assert.equal(f.created.length, 1);
+    // Retain the completed booking claim and its receipt after cancellation.
+    f.events.clear();
+    f.recorded[0].status = 'cancelled';
+    if (movedBeforeCancellation) {
+      f.recorded[0].start_time = '2026-10-01T13:15:00.000Z';
+      f.recorded[0].end_time = '2026-10-01T13:45:00.000Z';
+    }
+    boundary.ageRecentCompletedBooking(f.sessionId, 60 * 60 * 1000);
+    await reachNativeContact(f, 1);
+    const details = 'My name is Mira Holt and my phone number is 0700000095.';
+    const repliesBefore = f.nativeReplies.length;
+    const tracesBefore = f.traces.length;
+    await f.nativeTurn(details);
+    assert.equal(f.created.length, 2, JSON.stringify({
+      replies: f.nativeReplies.slice(repliesBefore),
+      traces: f.traces.slice(tracesBefore).filter(({ label }) => /FinalBookingValidation|Idempotency|BookingOperation|BookingState|Contact|Outbound/iu.test(String(label))),
+    }));
+    assert.equal(f.recorded.length, 2);
+    assert.equal(f.events.size, 1);
+    assert.equal(f.created[0].dateTime, f.created[1].dateTime);
+    const confirmation = /Everything is set.*14:15/su;
+    assert.match(f.nativeReplies.slice(repliesBefore).join(' '), confirmation);
+    await f.nativeTurn(details);
+    assert.equal(f.created.length, 2);
+    assert.equal(f.recorded.length, 2);
+    assert.equal(f.nativeReplies.slice(repliesBefore).filter(reply => confirmation.test(reply)).length, 1);
+  });
+}

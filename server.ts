@@ -18263,7 +18263,13 @@ function exactRescheduleOperationId(userId: string, appointmentId: string, event
   return [userId, appointmentId, eventId, start, end].join("|");
 }
 
-async function settledSlotHasCancelledAppointment(
+function scopedSlotBookingReceipts(businessId: string, channel: string, customerId: string) {
+  return supabase!.from("booking_result_outbox")
+    .select("booking_id,business_id,channel,customer_id,status,provider_booking_id")
+    .eq("business_id", Number(businessId)).eq("channel", channel).eq("customer_id", customerId);
+}
+
+async function settledSlotHasVacatedAppointment(
   reservation: Pick<SlotReservationHandle, "businessId" | "startTime" | "endTime" | "operationId" | "customerKey">,
 ): Promise<boolean> {
   const local = process.env.NODE_ENV === "test";
@@ -18275,63 +18281,84 @@ async function settledSlotHasCancelledAppointment(
   if (separator <= 0 || separator === customerKey.length - 1) return false;
   const channel = customerKey.slice(0, separator);
   const customerId = customerKey.slice(separator + 1);
-  const scopedReceipts = () => supabase!.from("booking_result_outbox")
-    .select("booking_id,business_id,channel,customer_id,status,provider_booking_id")
-    .eq("business_id", Number(businessId)).eq("channel", channel).eq("customer_id", customerId);
-  const cancelledAppointments = () => supabase!.from("appointments")
-    .select("id,business_id,platform,user_id,start_time,end_time,status")
-    .eq("business_id", Number(businessId)).eq("platform", channel).eq("user_id", customerId)
-    .eq("start_time", start).eq("end_time", end).eq("status", "cancelled");
+  const ownsReceipt = (row: Pick<BookingResultOutboxRecord, "business_id" | "channel" | "customer_id">) =>
+    String(row.business_id) === businessId && row.channel === channel && row.customer_id === customerId;
   let receipt = local ? testBookingResultOutbox.get(operationId) :
-    (await scopedReceipts().eq("operation_id", operationId).maybeSingle()).data;
+    (await scopedSlotBookingReceipts(businessId, channel, customerId).eq("operation_id", operationId).maybeSingle()).data;
   if (!receipt) {
-    // Older reschedules settled their target without creating a booking receipt.
-    // Bind that reservation to the moved appointment via its original provider
-    // event and the exact operation key before trusting the cancelled row.
-    const candidates = local ? [...testBookingResultOutbox.values()] : await (async () => {
-      const { data: cancelled } = await cancelledAppointments();
-      if (!cancelled?.length) return [];
-      const { data: receipts } = await scopedReceipts().in("booking_id", cancelled.map(row => String(row.id)));
-      return receipts || [];
-    })();
+    // Older reschedules have no receipt of their own. Bind the reservation
+    // to the original booking receipt using the exact event, owner and slot.
+    const candidates = local ? [...testBookingResultOutbox.values()] :
+      (await scopedSlotBookingReceipts(businessId, channel, customerId).in("status", ["delivered", "cancelled"])).data || [];
     receipt = candidates.find(row => {
-      if (String(row.business_id) !== businessId || row.channel !== channel || row.customer_id !== customerId) return false;
+      if (!ownsReceipt(row)) return false;
       const move = exactRescheduleOperationId(customerId, String(row.booking_id), row.provider_booking_id, start, end);
       return crypto.createHash("sha256").update(move).digest("hex") === operationId;
     });
   }
-  if (!receipt || !["delivered", "cancelled"].includes(receipt.status) ||
-    String(receipt.business_id) !== businessId || receipt.channel !== channel || receipt.customer_id !== customerId) return false;
+  if (!receipt || !["delivered", "cancelled"].includes(receipt.status) || !ownsReceipt(receipt)) return false;
 
   const appointment = local ? await priority1hTestDependencies?.readSlotReservationAppointment?.(String(receipt.booking_id)) :
-    (await cancelledAppointments().eq("id", receipt.booking_id).maybeSingle()).data;
-  return Boolean(appointment && String(appointment.id) === String(receipt.booking_id) &&
-    String(appointment.business_id) === businessId && appointment.status === "cancelled" &&
-    appointment.platform === channel && String(appointment.user_id) === customerId &&
-    Date.parse(appointment.start_time) === Date.parse(start) && Date.parse(appointment.end_time) === Date.parse(end));
+    (await supabase!.from("appointments").select("id,business_id,platform,user_id,start_time,end_time,status")
+      .eq("id", receipt.booking_id).eq("business_id", Number(businessId)).eq("platform", channel)
+      .eq("user_id", customerId).maybeSingle()).data;
+  if (!appointment || String(appointment.id) !== String(receipt.booking_id) ||
+    String(appointment.business_id) !== businessId || appointment.platform !== channel ||
+    String(appointment.user_id) !== customerId) return false;
+  if (appointment.status === "cancelled") return true;
+
+  const currentStart = Date.parse(appointment.start_time);
+  const currentEnd = Date.parse(appointment.end_time);
+  if (!Number.isFinite(currentStart) || !Number.isFinite(currentEnd) || currentStart >= currentEnd ||
+    !(currentEnd <= Date.parse(start) || currentStart >= Date.parse(end))) return false;
+  const move = exactRescheduleOperationId(customerId, String(receipt.booking_id), receipt.provider_booking_id,
+    new Date(currentStart).toISOString(), new Date(currentEnd).toISOString());
+  const key = crypto.createHash("sha256").update(`reschedule_operation_claim|${businessId}|${channel}|${move}`).digest("hex");
+  // An appointment row can already show the destination while a move is
+  // still being verified and could roll back to this slot.
+  const claim = local ? atomicClaims.get(key) :
+    parseAtomicClaimState((await supabase!.from("appointments_leads").select("ai_summary")
+      .eq("business_id", businessId).eq("platform", `idempotency:${channel}`)
+      .eq("user_id", `resop_${key.slice(0, 48)}`).maybeSingle()).data?.ai_summary);
+  return claim?.type === "reschedule_operation_claim" && claim.status === "completed";
 }
 
-async function releaseCancelledRescheduleSlot(subject: CancellationSubject, calendarIdentity: string): Promise<void> {
+async function releaseVacatedSlot(
+  subject: Pick<CancellationSubject, "businessId" | "platform" | "userId" | "appointmentId" | "eventId" | "start" | "end">,
+  calendarIdentity: string,
+): Promise<void> {
+  const local = process.env.NODE_ENV === "test";
+  if (!local && !supabase) return;
   const { businessId, platform, userId, appointmentId, eventId, start, end } = subject;
+  if (!Number.isFinite(Date.parse(start)) || !Number.isFinite(Date.parse(end)) || Date.parse(start) >= Date.parse(end)) return;
   const startTime = new Date(start).toISOString();
   const endTime = new Date(end).toISOString();
-  const operationId = crypto.createHash("sha256")
+  const moveId = crypto.createHash("sha256")
     .update(exactRescheduleOperationId(userId, appointmentId, eventId, startTime, endTime)).digest("hex");
   const customerKey = `${platform}:${userId}`;
-  if (process.env.NODE_ENV === "test") {
-    const key = slotReservationMemoryKey({ businessId, calendarIdentity, startTime, endTime });
-    const row = testSlotReservations.get(key);
-    if (row?.status === "settled" && row.operationId === operationId && row.customerKey === customerKey) {
-      testSlotReservations.set(key, { ...row, status: "released", expiresAt: new Date().toISOString() });
+  const key = slotReservationMemoryKey({ businessId, calendarIdentity, startTime, endTime });
+  const exactSlot = () => supabase!.from("booking_slot_reservations");
+  const scope = (query: any) => query.eq("business_id", Number(businessId)).eq("calendar_identity", calendarIdentity)
+    .eq("start_time", startTime).eq("end_time", endTime).eq("status", "settled").eq("customer_key", customerKey);
+  const row = local ? testSlotReservations.get(key) :
+    (await scope(exactSlot().select("operation_id")).maybeSingle()).data;
+  const operationId = local ? row?.operationId : row?.operation_id;
+  if (!operationId || (local && (row.status !== "settled" || row.customerKey !== customerKey))) return;
+  if (operationId !== moveId) {
+    const receipt = local ? testBookingResultOutbox.get(operationId) :
+      (await scopedSlotBookingReceipts(businessId, platform, userId).eq("operation_id", operationId).maybeSingle()).data;
+    if (!receipt || String(receipt.business_id) !== businessId || receipt.channel !== platform ||
+      receipt.customer_id !== userId || String(receipt.booking_id) !== appointmentId || receipt.provider_booking_id !== eventId) return;
+  }
+  const now = new Date().toISOString();
+  if (local) {
+    if (testSlotReservations.get(key) === row) {
+      testSlotReservations.set(key, { ...row, status: "released", expiresAt: now });
     }
-  } else if (supabase) {
-    const now = new Date().toISOString();
-    const { error } = await supabase.from("booking_slot_reservations")
-      .update({ status: "released", expires_at: now, updated_at: now })
-      .eq("business_id", Number(businessId)).eq("calendar_identity", calendarIdentity)
-      .eq("start_time", startTime).eq("end_time", endTime).eq("status", "settled")
-      .eq("operation_id", operationId).eq("customer_key", customerKey);
-    if (error) console.error("[SlotReservation] cancelled move release failed.", { code: String(error.code || "storage_error") });
+  } else {
+    const { error } = await scope(exactSlot().update({ status: "released", expires_at: now, updated_at: now }))
+      .eq("operation_id", operationId);
+    if (error) console.error("[SlotReservation] vacated slot release failed.", { code: String(error.code || "storage_error") });
   }
 }
 
@@ -18354,7 +18381,7 @@ async function claimDurableSlotReservation(params: {
     const key = slotReservationMemoryKey(params);
     const existing = testSlotReservations.get(key);
     if (existing?.status === "settled" &&
-      (existing.operationId === params.operationId || !await settledSlotHasCancelledAppointment(existing) ||
+      (existing.operationId === params.operationId || !await settledSlotHasVacatedAppointment(existing) ||
         testSlotReservations.get(key) !== existing)) return fallback;
     if (existing?.status === "reserved" && existing.operationId !== params.operationId &&
       Date.parse(String(existing.expiresAt || "")) > Date.now()) return fallback;
@@ -18384,7 +18411,7 @@ async function claimDurableSlotReservation(params: {
       .eq("business_id", Number(params.businessId)).eq("calendar_identity", params.calendarIdentity)
       .eq("start_time", start).eq("end_time", end).eq("status", "settled").maybeSingle();
     if (readError || !settled || settled.operation_id === params.operationId ||
-      !await settledSlotHasCancelledAppointment({ ...params, operationId: settled.operation_id, customerKey: settled.customer_key })) {
+      !await settledSlotHasVacatedAppointment({ ...params, operationId: settled.operation_id, customerKey: settled.customer_key })) {
       return fallback;
     }
     // A competing claimant must still see the same settled operation. The
@@ -23041,8 +23068,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       console.error("[CancellationNotify] crashed:", notifyError);
     }
 
-    await releaseCancelledRescheduleSlot(journal.subject, getCalendarReservationIdentity(adapter, businessConfig))
-      .catch(() => console.error("[SlotReservation] cancelled move release unavailable."));
+    await releaseVacatedSlot(journal.subject, getCalendarReservationIdentity(adapter, businessConfig))
+      .catch(() => console.error("[SlotReservation] cancelled slot release unavailable."));
 
     if (completedCancellation.replySent) {
       try {
@@ -23712,6 +23739,19 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       // Provider truth now contains the moved event, so future strict reads still
       // block the interval. Keep the completed operation authoritative and retry
       // settlement through normal reconciliation rather than rolling back success.
+    }
+
+    if (Date.parse(oldStartIso) !== candidateStartMs) {
+      await releaseVacatedSlot({
+        businessId: currentAppointmentStateOwner.businessId,
+        platform: currentAppointmentStateOwner.platform,
+        userId: currentAppointmentStateOwner.userId,
+        appointmentId: context.originalAppointmentId,
+        eventId: currentEventId,
+        start: oldStartIso,
+        end: oldEndIso,
+      }, rescheduleSlotReservation.calendarIdentity)
+        .catch(() => console.error("[SlotReservation] rescheduled source release unavailable."));
     }
 
     const authoritativeNewStart = new Date(updatedRow.start_time).toISOString();

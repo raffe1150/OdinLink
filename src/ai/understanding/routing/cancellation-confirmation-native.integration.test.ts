@@ -503,11 +503,29 @@ for (const [language, booking, contact] of localizedBookings) {
     await f.turn(contact);
     assert.deepEqual(f.actions, ['create_calendar', 'create_database'], f.replies.at(-1));
     assert.deepEqual(f.moved(), { calendarStart: '2026-07-02T12:15:00.000Z', databaseStart: '2026-07-02T12:15:00.000Z' });
+    const original = boundary.slotReservationState({
+      businessId: '77', calendarIdentity: createHash('sha256').update(`custom|${calendarId}`).digest('hex'),
+      startTime: '2026-07-02T12:15:00.000Z', endTime: '2026-07-02T12:55:00.000Z',
+      claimed: true, operationId: '', customerKey: `telegram:${recipient}`,
+    });
+    assert.equal(original?.status, 'settled');
     await f.turn(move);
     assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
     await f.turn(confirmMove);
     assert.match(f.replies.at(-1) || '', movedReply);
     assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
+    if (language === 'en') {
+      // Simulate an older process leaving the original interval settled.
+      const legacy = await boundary.claimSlotReservation(original!);
+      if (legacy.claimed) assert.ok(await boundary.settleSlotReservation(legacy));
+      const first = { ...original!, operationId: 'fresh-claim-at-original-slot' };
+      const second = { ...original!, operationId: 'competing-claim-at-original-slot' };
+      const claims = await Promise.all([boundary.claimSlotReservation(first), boundary.claimSlotReservation(second)]);
+      assert.equal(claims.filter(claim => claim.claimed).length, 1, 'a verified move frees the original interval for one claimant');
+      assert.ok(await boundary.releaseSlotReservation(claims.find(claim => claim.claimed)!));
+    } else {
+      assert.equal(boundary.slotReservationState(original!)?.status, 'released');
+    }
     await f.turn(cancel);
     assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason', f.replies.at(-1));
     await f.turn(row.reason);
