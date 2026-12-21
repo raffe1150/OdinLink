@@ -39,7 +39,7 @@ const nonActions = [
 ] as const;
 
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string },
+  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string; originalDay?: string },
   channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database',
   lifecycle?: { booking: string; move: string; cancel: string }) {
   boundary.reset();
@@ -48,7 +48,7 @@ function fixture(t: TestContext, row: typeof examples[number],
   const config = Object.assign(incidentConfig, {
     language: row.language, googleCalendarId: calendarId, allowCancellation: true, cancellationDeadlineMinutes: 45,
     cancellationFeeEnabled: false, cancellationFeeAmount: 0, cancellationFeeCurrency: 'SEK',
-    workingHours: { ...incidentConfig.workingHours, thursday: [{ start: '09:00', end: '20:00' }] },
+    workingHours: { ...incidentConfig.workingHours, thursday: [{ start: '09:00', end: '20:00' }], friday: [{ start: '09:00', end: '20:00' }] },
   });
   if (lifecycle) Object.assign(config, {
     services: [{ id: 'frames', name: 'Frame fitting', durationMinutes: 40 }], defaultBookingService: 'Frame fitting',
@@ -64,7 +64,7 @@ function fixture(t: TestContext, row: typeof examples[number],
   const appointment = {
     id: 'owned-row', calendarEventId: 'owned-event', source: 'appointments_table', customerName: 'Synthetic Name',
     phone: '0700000031', platform: channel, userId: recipient, businessId: '77',
-    service: 'Frame fitting', start: '2026-07-02T15:00:00.000Z', end: '2026-07-02T15:40:00.000Z', status: 'booked',
+    service: 'Frame fitting', start: `${initialRequest?.originalDay || '2026-07-02'}T15:00:00.000Z`, end: `${initialRequest?.originalDay || '2026-07-02'}T15:40:00.000Z`, status: 'booked',
   };
   const event = { id: appointment.calendarEventId, etag: '"exact-version"', status: 'confirmed',
     start: { dateTime: appointment.start }, end: { dateTime: appointment.end },
@@ -392,6 +392,57 @@ for (const [language, request, confirm, success] of moveExamples) {
     await f.turn(confirm);
     await f.turn(row.yes);
     assert.equal(f.replies.length, replies);
+    assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
+  });
+}
+
+for (const [language, request, confirm] of moveExamples) {
+  for (const change of ['none', 'clock only', 'date only', 'date and clock', 'time'] as const) {
+    const channels = language === 'en' && change === 'none' ? incidentChannels : ['telegram'] as const;
+    for (const channel of channels) {
+      test(`native ${channel}/${language}: a cross-date reschedule handles a ${change} confirmation edit`, async t => {
+        const row = examples.find(example => example.language === language)!;
+        const f = fixture(t, row, 'lookup', { text: request, intent: 'reschedule', followUpIntent: 'reschedule',
+          originalDay: '2026-07-03' }, channel);
+        await f.turn(request);
+        assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+        const confirmation = {
+          none: confirm,
+          'clock only': '18:15',
+          'date only': '2026-07-03',
+          'date and clock': confirm.replace(/\.$/u, '') + ' 2026-07-03.',
+          time: confirm.replace(/18:15|۱۸:۱۵/u, '18:30'),
+        }[change];
+        await f.turn(confirmation);
+        if (change !== 'none') {
+          assert.deepEqual(f.actions, []);
+          assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+          await f.turn(row.yes);
+        }
+        const expected = change.startsWith('date') ? '2026-07-03T16:15:00.000Z' :
+          change === 'time' ? '2026-07-02T16:30:00.000Z' : movedStart;
+        assert.deepEqual(f.moved(), { calendarStart: expected, databaseStart: expected });
+        assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
+      });
+    }
+  }
+}
+
+for (const [language, , confirm] of moveExamples) {
+  test(`native Telegram/${language}: standalone confirmation text cannot borrow the appointment date`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'lookup', { text: confirm, intent: 'reschedule', followUpIntent: 'reschedule',
+      originalDay: '2026-07-03' });
+    await f.turn(confirm);
+    assert.deepEqual(f.actions, []);
+    assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_target', f.replies.at(-1));
+    await f.turn(row.yes);
+    assert.deepEqual(f.actions, []);
+    await f.turn('2026-07-02');
+    assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+    assert.deepEqual(f.actions, []);
+    await f.turn(row.yes);
+    assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
     assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
   });
 }

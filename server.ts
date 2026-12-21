@@ -9404,9 +9404,10 @@ function confirmsRescheduleTarget(text: string, context: RescheduleContext): boo
 
 function isRescheduleAffirmativeForTime(text: string, selected: string): boolean {
   if (/[?؟]/u.test(text)) return false;
-  if (isRescheduleConfirmation(text)) return true;
   const time = affirmativeRescheduleClock(text);
-  return Boolean(time && time === getStockholmTimeFromIso(selected));
+  if (time ? time !== getStockholmTimeFromIso(selected) : !isRescheduleConfirmation(text)) return false;
+  const destinationDate = resolveExplicitBookingDate(rescheduleTargetText(text));
+  return !destinationDate || destinationDate === stockholmDateString(new Date(ensureStockholmOffset(selected)));
 }
 
 function affirmativeRescheduleClock(text: string): string | null {
@@ -17005,29 +17006,31 @@ function fallbackSlotNoLongerAvailable(
     : `The ${time} slot was just taken, and I can’t find another available time that day right now.`;
 }
 
-function resolveRescheduleDate(text: string, appointment?: any): string | null {
-  text = rescheduleTargetText(text);
-  const explicit = resolveExplicitBookingDate(text);
+function pendingRescheduleDate(context: RescheduleContext): string | null {
+  return context.selectedNewStartTime
+    ? stockholmDateString(new Date(ensureStockholmOffset(context.selectedNewStartTime)))
+    : context.requestedDate || null;
+}
+
+function resolveRescheduleDate(text: string, appointment?: any, pendingDate?: string | null): string | null {
+  const target = rescheduleTargetText(text);
+  const explicit = resolveExplicitBookingDate(target);
   if (explicit) return explicit;
 
-  const raw = String(text || "").trim().toLowerCase();
+  const raw = target.trim().toLowerCase();
   const appointmentStart = String(appointment?.start || "").trim();
   const appointmentDate = appointmentStart
     ? stockholmDateString(new Date(ensureStockholmOffset(appointmentStart)))
     : null;
 
-  // "same day", "samma dag", and equivalent phrases refer to the current appointment date.
-  if (
-    appointmentDate &&
-    /\b(samma dag|samma datum|den dagen|same day|same date|hamon rooz|hamoon rooz|همان روز|همون روز)\b/i.test(raw)
-  ) {
+  if (appointmentDate && /\b(samma dag|samma datum|den dagen|same day|same date|hamon rooz|hamoon rooz|همان روز|همون روز)\b/i.test(raw)) {
     return appointmentDate;
   }
 
-  // During an active reschedule flow, a reply containing only a new clock time means
-  // keep the appointment date and change only the time. This prevents endless loops
-  // after messages such as "imorgon kl 18:30" followed by "18:30" or "samma dag 18:30".
-  if (appointmentDate && inferRequestedTimeFromText(raw)) return appointmentDate;
+  // Consent refers to an offered target. Without that date, a clock in an
+  // affirmative reply cannot authorize even preparing a different date.
+  if (affirmativeRescheduleClock(text)) return pendingDate || null;
+  if (inferRequestedTimeFromText(raw)) return pendingDate || appointmentDate;
 
   return null;
 }
@@ -24020,6 +24023,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       }
 
       const latestExplicitDate = resolveExplicitBookingDate(rescheduleTargetText(text));
+      const pendingDestinationDate = pendingRescheduleDate(priorityReschedule);
       const selectedOfferedIso = selectRescheduleOfferedSlot(
         rescheduleTargetText(text),
         priorityReschedule.offeredSlots || []
@@ -24074,12 +24078,12 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         timeFollowUp.explicitTime !== selectedTime
       );
 
-      if (timeFollowUp.boundary || replacesSelectedTime || rejectsSelectedTime) {
-        const requestedDate = latestExplicitDate ||
-          priorityReschedule.requestedDate ||
-          (priorityReschedule.selectedNewStartTime
-            ? stockholmDateString(new Date(ensureStockholmOffset(priorityReschedule.selectedNewStartTime)))
-            : null);
+      const replacesSelectedDate = Boolean(latestExplicitDate && latestExplicitDate !== pendingDestinationDate);
+
+      if (timeFollowUp.boundary || replacesSelectedTime || replacesSelectedDate || rejectsSelectedTime) {
+        const requestedDate = latestExplicitDate || pendingDestinationDate;
+        const requestedTime = timeFollowUp.explicitTime ||
+          (replacesSelectedDate && !rejectsSelectedTime ? selectedTime || priorityReschedule.requestedTime : null);
         const retainedOffers = (priorityReschedule.offeredSlots || []).filter((slot) => {
           const slotTime = getStockholmTimeFromIso(parseSlotIso(slot) || "");
           return !slotTime || !timeFollowUp.rejectedTimes.includes(slotTime);
@@ -24097,12 +24101,12 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           null,
           {
             ...priorityReschedule,
-            requestedTime: undefined,
+            requestedTime: !requestedDate && !rejectsSelectedTime ? requestedTime || undefined : undefined,
             timeBoundary: timeFollowUp.boundary || undefined,
             selectedNewStartTime: undefined,
             selectedEndTime: undefined,
-            offeredSlots: timeFollowUp.boundary ? [] : retainedOffers,
-            ownedOfferedSlots: timeFollowUp.boundary ? [] : retainedOwnedOffers,
+            offeredSlots: timeFollowUp.boundary || replacesSelectedDate ? [] : retainedOffers,
+            ownedOfferedSlots: timeFollowUp.boundary || replacesSelectedDate ? [] : retainedOwnedOffers,
             lastOfferedTime: undefined,
             lastOperation: "awaiting_target"
           }
@@ -24126,11 +24130,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
             priorityReschedule.requestedDaypart
           );
         }
-        if (requestedDate && timeFollowUp.explicitTime) {
+        if (requestedDate && requestedTime) {
           return prepareRescheduleTarget(
             priorityReschedule.appointment,
             requestedDate,
-            timeFollowUp.explicitTime,
+            requestedTime,
             lockedLanguage,
             {
               ...getDaypartSlotOptions(priorityReschedule.requestedDaypart),
@@ -24138,6 +24142,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
             },
             priorityReschedule.requestedDaypart
           );
+        }
+
+        if (!requestedDate && requestedTime) {
+          await replyAndRecord(formatAskRescheduleDayForTime(lockedLanguage, requestedTime));
+          return true;
         }
 
         await replyAndRecord(
@@ -24903,23 +24912,17 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         return true;
       }
 
-      if (isRescheduleConfirmation(text)) {
-        if (
-          activeReschedule.selectedNewStartTime &&
-          (
-            activeReschedule.lastOperation === "awaiting_confirmation" ||
-            activeReschedule.lastOperation === "update_failed" ||
-            activeReschedule.lastOperation === "verification_failed"
-          )
-        ) {
-          return executeConfirmedReschedule(activeReschedule);
-        }
+      if (confirmsRescheduleTarget(text, activeReschedule)) {
+        return executeConfirmedReschedule(activeReschedule);
+      }
+      if (isRescheduleConfirmation(text) && !resolveExplicitBookingDate(rescheduleTargetText(text))) {
         await replyAndRecord(formatChooseRescheduleTime(lockedLanguage));
         return true;
       }
 
+      const pendingDestinationDate = pendingRescheduleDate(activeReschedule);
       if (isLaterRescheduleRequest(text)) {
-        const requestedDate = activeReschedule.requestedDate ||
+        const requestedDate = pendingDestinationDate ||
           resolveRescheduleDate(text, activeReschedule.appointment);
         if (!requestedDate) {
           await replyAndRecord(lockedLanguage === "fa"
@@ -24947,8 +24950,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         );
       }
 
-      const explicitDate = resolveExplicitBookingDate(text);
-      const resolvedDate = resolveRescheduleDate(text, activeReschedule.appointment);
+      const resolvedDate = resolveRescheduleDate(text, activeReschedule.appointment, pendingDestinationDate);
       const timeFollowUp = parseRescheduleTimeFollowUp(text);
       const activeTimeBoundary =
         timeFollowUp.boundary ||
@@ -24963,19 +24965,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           ? null
           : timeFollowUp.explicitTime;
       const parsedDaypart = inferRequestedDaypart(text);
-      const hasSameDayExpression = /\b(samma dag|samma datum|den dagen|same day|same date|hamon rooz|hamoon rooz|همان روز|همون روز)\b/i.test(text);
-      const hasDateExpression = Boolean(explicitDate || hasSameDayExpression);
-      const requestedDate = hasDateExpression
-        ? resolvedDate
-        : parsedTime && activeReschedule.requestedDate
-          ? activeReschedule.requestedDate
-          : resolvedDate || activeReschedule.requestedDate || null;
+      const requestedDate = resolvedDate || pendingDestinationDate;
       const requestedTime = parsedDaypart ||
         (activeTimeBoundary && activeTimeBoundary.kind !== "approximate")
         ? null
-        : parsedTime || (
-            hasDateExpression ? activeReschedule.requestedTime || null : activeReschedule.requestedTime || null
-          );
+        : parsedTime || activeReschedule.requestedTime || null;
       const requestedDaypart = parsedDaypart || activeReschedule.requestedDaypart || null;
       const slotOptions: SlotSearchOptions = {
         ...getDaypartSlotOptions(requestedDaypart),
@@ -40208,6 +40202,7 @@ export const priority1hUnifiedEngineTestBoundary = {
     for (const key of Object.keys(appointmentStateOwners)) delete appointmentStateOwners[key];
     for (const key of Object.keys(availabilitySearchContexts)) delete availabilitySearchContexts[key];
     for (const key of Object.keys(recentlyCompletedBookings)) delete recentlyCompletedBookings[key];
+    for (const key of Object.keys(recentlyCompletedReschedules)) delete recentlyCompletedReschedules[key];
     documentEvidenceRegistry.clear();
     cancellationPolicyEpochs.clear();
     websiteHistoryTimes.clear();
