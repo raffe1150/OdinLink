@@ -39,11 +39,11 @@ const nonActions = [
 ] as const;
 
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string; originalDay?: string },
+  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string; originalDay?: string; originalStart?: string; now?: string },
   channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database',
   lifecycle?: { booking: string; move: string; cancel: string }) {
   boundary.reset();
-  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-07-01T10:00:00Z') });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(initialRequest?.now || '2026-07-01T10:00:00Z') });
   const saved = { ...incidentConfig };
   const config = Object.assign(incidentConfig, {
     language: row.language, googleCalendarId: calendarId, allowCancellation: true, cancellationDeadlineMinutes: 45,
@@ -61,10 +61,11 @@ function fixture(t: TestContext, row: typeof examples[number],
   });
 
   const sessionId = incidentSession(boundary, channel, recipient);
+  const originalStart = initialRequest?.originalStart || `${initialRequest?.originalDay || '2026-07-02'}T15:00:00.000Z`;
   const appointment = {
     id: 'owned-row', calendarEventId: 'owned-event', source: 'appointments_table', customerName: 'Synthetic Name',
     phone: '0700000031', platform: channel, userId: recipient, businessId: '77',
-    service: 'Frame fitting', start: `${initialRequest?.originalDay || '2026-07-02'}T15:00:00.000Z`, end: `${initialRequest?.originalDay || '2026-07-02'}T15:40:00.000Z`, status: 'booked',
+    service: 'Frame fitting', start: originalStart, end: new Date(Date.parse(originalStart) + 40 * 60_000).toISOString(), status: 'booked',
   };
   const event = { id: appointment.calendarEventId, etag: '"exact-version"', status: 'confirmed',
     start: { dateTime: appointment.start }, end: { dateTime: appointment.end },
@@ -427,6 +428,69 @@ for (const [language, request, confirm] of moveExamples) {
     }
   }
 }
+
+const namedTransfers = [
+  ['sv', 'Kan du flytta min tid torsdag 2 juli kl. 17:00 till fredag 3 juli kl. 14:00?'],
+  ['en', 'Can you move my appointment from July 2 at 17:00 to July 3 at 14:00?'],
+  ['de', 'Können Sie meinen Termin am 2. Juli um 17:00 Uhr auf den 3. Juli um 14:00 Uhr verschieben?'],
+  ['es', '¿Puedes pasar mi cita del 2 de julio a las 17:00 al 3 de julio a las 14:00?'],
+  ['fa', 'می‌خوام نوبت پنجشنبه ۲ ژوئیه ساعت ۱۷:۰۰ رو به جمعه ۳ ژوئیه ساعت ۱۴:۰۰ تغییر بدم. امکانش هست؟'],
+  ['ar', 'هل يمكن نقل موعدي من ٢ يوليو الساعة ١٧:٠٠ إلى ٣ يوليو الساعة ١٤:٠٠؟'],
+] as const;
+
+for (const [language, text] of namedTransfers) for (const channel of incidentChannels) {
+  test(`native ${channel}/${language}: a move between named dates selects only the destination clock`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'lookup', { text, intent: 'reschedule', followUpIntent: 'reschedule' }, channel);
+    await f.turn(text);
+    assert.deepEqual(f.actions, []);
+    assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+    await f.turn(row.yes);
+    assert.deepEqual(f.moved(), { calendarStart: '2026-07-03T12:00:00.000Z', databaseStart: '2026-07-03T12:00:00.000Z' });
+    assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
+  });
+}
+
+test('native Persian Telegram: the December day number cannot become the requested hour', async t => {
+  const text = 'می‌خوام نوبت سه‌شنبه ۲۲ دسامبر ساعت ۱۵:۳۰ رو به چهارشنبه ۲۳ دسامبر ساعت ۱۴:۰۰ تغییر بدم. امکانش هست؟';
+  const row = examples.find(example => example.language === 'fa')!;
+  const f = fixture(t, row, 'lookup', { text, intent: 'reschedule', followUpIntent: 'reschedule',
+    now: '2026-12-21T11:17:00Z', originalStart: '2026-12-22T14:30:00.000Z' });
+  await f.turn(text);
+  assert.deepEqual(f.actions, []);
+  assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation', f.replies.at(-1));
+  assert.match(normalizeConversationText(f.replies.at(-1) || ''), /23 دسامبر.*14:00/u);
+  await f.turn(row.yes);
+  assert.deepEqual(f.moved(), { calendarStart: '2026-12-23T13:00:00.000Z', databaseStart: '2026-12-23T13:00:00.000Z' });
+});
+
+for (const [language, text, closed] of [
+  ['sv', 'Flytta min tid till 3 juli kl. 22:00.', /stängt/u],
+  ['en', 'Move my appointment to July 3 at 22:00.', /closed/u],
+  ['de', 'Verschieben Sie meinen Termin auf den 3. Juli um 22:00 Uhr.', /geschlossen/u],
+  ['es', 'Cambia mi cita al 3 de julio a las 22:00.', /cerrado/u],
+  ['fa', 'نوبتم رو به ۳ ژوئیه ساعت ۲۲:۰۰ منتقل کن.', /تعطیل|بسته/u],
+  ['ar', 'انقل موعدي إلى ٣ يوليو الساعة ٢٢:٠٠.', /مغلق/u],
+] as const) {
+  test(`native Telegram/${language}: verified working hours explain an outside-hours request`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'lookup', { text, intent: 'reschedule', followUpIntent: 'reschedule' });
+    await f.turn(text);
+    assert.match(f.replies.at(-1) || '', closed);
+    assert.deepEqual(f.actions, []);
+  });
+}
+
+test('native Telegram: default hours cannot support a claim that the business is closed', async t => {
+  const text = 'Move my appointment to July 3 at 22:00.';
+  const row = examples.find(example => example.language === 'en')!;
+  const f = fixture(t, row, 'lookup', { text, intent: 'reschedule' });
+  incidentConfig.workingHours = {};
+  await f.turn(text);
+  assert.ok(f.replies.length > 0);
+  assert.doesNotMatch(f.replies.at(-1) || '', /closed/u);
+  assert.deepEqual(f.actions, []);
+});
 
 for (const [language, , confirm] of moveExamples) {
   test(`native Telegram/${language}: standalone confirmation text cannot borrow the appointment date`, async t => {

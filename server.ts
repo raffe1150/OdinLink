@@ -1985,23 +1985,33 @@ type TimeBoundary = {
 };
 
 const RESCHEDULE_INSTEAD_OF = /\s+(?:instead of|rather than|i\s*stället för|istället för|statt|anstelle von|en vez de|en lugar de|به جای|به جایِ|بدلا من|عوضا عن)\s+/iu;
-const RESCHEDULE_FROM_TO = /\s+(?:from|från|von|de|از|من)\s+(.+?)\s+(?:to|till|auf|a|به|إلى|الى)\s+(.+)/iu;
+const RESCHEDULE_FROM = /(?:^|\s)(?:from|från|von|del?|از|من)\s+/iu;
+const RESCHEDULE_TO = /\s+(?:to|till|auf|al|a(?!\s+las?\b)|(?:(?:را|رو)\s+)?به|إلى|الى)\s+/giu;
 
 function rescheduleTargetText(text: string): string {
   const raw = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
   const instead = RESCHEDULE_INSTEAD_OF.exec(raw);
-  if (instead && inferRequestedTimeFromText(raw.slice(instead.index + instead[0].length))) {
-    return raw.slice(0, instead.index);
+  if (instead) {
+    const source = raw.slice(instead.index + instead[0].length);
+    if (inferRequestedTimeFromText(withoutRescheduleCalendarDates(source)) || resolveExplicitBookingDate(source)) {
+      return raw.slice(0, instead.index);
+    }
   }
-  const transfer = RESCHEDULE_FROM_TO.exec(raw);
-  if (transfer && inferRequestedTimeFromText(transfer[1]) && inferRequestedTimeFromText(transfer[2])) {
-    return transfer[2];
+
+  for (const separator of raw.matchAll(RESCHEDULE_TO)) {
+    const source = raw.slice(0, separator.index);
+    const destination = raw.slice(separator.index + separator[0].length);
+    // Allow a source without an explicit "from" only when both sides
+    // independently identify dates in a reschedule request.
+    if (isRescheduleIntent(text) && resolveExplicitBookingDate(source) && resolveExplicitBookingDate(destination)) return destination;
+    if (RESCHEDULE_FROM.test(source) && inferRequestedTimeFromText(withoutRescheduleCalendarDates(source)) &&
+      inferRequestedTimeFromText(withoutRescheduleCalendarDates(destination))) return destination;
   }
   return text;
 }
 
 function parseRescheduleTimeFollowUp(text?: string): RescheduleTimeFollowUp {
-  const raw = normalizeLocalizedDigits(rescheduleTargetText(String(text || "")))
+  const raw = withoutRescheduleCalendarDates(rescheduleTargetText(String(text || "")))
     .trim()
     .toLowerCase()
     .replace(/\u200c/g, " ")
@@ -2055,7 +2065,7 @@ function parseRescheduleTimeFollowUp(text?: string): RescheduleTimeFollowUp {
   const positiveBareTime = positiveBare
     ? normalizeToken(positiveBare[1], positiveBare[2], positiveBare[3])
     : null;
-  if (positiveBareTime && !allTimes.includes(positiveBareTime)) allTimes.push(positiveBareTime);
+  if (positiveBareTime && !allTimes.some(time => !rejectedTimes.includes(time))) allTimes.push(positiveBareTime);
 
   const normalizedTimeRange = parseNormalizedTimeRange(raw);
   if (
@@ -16054,12 +16064,19 @@ const explicitNamedBookingMonthPattern = Object.keys(explicitNamedBookingMonths)
   .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
   .join("|");
 
+const NAMED_BOOKING_DAY_FIRST = `(?:^|\\s)(\\d{1,2})(?::[ae]|\\.|st|nd|rd|th)?\\s+(?:de\\s+)?(${explicitNamedBookingMonthPattern})(?:\\s+(?:de\\s+)?(20\\d{2}))?(?=\\s|[.!?,;]|$)`;
+const NAMED_BOOKING_MONTH_FIRST = `(?:^|\\s)(${explicitNamedBookingMonthPattern})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?(?=\\s|[.!?,;]|$)`;
+
+function withoutRescheduleCalendarDates(text: string): string {
+  return normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '')
+    .replace(new RegExp(NAMED_BOOKING_DAY_FIRST, "giu"), " ")
+    .replace(new RegExp(NAMED_BOOKING_MONTH_FIRST, "giu"), " ")
+    .replace(/\b(?:20\d{2}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}(?:\/20\d{2})?|\d{1,2}[.-]\d{1,2}[.-]20\d{2})\b/gu, " ");
+}
+
 function parseExplicitNamedBookingDateParts(text: string): { day: number; month: number; year?: number } | null {
   const raw = normalizeConversationText(text).toLowerCase();
-  const dayFirst = raw.match(new RegExp(
-    `(?:^|\\s)(\\d{1,2})(?::[ae]|\\.|st|nd|rd|th)?\\s+(?:de\\s+)?(${explicitNamedBookingMonthPattern})(?:\\s+(?:de\\s+)?(20\\d{2}))?(?=\\s|[.!?,;]|$)`,
-    "iu",
-  ));
+  const dayFirst = raw.match(new RegExp(NAMED_BOOKING_DAY_FIRST, "iu"));
   if (dayFirst) {
     return {
       day: Number(dayFirst[1]),
@@ -16067,10 +16084,7 @@ function parseExplicitNamedBookingDateParts(text: string): { day: number; month:
       ...(dayFirst[3] ? { year: Number(dayFirst[3]) } : {}),
     };
   }
-  const monthFirst = raw.match(new RegExp(
-    `(?:^|\\s)(${explicitNamedBookingMonthPattern})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?(?=\\s|[.!?,;]|$)`,
-    "iu",
-  ));
+  const monthFirst = raw.match(new RegExp(NAMED_BOOKING_MONTH_FIRST, "iu"));
   if (!monthFirst) return null;
   return {
     day: Number(monthFirst[2]),
@@ -17030,7 +17044,7 @@ function resolveRescheduleDate(text: string, appointment?: any, pendingDate?: st
   // Consent refers to an offered target. Without that date, a clock in an
   // affirmative reply cannot authorize even preparing a different date.
   if (affirmativeRescheduleClock(text)) return pendingDate || null;
-  if (inferRequestedTimeFromText(raw)) return pendingDate || appointmentDate;
+  if (inferRequestedTimeFromText(withoutRescheduleCalendarDates(raw))) return pendingDate || appointmentDate;
 
   return null;
 }
@@ -20172,6 +20186,18 @@ function formatAskRescheduleDayForTime(language: string, time: string): string {
 function formatAskRescheduleTimeForDate(language: string): string {
   return registerBookingPresentation(fallbackAskRescheduleTimeForDate(language), { kind: 'time', language, operation: 'reschedule' });
 }
+function formatRescheduleOutsideHours(language: string, openAtRequestedTime: boolean): string {
+  const messages: Record<string, [string, string]> = {
+    sv: ["Vi har stängt vid den önskade tiden.", "Hela besöket ryms inte inom våra öppettider."],
+    en: ["We’re closed at the requested time.", "The appointment would extend beyond our opening hours."],
+    de: ["Zur gewünschten Zeit haben wir geschlossen.", "Der Termin passt nicht vollständig in unsere Öffnungszeiten."],
+    es: ["Estamos cerrados a la hora solicitada.", "La cita terminaría fuera de nuestro horario de apertura."],
+    fa: ["در ساعت درخواستی تعطیل هستیم.", "تمام مدت نوبت در ساعات کاری ما جا نمی‌شود."],
+    ar: ["نحن مغلقون في الوقت المطلوب.", "مدة الموعد كاملة لا تقع ضمن ساعات العمل."],
+  };
+  return (messages[language] || messages.en)[openAtRequestedTime ? 1 : 0];
+}
+
 function formatRescheduleConfirmation(language: string, dateTime: string): string {
   return registerBookingPresentation(fallbackRescheduleConfirmation(language, dateTime), { kind: 'confirm_slot', language, operation: 'reschedule', selectedStart: dateTime, slots: bookingSlotPresentationLabels([`(ISO: ${dateTime})`]) });
 }
@@ -23184,6 +23210,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       );
     }
 
+    let outsideHoursReply: string | null = null;
     if (requestedTime) {
       const candidateIso = `${requestedDate}T${requestedTime}:00${getStockholmUtcOffset(requestedDate)}`;
       const candidateStartMs = new Date(candidateIso).getTime();
@@ -23216,6 +23243,17 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         durationMinutes: duration,
         excludeEventId: currentEventId
       });
+      if (exactValidation.category === "outside_working_hours" && exactValidation.normalizedIso) {
+        const localSlot = getZonedSlotParts(exactValidation.normalizedIso, businessConfig.timezone || "Europe/Stockholm");
+        const workingDay = localSlot && resolveBusinessWorkingDay(businessConfig, localSlot.date);
+        const configuredIntervals = workingDay && (businessConfig.workingHours ?? businessConfig.working_hours)?.[workingDay.weekday];
+        if (localSlot && workingDay?.source === "business_config" && Array.isArray(configuredIntervals) &&
+          workingDay.intervals.length === configuredIntervals.length) {
+          const openAtRequestedTime = workingDay.intervals.some(({ start, end }) =>
+            localSlot.minutes >= timeTextToMinutes(start)! && localSlot.minutes < timeTextToMinutes(end)!);
+          outsideHoursReply = formatRescheduleOutsideHours(lockedLanguage, openAtRequestedTime);
+        }
+      }
       if (exactValidation.free && exactValidation.normalizedIso && exactValidation.endIso) {
         const ownedSlot: OwnedOfferedSlot = {
           start: exactValidation.normalizedIso,
@@ -23358,7 +23396,13 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         : undefined,
       lastOperation: "awaiting_slot_selection"
     });
-    await replyAndRecord(formatSwedishTimeSlots(offeredSlots, requestedTime || undefined, lockedLanguage, deterministicToneConfig));
+    if (outsideHoursReply && offeredSlots.length === 0) {
+      await replyAndRecord(outsideHoursReply);
+    } else {
+      const alternatives = formatSwedishTimeSlots(offeredSlots, outsideHoursReply ? undefined : requestedTime || undefined,
+        lockedLanguage, deterministicToneConfig);
+      await replyAndRecord(outsideHoursReply ? `${outsideHoursReply} ${alternatives}` : alternatives);
+    }
     return true;
   };
   // Backward-compatible name retained for existing focused source-level regressions.
@@ -24844,7 +24888,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
                 ? getStockholmTimeFromIso(appointment.start)
                 : null
             );
-      const requestedDaypart = inferRequestedDaypart(text);
+      const requestedDaypart = inferRequestedDaypart(rescheduleTargetText(text));
       const lockedLanguage = getFlowReplyLanguage(rememberedAppointment.language, language, text);
       const slotOptions: SlotSearchOptions = {
         ...getDaypartSlotOptions(requestedDaypart),
@@ -24964,7 +25008,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         : activeTimeBoundary
           ? null
           : timeFollowUp.explicitTime;
-      const parsedDaypart = inferRequestedDaypart(text);
+      const parsedDaypart = inferRequestedDaypart(rescheduleTargetText(text));
       const requestedDate = resolvedDate || pendingDestinationDate;
       const requestedTime = parsedDaypart ||
         (activeTimeBoundary && activeTimeBoundary.kind !== "approximate")
@@ -25085,7 +25129,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
             : timeFollowUp.boundary
               ? null
               : timeFollowUp.explicitTime;
-          const requestedDaypart = inferRequestedDaypart(text);
+          const requestedDaypart = inferRequestedDaypart(rescheduleTargetText(text));
           const slotOptions: SlotSearchOptions = {
             ...getDaypartSlotOptions(requestedDaypart),
             ...(timeFollowUp.boundary

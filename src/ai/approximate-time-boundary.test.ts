@@ -4,20 +4,25 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { enumerateCandidateMinutes, isCanonicalSlotFree, type SlotMinuteConstraint } from './canonical-availability';
-import { parseTimeConstraint, zonedLocalIso, type NormalizedTimeConstraint } from './booking-intelligence';
+import { detectNormalizedIntent, normalizeConversationText, parseBookingDate, parseTimeConstraint, zonedLocalIso, type NormalizedTimeConstraint } from './booking-intelligence';
 import { parseNormalizedTimeRange } from './channel-reliability';
 
 // Execute the actual private parser and legacy caller, without server startup.
 const source = readFileSync(new URL('../../server.ts', import.meta.url), 'utf8');
 const parsed = ts.createSourceFile('server.ts', source, ts.ScriptTarget.Latest, true);
 const names = ['normalizeLocalizedDigits', 'normalizeRequestedTime', 'inferRequestedTimeFromText',
-  'parseRescheduleTimeFollowUp', 'timeTextToMinutes', 'isSlotFree', 'getDailySlots'];
+  'withoutRescheduleCalendarDates', 'rescheduleTargetText', 'parseRescheduleTimeFollowUp', 'timeTextToMinutes', 'isSlotFree', 'getDailySlots'];
 const bodies = names.map(name => {
   const matches = parsed.statements.filter(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
   assert.equal(matches.length, 1, `actual server function: ${name}`);
   return matches[0].getText(parsed);
 }).join('\n');
-const executable = ts.transpileModule(bodies, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const constants = new Set(['RESCHEDULE_INSTEAD_OF', 'RESCHEDULE_FROM', 'RESCHEDULE_TO',
+  'explicitNamedBookingMonths', 'explicitNamedBookingMonthPattern', 'NAMED_BOOKING_DAY_FIRST', 'NAMED_BOOKING_MONTH_FIRST']);
+const constantSource = parsed.statements.filter(node => ts.isVariableStatement(node) &&
+  node.declarationList.declarations.some(declaration => ts.isIdentifier(declaration.name) && constants.has(declaration.name.text)))
+  .map(node => node.getText(parsed)).join('\n');
+const executable = ts.transpileModule(constantSource + '\n' + bodies, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 type BoundaryKind = 'approximate' | NonNullable<SlotMinuteConstraint['boundaryKind']>;
 interface Options {
   timeBoundary?: { kind: BoundaryKind; time: string };
@@ -37,7 +42,9 @@ interface PrivateFunctions {
 function privateFunctions() {
   const calls: SlotMinuteConstraint[] = [];
   const context = vm.createContext({
-    parseTimeConstraint, parseNormalizedTimeRange, zonedLocalIso, isCanonicalSlotFree,
+    normalizeConversationText, parseTimeConstraint, parseNormalizedTimeRange, zonedLocalIso, isCanonicalSlotFree,
+    isRescheduleIntent: (text: string) => detectNormalizedIntent(text) === 'reschedule',
+    resolveExplicitBookingDate: (text: string) => parseBookingDate(text, 'Europe/Stockholm', new Date('2026-10-08'))?.value,
     Date: class extends Date { static now() { return Date.parse('2026-10-08T08:00:00Z'); } },
     BOOKING_OPEN_MINUTES: 540, BOOKING_CLOSE_MINUTES: 1200, BOOKING_INTERVAL_MINUTES: 15,
     enumerateCandidateMinutes: (open: number, close: number, duration: number, step: number, constraint: SlotMinuteConstraint) => {
