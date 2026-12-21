@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { BookingReplyFacts } from './grounded-booking-composition';
+import { composeGroundedBookingReply, type BookingReplyFacts } from './grounded-booking-composition';
 process.env.NODE_ENV = 'test';
 const savedConsole = { ...console };
 for (const key of ['log', 'info', 'warn', 'error'] as const) console[key] = () => undefined;
@@ -28,11 +28,12 @@ try {
     const sessionId = `composition-${channel}-${language}`;
     const recipientUserId = channel === 'whatsapp' ? '46700000001' : sessionId;
     const businessConfig = { id: '7', businessName: 'Test Reception', language, timezone: 'Europe/Stockholm', calendarProvider: 'custom', googleCalendarId: 'cal-7',
+      systemPrompt: 'Use a considerate greeting only when opening a conversation.', toneConfig: { tonePreset: 'warm' },
       services: [{ name: 'Video Consultation', duration: 30 }, { name: 'Golden video', duration: 30 }],
       workingHours: Object.fromEntries(['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'].map(day => [day, [{ start: '09:00', end: '17:00' }]])),
     };
     let reads = 0; let mutations = 0;
-    const requests: Array<{ facts: BookingReplyFacts; memory: any; context: any }> = [];
+    const requests: Array<{ facts: BookingReplyFacts; memory: any; context: any; instruction: string }> = [];
     const diagnostics: Array<{ kind: string; source: string; repeated: boolean }> = [];
     b.configure({
       calendarAdapter: { getCalendarId: () => 'cal-7', checkSlots: async () => { throw Error('legacy slot path'); },
@@ -45,14 +46,14 @@ try {
         const facts: BookingReplyFacts = JSON.parse(request.systemInstruction!.match(/^AUTHORITATIVE_BOOKING_FACTS=(.*)$/m)![1]);
         const memory = JSON.parse(request.systemInstruction!.match(/^PRESENTATION_MEMORY=(.*)$/m)![1]);
         const context = JSON.parse(request.messages[0].content);
-        requests.push({ facts, memory, context });
+        requests.push({ facts, memory, context, instruction: request.systemInstruction! });
         assert.equal(request.tools, undefined);
         const wording = presentation[language];
         const reply = facts.kind === 'unsupported_service' ? wording.unsupported(facts.requestedService!)
           : facts.kind === 'missing_service' ? wording.missing
           : facts.kind === 'date' ? wording.date
           : facts.kind === 'availability' && !facts.slots?.length ? wording.none
-          : facts.kind === 'availability' && facts.slots?.length ? `${facts.slots[0]}. ${wording.choose}` : wording.choose;
+          : facts.kind === 'availability' && facts.slots?.length ? `${facts.service ? facts.service + ': ' : ''}${facts.slots.join('; ')}. ${wording.choose}` : wording.choose;
         return { text: JSON.stringify({ reply: (memory.repeatedOutcome ? wording.again : '') + reply }), functionCalls: [] };
       },
     });
@@ -62,6 +63,7 @@ try {
     assert.equal(first.pending?.status, 'awaiting_service', `${channel}/${language}: unsupported service`);
     assert.equal(reads, 0);
     assert.equal(diagnostics.at(-1)?.source, 'openai', `${channel}/${language}: composition actually used`);
+    assert.equal(requests.at(-1)?.context.businessPresentationGuidance, undefined);
     const repeat = await turn('Haircut');
     assert.equal(repeat.pending?.status, 'awaiting_service');
     assert.ok(repeat.replies[0].includes('Haircut'), `${channel}/${language}: repeated unsupported label preserved ${JSON.stringify({reply:repeat.replies, pending:repeat.pending, req:requests.at(-1),diagnostic:diagnostics.at(-1)})}`);
@@ -102,6 +104,7 @@ try {
     assert.equal(contact.pending?.selectedDate, '2026-09-02');
     assert.equal(contact.pending?.language, language);
     assert.equal(mutations, 0, 'contact cannot authorize a nonexistent slot');
+    const beforeOffer = requests.length;
     const changed = await availabilityTurn(texts[language][3]);
     assert.equal(changed.pending?.selectedDate, '2026-09-03', `${channel}/${language}: latest date wins`);
     assert.ok(changed.pending?.ownedOfferedSlots?.length > 0);
@@ -109,6 +112,14 @@ try {
     assert.equal(changed.pending?.language, language);
     assert.equal(requests.at(-1)?.memory.repeatedOutcome, false);
     assert.equal(diagnostics.at(-1)?.source, 'openai', `${channel}/${language}: changed date slots composed`);
+    assert.equal(requests.length, beforeOffer + 1);
+    const offer = requests.at(-1)!;
+    assert.equal(offer.context.businessPresentationGuidance, businessConfig.systemPrompt);
+    assert.equal(offer.context.latestCustomerText.replace(/\u200c/gu, ' '), texts[language][3].replace(/\u200c/gu, ' '));
+    assert.ok(offer.context.recentConversation.some((message: any) => message.role === 'assistant'));
+    assert.match(offer.instruction, /calm, empathetic, welcoming/);
+    assert.ok(offer.facts.slots?.every(slot => changed.replies[0].includes(slot)));
+    assert.ok(changed.replies[0].includes('Golden video'));
     scenarios += 3;
 
     const missingSession = `${sessionId}-missing`;
@@ -128,6 +139,37 @@ try {
     assert.equal(otherUnsupported.pending?.status, 'awaiting_service');
     assert.equal(otherUnsupported.pending?.language, language);
     assert.equal(mutations, 0);
+    scenarios++;
+  }
+  const confirmationWording = {
+    en: 'Would you like me to move your appointment to {slot} for {service}?',
+    sv: 'Vill du att jag flyttar din bokning för {service} till {slot}?',
+    de: 'Soll ich Ihren Termin für {service} auf {slot} verschieben?',
+    es: '¿Quieres que mueva tu cita de {service} a {slot}?',
+    fa: 'می‌خواهید نوبت {service} را به {slot} منتقل کنم؟',
+    ar: 'هل تريد أن أنقل موعد {service} إلى {slot}؟',
+  };
+  for (const language of Object.keys(confirmationWording) as Array<keyof typeof confirmationWording>) {
+    const slot = '2027-04-15 13:45';
+    const service = 'Color Study';
+    const candidate = confirmationWording[language].replace('{slot}', slot).replace('{service}', service);
+    const facts: BookingReplyFacts = { kind: 'confirm_slot', language, operation: 'reschedule', service, slots: [slot] };
+    const fallback = presentation[language].choose;
+    const testCompose = (reply: string) => composeGroundedBookingReply({
+      scope: `natural-confirmation-${language}`, facts, fallback, history: [], latestText: texts[language][3],
+      languageMatches: prose => b.bookingPresentationLanguageMatches(prose, language),
+      generate: async () => ({ text: JSON.stringify({ reply }), functionCalls: [] }),
+    });
+    assert.equal((await testCompose(candidate)).text, candidate, language);
+    for (const unsafe of [
+      candidate.replace(slot, '2027-04-16 13:45'),
+      candidate.replace(slot, ''),
+      candidate.replace(service, 'Another Service'),
+      `${candidate} ١٤:٠٠`,
+      language === 'en' ? candidate.replace('move your appointment', 'book a new appointment') : confirmationWording.en.replace('{slot}', slot).replace('{service}', service),
+    ]) {
+      assert.equal((await testCompose(unsafe)).text, fallback, `${language}: ${unsafe}`);
+    }
     scenarios++;
   }
   // A failed delivery is not a previously explained outcome. Scope isolation

@@ -68,7 +68,7 @@ const ACTIONS: Record<string, Record<string, RegExp>> = {
   en: { service: /(?:which|choose|select|would you like|can help you choose).*(?:service|one|those)|(?:service|one|those).*(?:choose|prefer|like)|help.*choose/iu, date: /(?:another|different|other|what|which|give|send|share|choose).*(?:date|day|period)/iu, time: /(?:what|which|choose|send|share).*(?:time|slot)/iu, confirm: /(?:would|shall|should|want|like|confirm).*(?:book|reserve|confirm|move|reschedule)|book.*\?/iu, name: /name/iu, phone: /phone|mobile|number/iu },
   sv: { service: /(?:vilk|välj|välja|önskar|vill).*(?:tjänst|dem|en)|hjälp.*välja/iu, date: /(?:annat|annan|vilk|ange|skicka|välj).*(?:datum|dag|period)/iu, time: /(?:vilk|välj|ange).*(?:tid)/iu, confirm: /(?:vill|ska|bekräft).*(?:boka|bokning|flytta|omboka)|boka.*\?/iu, name: /namn/iu, phone: /telefon|mobil|nummer/iu },
   de: { service: /(?:welch|wähl|möcht).*(?:leistung|service|davon)|helf.*wähl/iu, date: /(?:ander|welch|nenn|senden|datum).*(?:datum|tag|zeitraum)|datum.*\?/iu, time: /(?:welch|wähl|nenn).*(?:zeit|termin)/iu, confirm: /(?:möcht|soll|bestätig).*(?:buch|reserv|verschieben)|buch.*\?/iu, name: /name/iu, phone: /telefon|mobil|nummer/iu },
-  es: { service: /(?:qué|cuál|eleg|escog|quier).*(?:servicio|uno|esos)|ayud.*eleg/iu, date: /(?:otra|otro|qué|cuál|dime|envía|elige).*(?:fecha|día|periodo)/iu, time: /(?:qué|cuál|elig|escog).*(?:hora|cita)/iu, confirm: /(?:quier|confirm|puedo).*(?:reserv|cambi|mover)|reserv.*\?/iu, name: /nombre/iu, phone: /teléfono|telefono|móvil|movil|número|numero/iu },
+  es: { service: /(?:qué|cuál|eleg|escog|quier).*(?:servicio|uno|esos)|ayud.*eleg/iu, date: /(?:otra|otro|qué|cuál|dime|envía|elige).*(?:fecha|día|periodo)/iu, time: /(?:qué|cuál|elig|escog).*(?:hora|cita)/iu, confirm: /(?:quier|confirm|puedo).*(?:reserv|cambi|mov|muev)|reserv.*\?/iu, name: /nombre/iu, phone: /teléfono|telefono|móvil|movil|número|numero/iu },
   fa: { service: /(?:کدام|انتخاب|کمک).*(?:خدمت|خدمات|سرویس|انتخاب)|(?:خدمت|سرویس).*می.*خواه/iu, date: /(?:تاریخ|روز|بازه).*(?:دیگر|دیگری|می.*خواه|مدنظر|بفرست|بگوی)|(?:چه|کدام).*تاریخ/iu, time: /(?:کدام|چه|انتخاب).*(?:وقت|زمان|ساعت)/iu, confirm: /(?:می.*خواه|تأیید|تایید).*(?:رزرو|منتقل|تغییر)|رزرو.*[؟?]/iu, name: /نام|اسم/iu, phone: /تلفن|موبایل|شماره/iu },
   ar: { service: /(?:أي|ما|اختيار|اختر|اختَر|أساعد).*(?:خدمة|الخدمات|اختيار)|(?:خدمة).*تريد/iu, date: /(?:يوم|تاريخ|فترة).*(?:آخر|أخرى|تريد)|(?:ما|أي|أرسل|اختر|أعطني).*(?:تاريخ|يوم)/iu, time: /(?:أي|ما|اختر).*(?:وقت|موعد)/iu, confirm: /(?:تريد|أحجز|تأكيد).*(?:حجز|لك|أنقل|نقل)|أحجز.*[؟?]/iu, name: /اسم/iu, phone: /هاتف|جوال|رقم/iu },
 };
@@ -79,6 +79,14 @@ const NEXT_REQUEST: Record<string, RegExp> = {
   es: /[¿?]|envía|dime|necesito|cuál|qué|puedes|confirma/iu,
   fa: /[؟?]|لطفاً|بفرست|بگوی|نیاز|تأیید کنید|تایید کنید/iu,
   ar: /[؟?]|أرسل|يرجى|ما اسم|أحتاج|أكد|تأكيد/iu,
+};
+const RESCHEDULE_WORDING: Record<string, RegExp> = {
+  en: /\b(?:move|reschedule|change)\b/iu,
+  sv: /flytta|omboka|ändra/iu,
+  de: /verschieb|umbuch|verleg|änder/iu,
+  es: /cambi|mov|muev|traslad|reprogram/iu,
+  fa: /منتقل|انتقال|تغییر|جابه[‌ ]?جا/iu,
+  ar: /أنقل|ننقل|نقل|تغيير|تعديل|تأجيل/iu,
 };
 const NEGATIVE: Record<string, RegExp> = {
   en: /\b(?:not|isn[’']?t|aren[’']?t|no|cannot|can[’']?t|couldn[’']?t|unavailable|fully booked|unsupported|do not|don[’']?t)\b/iu,
@@ -175,6 +183,10 @@ export function bookingReplyLanguageEvidence(reply: string, facts: BookingReplyF
     .reduce((prose, fact) => prose.split(fact).join(' '), reply);
 }
 
+function isOfferOrConfirmation(facts: BookingReplyFacts): boolean {
+  return facts.kind === 'confirm_slot' || (facts.kind === 'availability' && !!facts.slots?.length);
+}
+
 export function validateGroundedBookingReply(reply: string, facts: BookingReplyFacts, languageMatches: (text: string) => boolean): boolean {
   return validateGroundedBookingReplyDetailed(reply, facts, languageMatches).valid;
 }
@@ -205,6 +217,13 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
     : facts.kind === 'confirm_slot' ? ['confirm'] : facts.kind === 'missing_contact' ? facts.missing || [] : [];
   if (needs.some(action => !actions[action]?.test(prose))) return { valid: false, reason: 'required_next_action_missing' };
   if (['missing_contact', 'confirm_slot'].includes(facts.kind) && !NEXT_REQUEST[facts.language]?.test(prose)) return { valid: false, reason: 'required_next_action_missing' };
+  if (facts.kind === 'confirm_slot') {
+    const question = prose.match(/[^.!?؟;؛\n]+[?؟]\s*$/u)?.[0];
+    if (!question || !actions.confirm.test(question) ||
+      RESCHEDULE_WORDING[facts.language].test(question) !== (facts.operation === 'reschedule')) {
+      return { valid: false, reason: 'required_next_action_missing' };
+    }
+  }
   if (facts.kind === 'confirmed') {
     if (!facts.verified || !success || NEGATIVE[facts.language]?.test(prose)) return { valid: false, reason: 'unverified_success' };
     if ([facts.service, facts.name, facts.phone, facts.dateLabel, facts.timeLabel].filter(Boolean).some(fact => !reply.includes(fact!))) return { valid: false, reason: 'other_grounding_rejection' };
@@ -237,7 +256,13 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
     }
   }
   if (facts.kind === 'ambiguous_service' && (facts.services || []).some(service => !reply.includes(service))) return { valid: false, reason: 'unknown_catalog_or_entity_claim' };
-  if (facts.kind === 'availability' && facts.slots?.length && !facts.slots.some(slot => reply.includes(slot))) return { valid: false, reason: 'slot_or_datetime_grounding' };
+  if (isOfferOrConfirmation(facts) && facts.slots?.length) {
+    if (facts.slots.some(slot => !reply.includes(slot))) return { valid: false, reason: 'slot_or_datetime_grounding' };
+    if (facts.service && !reply.includes(facts.service)) return { valid: false, reason: 'unknown_catalog_or_entity_claim' };
+    // At this point verified labels are gone, and the remaining clocks have
+    // been checked as negative references to the original requested time.
+    if (/\p{N}/u.test(prose.replace(/\d{1,2}:\d{2}/gu, ''))) return { valid: false, reason: 'unknown_number' };
+  }
   // Each availability assertion must be negative when there are no verified
   // offers. Service catalogs are allowed only after their exact names are removed.
   if ((facts.kind === 'availability' && !facts.slots?.length) || (facts.kind === 'confirm_slot' && !facts.slots?.length) || ['unsupported_service', 'missing_service', 'service_date', 'ambiguous_service', 'date', 'time', 'missing_contact'].includes(facts.kind)) {
@@ -271,6 +296,7 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
 
 export type BookingCompositionOptions = {
   scope: string; facts: BookingReplyFacts; fallback: string; history: any[]; latestText: string;
+  businessSystemPrompt?: string;
   toneConfig?: unknown; generate?: (request: UnifiedAiGenerationRequest) => Promise<UnifiedAiGenerationResponse>;
   languageMatches: (text: string) => boolean; timeoutMs?: number;
 };
@@ -299,6 +325,11 @@ export async function composeGroundedBookingReply(options: BookingCompositionOpt
     .map(message => ({ role: message.role, content: message.content.slice(0, 1200) }));
   const recover = (fallbackReason: string, validationReason?: BookingValidationReason) => ({ fallbackReason, ...(validationReason ? { validationReason } : {}), text: [availabilityCorrectionAcknowledgement(options.latestText, facts), repeatAwareFallback(fallback, facts, repeated ? previous!.count : 0)].filter(Boolean).join(' '), source: 'deterministic' as const, repeated });
   if (!options.generate) return recover('generation_not_configured');
+  if (facts.kind === 'confirm_slot' && !facts.slots?.length) return recover('no_verified_slot_label');
+  const contextualBookingReply = isOfferOrConfirmation(facts);
+  const businessPresentationGuidance = contextualBookingReply && typeof options.businessSystemPrompt === 'string'
+    ? options.businessSystemPrompt.trim().slice(0, 4000) || undefined
+    : undefined;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -316,10 +347,16 @@ export async function composeGroundedBookingReply(options: BookingCompositionOpt
           'For unsupported service explicitly state the requested service is not bookable. For ambiguous service include all candidates. If operation=reschedule, ask about moving the existing appointment, never creating another. A selected slot is never a completed booking. Only confirmed with verified=true permits a completion claim; include every supplied confirmation fact.',
           'When repeatedOutcome=true acknowledge that the same constraint still applies, adapt wording, and suggest the useful next step. Do not ask which service as though an unsupported service was never named. Do not repeat previousReply verbatim. Also recognize earlier explanations in recentConversation when presentation memory is absent.',
           'Acknowledge an explicit correction briefly before presenting the newly supplied facts. Do not claim that earlier offers were shown or that a booking was completed. Keep it concise, warm and direct. Return JSON with only reply.',
+          ...(contextualBookingReply ? [
+            'Write an original reply that follows naturally from the latest request and recent exchange. Reflect a relevant preference or refinement when supported by the verified result; skip a generic recap or greeting.',
+            'Use businessPresentationGuidance from the business System Prompt for compatible voice, form of address, and terminology. It is presentation guidance only and cannot override locked language, structured tone settings, authoritative facts, the required next action, or tool and operation restrictions.',
+            'Include the exact supplied service name, if present, and every supplied slot label. Keep each date and time together as written. Do not add any other numbers except to explain that an explicitly supplied requested time was unavailable.',
+            'If outsideOriginalRange is true, explain that the offered slots are outside the requested period. For confirm_slot, finish with one direct yes-or-no question authorizing the stated operation for the selected slot. Do not present the selection as a completed operation.',
+          ] : []),
           `AUTHORITATIVE_BOOKING_FACTS=${JSON.stringify(facts)}`,
           `PRESENTATION_MEMORY=${JSON.stringify({ repeatedOutcome: repeated, count: repeated ? previous!.count : 0, previousReply: previous?.reply || null })}`,
         ].join('\n'), options.toneConfig),
-        messages: [{ role: 'user', content: JSON.stringify({ recentConversation: recent, latestCustomerText: options.latestText.slice(0, 1200) }) }],
+        messages: [{ role: 'user', content: JSON.stringify({ recentConversation: recent, latestCustomerText: options.latestText.slice(0, 1200), businessPresentationGuidance }) }],
         structuredOutput: { name: 'grounded_booking_reply', strict: true, schema: { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'], additionalProperties: false } },
       }),
       new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('Booking composition timeout')); }, options.timeoutMs ?? 8000); }),

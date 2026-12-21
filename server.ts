@@ -5343,7 +5343,7 @@ function formatAuthoritativeBookingContinuation(
     pending?.status === "awaiting_confirmation" &&
     pending.dateTime
   ) {
-    return formatSelectedSlotConfirmationPrompt(language);
+    return formatSelectedSlotConfirmationPrompt(language, pending.dateTime);
   }
   if (
     pending?.status === "awaiting_time_selection" &&
@@ -20336,8 +20336,9 @@ function formatSlotNoLongerAvailable(language: string, selectedTime: string | un
 function formatMissingBookingDetailsMessage(language: string, missing: Array<'name' | 'phone' | 'service'>, toneConfig?: unknown): string {
   return registerBookingPresentation(renderDeterministicMissingDetailsReply(language, missing, toneConfig), { kind: 'missing_contact', language, missing });
 }
-function formatSelectedSlotConfirmationPrompt(language: string): string {
-  return registerBookingPresentation(fallbackSelectedSlotConfirmationPrompt(language), { kind: 'confirm_slot', language });
+function formatSelectedSlotConfirmationPrompt(language: string, selectedStart: string): string {
+  const slots = bookingSlotPresentationLabels([`(ISO: ${selectedStart})`]);
+  return registerBookingPresentation(fallbackSelectedSlotConfirmationPrompt(language), { kind: 'confirm_slot', language, selectedStart, slots });
 }
 function formatChooseStoredSlotClarification(language: string): string {
   return registerBookingPresentation(fallbackChooseStoredSlotClarification(language), { kind: 'choose_slot', language });
@@ -20383,6 +20384,7 @@ async function composeBookingPresentationForTurn(params: {
   const result = await composeGroundedBookingReply({
     scope, facts: params.facts, fallback: params.fallback, history: params.history,
     latestText: params.text, toneConfig: params.businessConfig?.toneConfig, generate,
+    businessSystemPrompt: params.businessConfig?.systemPrompt ?? params.businessConfig?.system_prompt,
     languageMatches: (prose) => bookingPresentationLanguageMatches(prose, params.facts.language),
   });
   const validationDiagnostic = result.validationReason ? { validationReason: result.validationReason } : {};
@@ -28756,12 +28758,12 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     if (pending?.status === "awaiting_confirmation") {
       // Selection clears display offers; an empty list is not a calendar conflict.
       // Unrecognized replies need clarification, never an unvalidated availability claim.
+      const selectedSlot = findOwnedOfferedSlot(pending, String(pending.dateTime || ""));
+      const replyLanguage = getFlowReplyLanguage(pending.language, language, text);
       await replyAndRecord(
-        (findOwnedOfferedSlot(pending, String(pending.dateTime || ""))
-          ? formatSelectedSlotConfirmationPrompt
-          : formatChooseStoredSlotClarification)(
-            getFlowReplyLanguage(pending.language, language, text),
-          )
+        selectedSlot
+          ? formatSelectedSlotConfirmationPrompt(replyLanguage, selectedSlot.start)
+          : formatChooseStoredSlotClarification(replyLanguage)
       );
       return true;
     }

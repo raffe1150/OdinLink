@@ -181,7 +181,8 @@ assert.equal(validateGroundedBookingReply('Your name and phone number are saved.
 const ambiguous: BookingReplyFacts = { kind: 'ambiguous_service', language: 'en', services: ['Golden video', 'Video Consultation'] };
 assert.equal(validateGroundedBookingReply('Which service would you like: Golden video?', ambiguous, en), false); checks++;
 const slots: BookingReplyFacts = { kind: 'availability', language: 'en', slots: ['2026-09-02 09:00', '2026-09-02 10:30'] };
-assert.equal(validateGroundedBookingReply('Available: 2026-09-02 09:00. Which time would you like?', slots, en), true); checks++;
+assert.equal(validateGroundedBookingReply('Available: 2026-09-02 09:00 and 2026-09-02 10:30. Which time would you like?', slots, en), true); checks++;
+assert.equal(validateGroundedBookingReply('Available: 2026-09-02 09:00. Which time would you like?', slots, en), false); checks++;
 assert.equal(validateGroundedBookingReply('Available: 2026-09-02 09:30. Which time would you like?', slots, en), false); checks++;
 rejectsWith('Available: 2026-09-02 09:30. Which time would you like?', slots, en, 'slot_or_datetime_grounding');
 assert.equal(validateGroundedBookingReply('Available: 2026-09-02 09:00 and 2026-09-03 09:00. Which time would you like?', { ...slots, slots: ['2026-09-02 09:00', '2026-09-03 10:30'] }, en), false); checks++;

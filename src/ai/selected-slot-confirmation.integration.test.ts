@@ -605,6 +605,31 @@ assert.equal(hallucinatedCounters.databaseInsert, 0);
 assert.equal(hallucinatedResult.pending?.status, 'awaiting_time_selection');
 assert.equal(hallucinatedResult.pending?.dateTime ?? null, null);
 
+// An original composed prompt still leaves the selected slot awaiting customer confirmation.
+{
+  const prompt = 'That time works on our end. Would you like me to book Video Consultation for 2027-05-21 15:30?';
+  let promptCalls = 0;
+  const promptCounters = fixture(undefined, async (request: any) => {
+    const facts = JSON.parse(request.systemInstruction.match(/^AUTHORITATIVE_BOOKING_FACTS=(.*)$/m)[1]);
+    assert.equal(facts.kind, 'confirm_slot');
+    assert.deepEqual(facts.slots, ['2027-05-21 15:30']);
+    assert.equal(facts.service, 'Video Consultation');
+    assert.equal(request.tools, undefined);
+    promptCalls++;
+    return { text: JSON.stringify({ reply: prompt }), functionCalls: [] };
+  });
+  const sessionId = 'natural-selected-slot-prompt';
+  seedCanonicalAlternatives(sessionId);
+  const selected = await boundary.turn({ sessionId, platformName: 'telegram', recipientUserId: sessionId, now,
+    text: 'Friday the 21st at 15:30 for the Video Consultation.',
+    businessConfig: { ...businessConfig, services: [{ name: 'Video Consultation', duration: 30 }] } });
+  assert.equal(promptCalls, 1);
+  assert.equal(selected.replies[0], prompt);
+  assert.equal(selected.pending?.status, 'awaiting_confirmation');
+  assert.equal(promptCounters.calendarCreate, 0);
+  assert.equal(promptCounters.databaseInsert, 0);
+}
+
 // Verified completion keeps the deterministic structured confirmation in the
 // durable outbox and replays it without any final model call or duplicate write.
 for (const language of ['en', 'sv', 'de', 'es', 'fa', 'ar']) {
