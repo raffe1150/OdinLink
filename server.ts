@@ -6316,6 +6316,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
   catch { return { text: routedText, decision: null, legacyBookingFallback: routing.mode !== 'shadow' }; }
   const appointmentOwner = routingAppointmentOwner(sessionId, config, channel, event.recipient);
   if (routing.mode !== 'shadow') {
+    await restoreRescheduleOffer(appointmentOwner, config);
     const decision = await deterministicAppointmentReply(appointmentOwner, pending, routedText);
     if (decision) return { text: routedText, decision, sessionId, businessId, config };
   }
@@ -7895,6 +7896,8 @@ type RescheduleContext = {
   lockedReplyLanguage: string;
   language: string;
   lastOperation: RescheduleOperation;
+  confirmationId?: string;
+  serializedOffer?: string;
   createdAt: number;
   savedAt: number;
 };
@@ -8696,6 +8699,84 @@ function ownedCompletedReschedule(owner: AppointmentStateOwner) {
 
 function clearRescheduleContext(sessionId: string) {
   delete rescheduleContexts[sessionId];
+}
+
+const testRescheduleOffers = new Map<string, string>();
+
+function rescheduleOfferStorageId(owner: AppointmentStateOwner): string {
+  return `reschedule_${crypto.createHash("sha256")
+    .update(JSON.stringify([owner.businessId, owner.platform, owner.userId, owner.sessionId])).digest("hex").slice(0, 48)}`;
+}
+
+function scopedRescheduleOffer(owner: AppointmentStateOwner) {
+  const match = (query: any) => query.eq("user_id", rescheduleOfferStorageId(owner))
+    .eq("business_id", owner.businessId).eq("platform", `operation:${owner.platform}`);
+  const table = () => supabase!.from("appointments_leads");
+  return { match, table };
+}
+
+async function readRescheduleOffer(owner: AppointmentStateOwner): Promise<string | null> {
+  if (process.env.NODE_ENV === "test") return testRescheduleOffers.get(rescheduleOfferStorageId(owner)) ?? null;
+  if (!supabase) return null;
+  const { match, table } = scopedRescheduleOffer(owner);
+  const { data, error } = await match(table().select("ai_summary")).maybeSingle();
+  if (error) throw error;
+  return data?.ai_summary ?? null;
+}
+
+async function replaceRescheduleOffer(owner: AppointmentStateOwner, previous: string | null, next: string | null): Promise<boolean> {
+  const key = rescheduleOfferStorageId(owner);
+  if (process.env.NODE_ENV === "test") {
+    if ((testRescheduleOffers.get(key) ?? null) !== previous) return false;
+    if (next === null) return testRescheduleOffers.delete(key);
+    testRescheduleOffers.set(key, next);
+    return true;
+  }
+  if (!supabase) return false;
+  const { match, table } = scopedRescheduleOffer(owner);
+  if (previous === null) {
+    if (next === null) return false;
+    const { error } = await table().insert({ user_id: key, business_id: owner.businessId,
+      platform: `operation:${owner.platform}`, ai_summary: next });
+    return !error;
+  }
+  const query = next === null ? table().delete() : table().update({ ai_summary: next });
+  const { data, error } = await match(query).eq("ai_summary", previous).select("user_id").maybeSingle();
+  return !error && data?.user_id === key;
+}
+
+async function persistRescheduleOffer(owner: AppointmentStateOwner, config: any): Promise<boolean> {
+  const context = ownedRescheduleContext(owner);
+  if (!context?.selectedNewStartTime || context.lastOperation !== "awaiting_confirmation") return false;
+  const previous = await readRescheduleOffer(owner);
+  const processingAt = previous ? Number(JSON.parse(previous).processingAt || 0) : 0;
+  if (processingAt && Date.now() - processingAt <= RESCHEDULE_CONTEXT_TTL_MS) return false;
+  const confirmationId = crypto.randomUUID();
+  const appointment = { ...context.appointment, customerName: undefined, phone: undefined };
+  const raw = JSON.stringify({ configVersion: makeBusinessConfigVersion(config),
+    context: { ...context, appointment, confirmationId, serializedOffer: undefined, verifiedPhone: undefined } });
+  if (!await replaceRescheduleOffer(owner, previous, raw)) return false;
+  context.confirmationId = confirmationId;
+  context.serializedOffer = raw;
+  return true;
+}
+
+async function restoreRescheduleOffer(owner: AppointmentStateOwner, config: any): Promise<void> {
+  if (getRescheduleContext(owner.sessionId) || getCancellationContext(owner.sessionId)) return;
+  try {
+    const raw = await readRescheduleOffer(owner);
+    if (!raw) return;
+    const { configVersion, context, processingAt } = JSON.parse(raw) as {
+      configVersion: string; context?: RescheduleContext; processingAt?: number };
+    const storedOwner = { ...owner, identityKey: context?.identityKey };
+    if (processingAt || configVersion !== makeBusinessConfigVersion(config) || !context?.confirmationId ||
+      context.lastOperation !== "awaiting_confirmation" || !context.selectedNewStartTime || isRescheduleContextStale(context) ||
+      !rescheduleContextOwnerMatches(context, owner, storedOwner) || getRescheduleContext(owner.sessionId)) return;
+    saveAppointmentStateOwner(owner.sessionId, owner, context.identityKey);
+    rescheduleContexts[owner.sessionId] = { ...context, serializedOffer: raw };
+  } catch {
+    // An unreadable offer supplies no permission to mutate.
+  }
 }
 
 function semanticAppointmentIntent(intent: 'cancellation' | 'reschedule', text?: string): boolean | null {
@@ -18289,7 +18370,7 @@ function scopedSlotBookingReceipts(businessId: string, channel: string, customer
 }
 
 async function settledSlotHasVacatedAppointment(
-  reservation: Pick<SlotReservationHandle, "businessId" | "startTime" | "endTime" | "operationId" | "customerKey">,
+  reservation: Pick<SlotReservationHandle, "businessId" | "calendarIdentity" | "startTime" | "endTime" | "operationId" | "customerKey">,
 ): Promise<boolean> {
   const local = process.env.NODE_ENV === "test";
   const { businessId, operationId, customerKey } = reservation;
@@ -18339,7 +18420,21 @@ async function settledSlotHasVacatedAppointment(
     parseAtomicClaimState((await supabase!.from("appointments_leads").select("ai_summary")
       .eq("business_id", businessId).eq("platform", `idempotency:${channel}`)
       .eq("user_id", `resop_${key.slice(0, 48)}`).maybeSingle()).data?.ai_summary);
-  return claim?.type === "reschedule_operation_claim" && claim.status === "completed";
+  if (claim?.type === "reschedule_operation_claim" && claim.status === "completed") return true;
+  // Offer-scoped move claims have different keys. The exact destination
+  // reservation is settled only after the provider and database move verify.
+  const destination = { businessId, calendarIdentity: reservation.calendarIdentity,
+    startTime: new Date(currentStart).toISOString(), endTime: new Date(currentEnd).toISOString() };
+  const expectedMove = crypto.createHash("sha256").update(move).digest("hex");
+  if (local) {
+    const row = testSlotReservations.get(slotReservationMemoryKey(destination));
+    return row?.status === "settled" && row.operationId === expectedMove && row.customerKey === customerKey;
+  }
+  const { data, error } = await supabase!.from("booking_slot_reservations").select("operation_id")
+    .eq("business_id", Number(businessId)).eq("calendar_identity", destination.calendarIdentity)
+    .eq("start_time", destination.startTime).eq("end_time", destination.endTime)
+    .eq("customer_key", customerKey).eq("operation_id", expectedMove).eq("status", "settled").maybeSingle();
+  return !error && data?.operation_id === expectedMove;
 }
 
 async function releaseVacatedSlot(
@@ -20359,6 +20454,9 @@ async function handleUnifiedBookingEngine(params: UnifiedBookingEngineParams): P
     // A queued turn must not suppress the reply of the turn that currently
     // owns this serialized conversation.
     latestUnifiedBookingTurn.set(params.sessionId, turnToken);
+    const appointmentOwner = routingAppointmentOwner(params.sessionId, params.businessConfig, params.platformName, params.recipientUserId);
+    await restoreRescheduleOffer(appointmentOwner, params.businessConfig);
+    const previousOffer = ownedRescheduleContext(appointmentOwner)?.serializedOffer;
     try {
       return await runBookingPresentationScope(() => executePreparedLiteralTurn({
       ...params,
@@ -20408,6 +20506,9 @@ async function handleUnifiedBookingEngine(params: UnifiedBookingEngineParams): P
       },
       }));
     } finally {
+      if (previousOffer && ownedRescheduleContext(appointmentOwner)?.serializedOffer !== previousOffer) {
+        await replaceRescheduleOffer(appointmentOwner, previousOffer, null).catch(() => undefined);
+      }
       if (latestUnifiedBookingTurn.get(params.sessionId) === turnToken) {
         latestUnifiedBookingTurn.delete(params.sessionId);
       }
@@ -23152,6 +23253,22 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     return true;
   };
 
+  let lockedRescheduleOffer: string | null = null;
+  const publishRescheduleOffer = async (lockedLanguage: string, selected: string): Promise<boolean> => {
+    const saved = await persistRescheduleOffer(currentAppointmentStateOwner, businessConfig).catch(() => false);
+    if (!saved) {
+      clearRescheduleContext(sessionId);
+      await replyAndRecord(formatRescheduleFailure(lockedLanguage));
+      return true;
+    }
+    const raw = getRescheduleContext(sessionId)?.serializedOffer;
+    if (!await replyAndRecord(formatRescheduleConfirmation(lockedLanguage, selected)).catch(() => false)) {
+      if (raw) await replaceRescheduleOffer(currentAppointmentStateOwner, raw, null).catch(() => undefined);
+      clearRescheduleContext(sessionId);
+    }
+    return true;
+  };
+
   const prepareRescheduleTarget = async (
     appointment: any,
     requestedDate: string,
@@ -23298,8 +23415,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           lastOfferedTime: requestedTime,
           lastOperation: "awaiting_confirmation"
         });
-        await replyAndRecord(formatRescheduleConfirmation(lockedLanguage, ownedSlot.start));
-        return true;
+        return publishRescheduleOffer(lockedLanguage, ownedSlot.start);
       }
     }
 
@@ -23403,8 +23519,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           lastOfferedTime: selectedTime,
           lastOperation: "awaiting_confirmation"
         });
-        await replyAndRecord(formatRescheduleConfirmation(lockedLanguage, selectedNewStartTime));
-        return true;
+        return publishRescheduleOffer(lockedLanguage, selectedNewStartTime);
       }
     }
     rememberRescheduleContext(sessionId, appointment, lockedLanguage, requestedDate, requestedTime, {
@@ -23497,6 +23612,14 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       return true;
     }
 
+    if (Date.parse(liveAppointment.start) !== Date.parse(context.appointment.start) ||
+      Date.parse(liveAppointment.end) !== Date.parse(context.appointment.end) ||
+      Date.parse(liveAppointment.start) === candidateStartMs) {
+      clearRescheduleContext(sessionId);
+      await replyAndRecord(formatStaleAppointmentStateMessage(lockedLanguage));
+      return true;
+    }
+
     const duration = context.serviceDuration || getAppointmentDurationMinutes(liveAppointment);
     const selectedDate = stockholmDateString(new Date(ensureStockholmOffset(candidateIso)));
     const selectedOwnedOffer = (context.ownedOfferedSlots || []).find(
@@ -23560,7 +23683,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       tenantScope: String(getBusinessIdFromConfig(businessConfig) || ""),
       businessId: String(getBusinessIdFromConfig(businessConfig) || ""),
       platform: platformName,
-      exactId: rescheduleOperationId
+      exactId: context.confirmationId ? `${rescheduleOperationId}|offer:${context.confirmationId}` : rescheduleOperationId
     });
     if (!operationClaim.claimed) {
       console.log("[Idempotency] Duplicate reschedule confirmation suppressed.", {
@@ -23645,6 +23768,21 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       lastOperation: "updating"
     });
 
+    const raw = context.serializedOffer;
+    const processingOffer = raw ? JSON.stringify({ ...JSON.parse(raw), processingAt: Date.now() }) : null;
+    const sourceEvent = await adapter.getEventById(currentEventId).catch(() => null);
+    if (!sourceEvent || String(sourceEvent.id) !== currentEventId ||
+      Date.parse(getEventStartIso(sourceEvent)) !== Date.parse(liveAppointment.start) ||
+      Date.parse(getEventEndIso(sourceEvent)) !== Date.parse(liveAppointment.end) ||
+      (raw && !await replaceRescheduleOffer(currentAppointmentStateOwner, raw, processingOffer).catch(() => false))) {
+      await releaseDurableSlotReservation(rescheduleSlotReservation);
+      await settleAtomicOperation(operationClaim, "failed");
+      clearRescheduleContext(sessionId);
+      await replyAndRecord(formatRescheduleFailure(lockedLanguage));
+      return true;
+    }
+
+    lockedRescheduleOffer = processingOffer;
     const oldStartIso = String(liveAppointment.start || context.originalStartTime || "");
     const oldEndIso = String(liveAppointment.end || "");
     const newStartIso = new Date(candidateStartMs).toISOString();
@@ -24086,7 +24224,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         return true;
       }
       if (confirmsRescheduleTarget(text, priorityReschedule)) {
-        return executeConfirmedReschedule(priorityReschedule);
+        return await executeConfirmedReschedule(priorityReschedule);
       }
 
       const latestExplicitDate = resolveExplicitBookingDate(rescheduleTargetText(text));
@@ -24980,7 +25118,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       }
 
       if (confirmsRescheduleTarget(text, activeReschedule)) {
-        return executeConfirmedReschedule(activeReschedule);
+        return await executeConfirmedReschedule(activeReschedule);
       }
       if (isRescheduleConfirmation(text) && !resolveExplicitBookingDate(rescheduleTargetText(text))) {
         await replyAndRecord(formatChooseRescheduleTime(lockedLanguage));
@@ -28657,6 +28795,10 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     recordDeterministicBookingFailure(recoveryCategory);
     await replyAndRecord(formatDeterministicRecovery(recoveryCategory, languageAfterError));
     return true;
+  } finally {
+    if (lockedRescheduleOffer) {
+      await replaceRescheduleOffer(currentAppointmentStateOwner, lockedRescheduleOffer, null).catch(() => undefined);
+    }
   }
 }
 
@@ -40289,6 +40431,7 @@ export const priority1hUnifiedEngineTestBoundary = {
     unifiedBookingTurnTails.clear();
     latestUnifiedBookingTurn.clear();
     atomicClaims.clear();
+    testRescheduleOffers.clear();
     testSlotReservations.clear();
     testBookingResultOutbox.clear();
     supabase = null;
@@ -40332,6 +40475,13 @@ export const priority1hUnifiedEngineTestBoundary = {
         lastOperation: selected ? "awaiting_confirmation" : "awaiting_target",
       });
     }
+  },
+  dropRescheduleSessionMemory(sessionId: string) {
+    if (process.env.NODE_ENV !== "test") throw new Error("Test-only");
+    clearAppointmentConversationState(sessionId);
+    delete recentlyCompletedReschedules[sessionId];
+    delete chatSessions[sessionId];
+    delete chatLanguages[sessionId];
   },
   appointmentOperationState(sessionId: string) {
     if (process.env.NODE_ENV !== 'test') throw new Error('Test-only');

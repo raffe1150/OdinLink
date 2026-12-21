@@ -39,7 +39,7 @@ const nonActions = [
 ] as const;
 
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string; originalDay?: string; originalStart?: string; now?: string },
+  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string; alternateRequest?: string; originalDay?: string; originalStart?: string; now?: string },
   channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database',
   lifecycle?: { booking: string; move: string; cancel: string }) {
   boundary.reset();
@@ -118,7 +118,8 @@ function fixture(t: TestContext, row: typeof examples[number],
             referencesResolved: false, languageSwitch: false, bookingRequest: { serviceMention: intent === 'new_booking' ? 'Frame fitting' : '', affirmative },
             mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, evidence: [{ quote: message, intent }] } };
         }
-        const initial = initialRequest && normalizeConversationText(message) === normalizeConversationText(initialRequest.text);
+        const initial = initialRequest && [initialRequest.text, initialRequest.alternateRequest].some(
+          request => request && normalizeConversationText(message) === normalizeConversationText(request));
         const isReason = !initial && message !== row.yes && message !== row.no;
         const primaryIntent = initial ? initialRequest.intent : isReason ? initialRequest?.followUpIntent ?? 'cancellation'
           : message === row.yes ? 'confirmation' : 'clarification';
@@ -533,6 +534,40 @@ for (const [language, , confirm] of moveExamples) {
     assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
   });
 }
+
+for (const [language, request, confirm] of moveExamples) {
+  test(`native Telegram/${language}: another worker restores the exact reschedule offer`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'lookup', { text: request, intent: 'reschedule', followUpIntent: 'reschedule',
+      originalDay: '2026-07-03' });
+    await f.turn(request);
+    assert.equal(boundary.appointmentOperationState(f.sessionId).phase, 'awaiting_reschedule_confirmation');
+    boundary.dropRescheduleSessionMemory(f.sessionId);
+    await f.turn(confirm);
+    assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart }, f.replies.at(-1));
+    boundary.dropRescheduleSessionMemory(f.sessionId);
+    await f.turn(row.yes + '.');
+    assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
+  });
+}
+
+test('native Telegram: fresh consent can return to a previous destination without replaying the old move', async t => {
+  const request = 'Can you move my appointment from 17:00 to 18:15 tomorrow?';
+  const alternateRequest = 'Can you move my appointment to 17:00 tomorrow?';
+  const row = examples.find(example => example.language === 'en')!;
+  const f = fixture(t, row, 'lookup', { text: request, intent: 'reschedule', followUpIntent: 'reschedule', alternateRequest });
+  await f.turn(request);
+  await f.turn('yes.');
+  assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
+  await f.turn(alternateRequest);
+  await f.turn('yes.');
+  assert.deepEqual(f.moved(), { calendarStart: oldStart, databaseStart: oldStart });
+  await f.turn(request);
+  await f.turn('yes.');
+  assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
+  await f.turn('yes.');
+  assert.deepEqual(f.actions, ['move_calendar', 'move_database', 'move_calendar', 'move_database', 'move_calendar', 'move_database']);
+});
 
 test('native Telegram Arabic: a different clock in an affirmative reply needs fresh confirmation', async t => {
   const change = 'نعم، من فضلك انقل موعدي إلى الساعة 18:30.';
