@@ -161,9 +161,20 @@ function detectGrammaticalLatinLanguage(text: string): SupportedLanguage | null 
     : null;
 }
 
+export function detectArabicScriptLanguageEvidence(text: string): 'fa' | 'ar' | null {
+  const raw = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
+  if (/[پچژگۀکی]/u.test(raw) ||
+      /(?<![\p{L}\p{M}])(?:برام|برات|واسم|مناسبه|هست(?:م|ی|یم|ید|ند)?|برای|مشاوره|شماره|رزرو|فردا)(?![\p{L}\p{M}])/u.test(raw) ||
+      /(?<![\p{L}\p{M}])(?:می|نمی)\s*(?=\p{L})/u.test(raw)) return 'fa';
+  if (/[أإؤةىيك]/u.test(raw) ||
+      /(?<![\p{L}\p{M}])(?:هل|حجز|موعد|متاح|الساعة|نعم|لا|مرحبا|اسمي|عندكم)(?![\p{L}\p{M}])/u.test(raw)) return 'ar';
+  return null;
+}
+
 function detectLanguage(text: string, active?: SupportedLanguage): SupportedLanguage {
-  if (/[أإؤئءةىيك]/u.test(text) || /(?:هل|لديكم|حجز|متاح|الساعة|يوم|الجمعة|سبتمبر)/u.test(text)) return 'ar';
-  if (/[\u0600-\u06ff]/u.test(text)) return 'fa';
+  const scriptLanguage = detectArabicScriptLanguageEvidence(text);
+  if (scriptLanguage) return scriptLanguage;
+  if (/\p{Script=Arabic}/u.test(text)) return active === 'fa' || active === 'ar' ? active : 'fa';
   const grammaticalLanguage = detectGrammaticalLatinLanguage(text);
   if (grammaticalLanguage) return grammaticalLanguage;
   if (/\b(?:jag|vill|boka|fredag|före|efter|klockan|mellan|tider?|lediga?)\b/iu.test(text)) return 'sv';
@@ -476,6 +487,11 @@ const SPOKEN_CLOCK_HOUR = new RegExp(
   String.raw`(?<![\p{L}\p{M}])((?:at|after|before|klockan|kl\.?|efter|före|um|nach|vor|a las?|después de las?|antes de las?|saat|ساعت|الساعة|ساعة)\s+)(${[...CLOCK_HOUR_BY_WORD.keys()].sort((a, b) => b.length - a.length).join('|')})(?=\s+(?:uhr\s+)?(?:am|pm|${CLOCK_DAYPART})(?![\p{L}\p{M}]))`, 'gu',
 );
 
+// A negated availability clause reverses the requested boundary and includes
+// the stated time. Require the availability verb to be adjacent to the clock.
+const NEGATED_AVAILABILITY_BEFORE_CLOCK = /(?:\b(?:i (?:can['’]t|cannot|can not) (?:come|arrive|make it)|(?:jag )?kan inte (?:komma|hinna)|no puedo (?:llegar|ir|asistir))|لا\s+(?:أستطيع|يمكنني)\s+(?:الحضور|المجيء))\s*$/iu;
+const NEGATED_AVAILABILITY_AFTER_CLOCK = /^\s*[,،]?\s*(?:نمی\s*(?:رسم|توانم\s+(?:بیایم|برسم))(?![\p{L}\p{M}])|(?:kann ich nicht|kann ich nicht mehr)\s+(?:kommen|da sein)\b)/iu;
+
 export function parseTimeConstraint(text: string): NormalizedTimeConstraint | undefined {
   // Preserve the legacy daypart parser on ordinary turns. During explicit
   // broadening, restated dayparts must reach normalization before `none` wins.
@@ -483,11 +499,11 @@ export function parseTimeConstraint(text: string): NormalizedTimeConstraint | un
   const raw = normalizeTranscribedText(text)
     .toLowerCase()
     .replace(/[\u064B-\u065F\u0670]/gu, '')
+    .replace(/(?<![\p{L}\p{M}])بعد\s*(?:از|ال)\s*ظهر(?![\p{L}\p{M}])/gu, 'afternoon')
     .replace(SPOKEN_CLOCK_HOUR, (_match, marker, hour) => marker + CLOCK_HOUR_BY_WORD.get(hour))
     .replace(/(\d)\s+uhr\s+(?=nachmittags?|abends?)/gu, '$1 ')
-    .replace(/بعد\s*(?:از|ال)\s*ظهر/gu, match => broadensAvailability ? 'afternoon' : match)
     .replace(/\bnoon\b/giu, '12:00')
-    .replace(/ظهر/gu, '12:00');
+    .replace(/(?<![\p{L}\p{M}])ظهر(?![\p{L}\p{M}])/gu, '12:00');
 
   if (!raw || /\[(?:unclear|نامفهوم)\]/iu.test(raw)) return undefined;
 
@@ -580,8 +596,16 @@ export function parseTimeConstraint(text: string): NormalizedTimeConstraint | un
     const value = clockToMinutes(match[1], match[2], match[3], match[4]);
     if (value === null) return undefined;
 
-    if (kind === 'before') {
-      return { kind, endMinutes: value, endInclusive, confidence: 'high' };
+    if (kind === 'before' || kind === 'after') {
+      const index = match.index ?? 0;
+      const negated = NEGATED_AVAILABILITY_BEFORE_CLOCK.test(raw.slice(0, index)) ||
+        NEGATED_AVAILABILITY_AFTER_CLOCK.test(raw.slice(index + match[0].length));
+      if (negated) {
+        return kind === 'before'
+          ? { kind: 'from', startMinutes: value, startInclusive: true, endInclusive: false, confidence: 'high' }
+          : { kind: 'before', endMinutes: value, endInclusive: true, confidence: 'high' };
+      }
+      if (kind === 'before') return { kind, endMinutes: value, endInclusive, confidence: 'high' };
     }
 
     return {
@@ -1038,7 +1062,7 @@ export function availabilityFieldsFromConstraint(constraint: NormalizedTimeConst
   const clock = (minutes?: number) => minutes === undefined ? undefined : `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
   if (constraint.kind === 'exact') return { kind: 'exact_time', exactTime: clock(constraint.startMinutes) };
   if (constraint.kind === 'between') return { kind: 'time_window', minTime: clock(constraint.startMinutes), maxTime: clock(constraint.endMinutes) };
-  if (constraint.kind === 'before') return { kind: 'time_boundary', timeBoundary: { kind: 'exclusive_upper', time: clock(constraint.endMinutes) } };
+  if (constraint.kind === 'before') return { kind: 'time_boundary', timeBoundary: { kind: constraint.endInclusive ? 'inclusive_upper' : 'exclusive_upper', time: clock(constraint.endMinutes) } };
   if (constraint.kind === 'after') return { kind: 'time_boundary', timeBoundary: { kind: 'exclusive_lower', time: clock(constraint.startMinutes) } };
   if (constraint.kind === 'from') return { kind: 'time_boundary', timeBoundary: { kind: 'inclusive_lower', time: clock(constraint.startMinutes) } };
   return { kind: 'daypart', daypart: constraint.kind, minTime: clock(constraint.startMinutes), maxTime: clock(constraint.endMinutes) };

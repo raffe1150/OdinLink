@@ -247,7 +247,7 @@ import {
   selectTelegramDeliveryMode,
   type TelegramReplyPreference,
 } from "./src/ai/channel-reliability";
-import { applyNormalizedRequestToPending, availabilityFieldsFromConstraint, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
+import { applyNormalizedRequestToPending, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
 import {
@@ -1769,6 +1769,7 @@ type Priority1hTestDependencies = {
   recordAppointment?: (params: any) => Promise<any | null>;
   validateAppointment?: (appointment: any) => Promise<any | null>;
   readAppointmentLookupRows?: (businessId: string, from: string, to: string) => Promise<any[]>;
+  readSlotReservationAppointment?: (bookingId: string) => Promise<any | null>;
   updateAppointmentRow?: (appointment: any, start: string, end: string) => Promise<any | null>;
   cancelAppointmentRow?: (appointment: any) => Promise<any | null>;
   claimOperation?: (params: any) => Promise<any>;
@@ -18254,6 +18255,40 @@ function slotReservationMemoryKey(params: Pick<SlotReservationHandle, "businessI
   return `${params.businessId}|${params.calendarIdentity}|${new Date(params.startTime).toISOString()}|${new Date(params.endTime).toISOString()}`;
 }
 
+async function settledSlotHasCancelledAppointment(
+  reservation: Pick<SlotReservationHandle, "businessId" | "startTime" | "endTime" | "operationId" | "customerKey">,
+): Promise<boolean> {
+  const local = process.env.NODE_ENV === "test";
+  const { businessId, operationId, customerKey, startTime, endTime } = reservation;
+  if (!local && !supabase) return false;
+  const receipt = local ? testBookingResultOutbox.get(operationId) : (await supabase!
+    .from("booking_result_outbox")
+    .select("booking_id,business_id,channel,customer_id,status")
+    .eq("operation_id", operationId)
+    .eq("business_id", Number(businessId))
+    .maybeSingle()).data;
+  if (!receipt || !["delivered", "cancelled"].includes(receipt.status) ||
+    String(receipt.business_id) !== businessId || `${receipt.channel}:${receipt.customer_id}` !== customerKey) return false;
+
+  const start = new Date(startTime).toISOString();
+  const end = new Date(endTime).toISOString();
+  const appointment = local ? await priority1hTestDependencies?.readSlotReservationAppointment?.(String(receipt.booking_id)) :
+    (await supabase!.from("appointments")
+      .select("id,business_id,platform,user_id,start_time,end_time,status")
+      .eq("id", receipt.booking_id)
+      .eq("business_id", Number(businessId))
+      .eq("platform", receipt.channel)
+      .eq("user_id", receipt.customer_id)
+      .eq("start_time", start)
+      .eq("end_time", end)
+      .eq("status", "cancelled")
+      .maybeSingle()).data;
+  return Boolean(appointment && String(appointment.id) === String(receipt.booking_id) &&
+    String(appointment.business_id) === businessId && appointment.status === "cancelled" &&
+    appointment.platform === receipt.channel && String(appointment.user_id) === receipt.customer_id &&
+    Date.parse(appointment.start_time) === Date.parse(start) && Date.parse(appointment.end_time) === Date.parse(end));
+}
+
 async function claimDurableSlotReservation(params: {
   businessId: string;
   calendarIdentity: string;
@@ -18272,18 +18307,11 @@ async function claimDurableSlotReservation(params: {
     if (process.env.NODE_ENV !== "test") return fallback;
     const key = slotReservationMemoryKey(params);
     const existing = testSlotReservations.get(key);
-    if (
-      existing &&
-      existing.status !== "released" &&
-      (
-        existing.status === "settled" ||
-        (
-          existing.status === "reserved" &&
-          existing.operationId !== params.operationId &&
-          Date.parse(String(existing.expiresAt || "")) > Date.now()
-        )
-      )
-    ) return fallback;
+    if (existing?.status === "settled" &&
+      (existing.operationId === params.operationId || !await settledSlotHasCancelledAppointment(existing) ||
+        testSlotReservations.get(key) !== existing)) return fallback;
+    if (existing?.status === "reserved" && existing.operationId !== params.operationId &&
+      Date.parse(String(existing.expiresAt || "")) > Date.now()) return fallback;
     const claimed = { ...fallback, claimed: true, status: "reserved" as const };
     testSlotReservations.set(key, claimed);
     return claimed;
@@ -18298,9 +18326,33 @@ async function claimDurableSlotReservation(params: {
     p_customer_key: params.customerKey,
     p_expires_at: expiresAt,
   });
-  if (error || !Array.isArray(data) || !data[0]) {
-    if (error) console.error("[SlotReservation] claim failed closed.", { code: String(error.code || "storage_error") });
+  if (error) {
+    console.error("[SlotReservation] claim failed closed.", { code: String(error.code || "storage_error") });
     return fallback;
+  }
+  if (!Array.isArray(data) || !data[0]) {
+    const exactReservation = () => supabase!.from("booking_slot_reservations");
+    const start = new Date(params.startTime).toISOString();
+    const end = new Date(params.endTime).toISOString();
+    const { data: settled, error: readError } = await exactReservation().select("operation_id,customer_key")
+      .eq("business_id", Number(params.businessId)).eq("calendar_identity", params.calendarIdentity)
+      .eq("start_time", start).eq("end_time", end).eq("status", "settled").maybeSingle();
+    if (readError || !settled || settled.operation_id === params.operationId ||
+      !await settledSlotHasCancelledAppointment({ ...params, operationId: settled.operation_id, customerKey: settled.customer_key })) {
+      return fallback;
+    }
+    // A competing claimant must still see the same settled operation. The
+    // normal exact calendar read runs again after this conditional claim.
+    const { data: reclaimed, error: reclaimError } = await exactReservation()
+      .update({ operation_id: params.operationId, customer_key: params.customerKey, status: "reserved",
+        expires_at: expiresAt, updated_at: new Date().toISOString() })
+      .eq("business_id", Number(params.businessId)).eq("calendar_identity", params.calendarIdentity)
+      .eq("start_time", start).eq("end_time", end).eq("status", "settled")
+      .eq("operation_id", settled.operation_id).eq("customer_key", settled.customer_key)
+      .select("operation_id").maybeSingle();
+    return !reclaimError && reclaimed?.operation_id === params.operationId
+      ? { ...fallback, claimed: true, status: "reserved" }
+      : fallback;
   }
   return {
     ...fallback,
@@ -27649,12 +27701,20 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         return true;
       }
 
-      const exactBookingOperationId = [
+      const legacyBookingOperationId = [
         currentBookingSlotOwner.userId,
         String(pending.service || ""),
         new Date(finalIso).toISOString(),
         new Date(exactCheck.endIso).toISOString()
       ].join("|");
+      const legacyIdentity = crypto.createHash("sha256").update(legacyBookingOperationId).digest("hex");
+      // An owned offer is persisted with the pending booking. A fresh offer
+      // can authorize the same slot after cancellation; retries of this offer
+      // still use the same claim. Keep existing in-flight legacy claims intact.
+      const exactBookingOperationId = pending.operationIdentity === legacyIdentity ||
+        !Number.isFinite(selectedOwnedSlot!.generatedAt) || selectedOwnedSlot!.generatedAt <= 0
+        ? legacyBookingOperationId
+        : `${legacyBookingOperationId}|offer:${selectedOwnedSlot!.generatedAt}`;
       const operationIdentity = crypto.createHash("sha256").update(exactBookingOperationId).digest("hex");
       if (pending.operationIdentity && pending.operationIdentity !== operationIdentity) {
         console.error("[BookingOperationIdentity]", { correlationId: bookingCorrelationId, businessId: currentBookingSlotOwner.businessId, channel: platformName, identityMatch: false });
@@ -29545,10 +29605,11 @@ function detectUserLanguage(text: string, fallbackToEnglish = true): string | nu
   if (!raw) return fallbackToEnglish ? "en" : null;
   const lower = raw.toLowerCase();
 
-  // Explicit Arabic/Persian script checks first.
-  // Important: Arabic and Persian share Unicode ranges, so we must not default all Arabic-script
-  // messages to Persian. This was causing Arabic conversations to flip into Persian after tool calls.
-  if (/[\u0600-\u06FF]/.test(raw)) {
+  const scriptLanguage = detectArabicScriptLanguageEvidence(raw);
+  if (scriptLanguage) return scriptLanguage;
+  // This fallback is for display when there is no language lock. The strong
+  // detector requires language-specific evidence before replacing a lock.
+  if (/\p{Script=Arabic}/u.test(raw)) {
     const hasPersianSpecificChars = /[پچژگۀک‌ی]/u.test(raw);
     const hasPersianWords = /(سلام|ممنون|مرسی|سپاس|میخوام|می‌خوام|رزرو|وقت|شنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه|شماره|موبایل|اسمم|نامم|برای|خوبه|بله|آره)/u.test(raw);
     const hasArabicSpecificWords = /(مرحب|أهلا|اهلا|السلام|شكرا|شكرًا|موعد|حجز|احجز|أحجز|علاج|جلسة|الجسم|كامل|الساعة|مساء|صباح|نعم|لا|الخميس|الاثنين|الثلاثاء|الأربعاء|الاربعاء|الجمعة|السبت|الأحد|الاحد|القادم|هاتفي|رقمي|اسمي|إسمي|اسمه|جوال|المحمول)/u.test(raw);
@@ -29662,7 +29723,7 @@ function hasStrongLanguageEvidence(language: string, text?: string): boolean {
     return unicodeWordPattern(/\b(hola|quiero|quisiera|me\s+gustaría|me\s+gustaria|tienen|tiene|hay|hora|horas|disponible|disponibles|cita|reservar|reserva|tratamiento|después|despues|antes|agosto|lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo|mi\s+nombre|mi\s+teléfono|mi\s+telefono|la\s+próxima|la\s+proxima)\b/i).test(lower);
   }
   if (language === "fa") {
-    return /[پچژگۀک‌ی]/u.test(raw) ||
+    return detectArabicScriptLanguageEvidence(raw) === "fa" ||
       hasStrongLatinPersianEvidence(raw) ||
       unicodeWordPattern(/\b(salam|mikham|mikhastam|baraye|vaght|saat|sate|doshanbe|seshanbe|chaharshanbe|panjshanbe|jome|shanbe|yekshanbe|esme|esmam|shomare|shomaram|telefonam)\b/i).test(lower);
   }
@@ -29798,10 +29859,8 @@ function detectStrongLatestLanguageEvidence(text?: string, businessConfig?: any)
   const raw = source.toLowerCase();
   if (!raw) return null;
 
-  if (/[\u0600-\u06FF]/.test(raw)) {
-    if (/[پچژگکی]/u.test(raw) || /(?:^|[^\p{L}\p{N}])(?:برای|مشاوره|شماره)(?=$|[^\p{L}\p{N}])/u.test(raw) || /(?:^|[^\p{L}\p{N}])(?:می|نمی)(?:‌|\s)*(?=[\p{L}])/u.test(raw)) return { language: "fa", branch: "arabic_script" };
-    return { language: "ar", branch: "arabic_script" };
-  }
+  const scriptLanguage = detectArabicScriptLanguageEvidence(raw);
+  if (scriptLanguage) return { language: scriptLanguage, branch: "arabic_script" };
 
   // Standalone "man" is shared by German, Swedish, English and Finglish.
   // The weighted detector still counts it when other Persian markers corroborate it.

@@ -505,3 +505,25 @@ for (const [phrase, minutes] of [
 }
 
 assert.equal(parseTimeConstraint('How do I pay after one week?'), undefined);
+
+for (const text of [
+  'قبل از ساعت پنج بعد از ظهر نمی‌توانم برسم',
+  'I cannot arrive before five in the afternoon',
+  'Jag kan inte komma före klockan 17:00',
+  'Vor 17:00 Uhr kann ich nicht kommen',
+  'No puedo llegar antes de las cinco de la tarde',
+  'لا أستطيع الحضور قبل الساعة الخامسة عصراً',
+]) {
+  const constraint = parseTimeConstraint(text);
+  assert.deepEqual(constraint && availabilityFieldsFromConstraint(constraint), {
+    kind: 'time_boundary', timeBoundary: { kind: 'inclusive_lower', time: '17:00' },
+  }, text);
+}
+const negatedAfter = parseTimeConstraint('بعد از ساعت پنج بعدازظهر نمی‌رسم');
+assert.deepEqual(negatedAfter && availabilityFieldsFromConstraint(negatedAfter), {
+  kind: 'time_boundary', timeBoundary: { kind: 'inclusive_upper', time: '17:00' },
+});
+const ordinaryBefore = parseTimeConstraint('قبل از ساعت پنج بعدازظهر وقت می‌خواهم');
+assert.deepEqual(ordinaryBefore && availabilityFieldsFromConstraint(ordinaryBefore), {
+  kind: 'time_boundary', timeBoundary: { kind: 'exclusive_upper', time: '17:00' },
+});

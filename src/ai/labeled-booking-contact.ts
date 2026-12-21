@@ -5,7 +5,7 @@ const languages = [
   { name: /^(?:my name is|name is)\s+/iu, phone: ['my phone number', 'my mobile number', 'my number', 'my phone'], link: 'and', verb: 'is' },
   { name: /^(?:mein name ist|ich hei(?:ß|ss)e)\s+/iu, phone: ['meine telefonnummer', 'meine handynummer', 'meine nummer'], link: 'und', verb: 'ist' },
   { name: /^(?:mi nombre es|me llamo)\s+/iu, phone: ['mi número de teléfono', 'mi número', 'mi teléfono', 'mi móvil'], link: 'y', verb: 'es' },
-  { name: /^(?:نام|اسم) من\s+/u, phone: ['شماره تلفنم', 'شماره تلفن من', 'شماره من', 'شماره تماس من', 'شماره موبایل من', 'موبایلم'], link: 'و', verb: 'است' },
+  { name: /^(?:نام|اسم) من\s+/u, phone: ['شماره تلفنم', 'شماره تلفن من', 'شماره من', 'شماره تماس من', 'شماره تماسم', 'شماره موبایل من', 'شماره موبایلم', 'موبایلم'], link: 'و', verb: 'است' },
   { name: /^(?:(?:أنا|انا)\s+)?(?:اسمي|إسمي)\s+/u, phone: ['رقم هاتفي', 'رقم الهاتف', 'رقم جوالي', 'هاتفي', 'رقمي'], link: 'و', verb: 'هو' },
 ] as const;
 

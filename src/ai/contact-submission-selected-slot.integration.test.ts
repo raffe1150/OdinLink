@@ -68,13 +68,15 @@ function fixture(
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
     validateAppointment: async (appointment: any) => appointment,
     recordAppointment: async (params: any) => {
-      recorded.push(params);
-      return {
-        id: recorded.length, business_id: '7', platform: params.platform, user_id: String(params.userId),
+      const row = {
+        id: recorded.length + 1, business_id: '7', platform: params.platform, user_id: String(params.userId),
         service: params.service, start_time: new Date(params.dateTime).toISOString(),
         end_time: new Date(new Date(params.dateTime).getTime() + Number(params.durationMinutes) * 60_000).toISOString(), status: 'booked',
       };
+      recorded.push({ ...params, ...row });
+      return row;
     },
+    readSlotReservationAppointment: async id => recorded.find(row => String(row.id) === id) || null,
     claimOperation: async (params: any) => {
       const key = `${params.type}|${params.tenantScope}|${params.platform}|${params.exactId}`;
       const existing = claims.get(key);
@@ -601,11 +603,11 @@ test('a real slot correction before a diagnostic boundary still reaches the exis
   assert.equal(f.created.length, 0);
 });
 
-async function reachNativeContact(f: ReturnType<typeof fixture>) {
+async function reachNativeContact(f: ReturnType<typeof fixture>, previousBookings = 0) {
   assert.equal((await f.nativeTurn("I'd like to book a Video Consultation. What times are available tomorrow?"))?.status, 'awaiting_time_selection');
   assert.equal((await f.nativeTurn('14:15 works for me.'))?.status, 'awaiting_confirmation');
   assert.equal((await f.nativeTurn('Yes, please book it.'))?.status, 'awaiting_contact');
-  assert.equal(f.created.length, 0);
+  assert.equal(f.created.length, previousBookings);
 }
 
 for (const [language, message, name, phone] of [
@@ -677,4 +679,87 @@ test('native Telegram Arabic: a booking goal and available times form one calend
   assert.equal(f.created.length, 1);
   assert.equal(f.recorded.length, 1);
   assert.equal(new Date(f.created[0].dateTime).getTime(), Date.parse('2026-10-01T15:15:00+02:00'));
+});
+
+test('native Telegram: Persian lower bound with spoken afternoon and negated availability', async t => {
+  const f = fixture(t, 'telegram', false, undefined, undefined, true);
+  await f.nativeTurn("I'd like to book a Video Consultation. What times are available tomorrow?");
+  const pending = await f.nativeTurn('قبل از ساعت چهار بعدازظهر نمی‌رسم');
+  assert.equal(pending?.status, 'awaiting_time_selection');
+  assert.equal(pending.ownedOfferedSlots[0]?.start && new Date(pending.ownedOfferedSlots[0].start).toISOString(),
+    '2026-10-01T14:00:00.000Z');
+  assert.equal(f.created.length, 0);
+});
+
+test('native Telegram: shared script does not change the language of a Persian slot selection', async t => {
+  const f = fixture(t, 'telegram', false, undefined, undefined, true);
+  await f.nativeTurn("I'd like to book a Video Consultation. What times are available tomorrow?");
+  boundary.seedFlowLanguage(f.sessionId, 'fa');
+  const selection = 'ساعت ۱۴:۱۵ برام مناسبه.';
+  assert.equal(boundary.detectStrongLanguage(selection, businessConfig), 'fa');
+  const selected = await f.nativeTurn(selection);
+  assert.equal(selected?.status, 'awaiting_confirmation');
+  assert.equal(selected.language, 'fa');
+  assert.match(f.nativeReplies.at(-1) || '', /[پچژگکی]/u);
+  assert.equal((await f.nativeTurn('Please continue in Arabic'))?.language, 'ar');
+  assert.equal((await f.nativeTurn('Please continue in Persian'))?.language, 'fa');
+  assert.equal((await f.nativeTurn('بله'))?.status, 'awaiting_contact');
+  assert.equal((await f.nativeTurn('۰۷۰۰۰۰۰۰۹۶'))?.language, 'fa');
+  const before = f.nativeReplies.length;
+  assert.equal(await f.nativeTurn('نادر'), null);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.recorded.length, 1);
+  assert.match(f.nativeReplies.slice(before).join(' '), /همه.?چیز مرتب است.*14:15/su);
+});
+
+test('native Telegram: Persian possessive phone label supplies both contact fields', async t => {
+  const f = fixture(t, 'telegram', false, undefined, undefined, true);
+  await reachNativeContact(f);
+  await f.nativeTurn('اسم من نادر هست و شماره موبایلم ۰۷۰۰۰۰۰۰۹۴ است.');
+  assert.deepEqual(f.created.map(({ name, phone }) => ({ name, phone })), [{ name: 'نادر', phone: '0700000094' }]);
+  assert.equal(f.recorded.length, 1);
+});
+
+test('native Telegram: calendar vacancy cannot bypass a settled appointment record', async t => {
+  const f = fixture(t, 'telegram', false, undefined, undefined, true);
+  await reachNativeContact(f);
+  const details = 'My name is Mira Holt and my phone number is 0700000095.';
+  await f.nativeTurn(details);
+  assert.equal(f.created.length, 1);
+  f.events.clear();
+  boundary.ageRecentCompletedBooking(f.sessionId, 60 * 60 * 1000);
+  await reachNativeContact(f, 1);
+  await f.nativeTurn(details);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.recorded.length, 1);
+  assert.equal(f.recorded[0].status, 'booked');
+});
+
+test('native Telegram: a fresh authorization can book a previously cancelled slot once', async t => {
+  const f = fixture(t, 'telegram', false, undefined, undefined, true);
+  await reachNativeContact(f);
+  await f.nativeTurn('My name is Mira Holt and my phone number is 0700000095.');
+  assert.equal(f.created.length, 1);
+  // Retain the completed booking claim and its receipt after cancellation.
+  f.events.clear();
+  f.recorded[0].status = 'cancelled';
+  boundary.ageRecentCompletedBooking(f.sessionId, 60 * 60 * 1000);
+  await reachNativeContact(f, 1);
+  const details = 'My name is Mira Holt and my phone number is 0700000095.';
+  const repliesBefore = f.nativeReplies.length;
+  const tracesBefore = f.traces.length;
+  await f.nativeTurn(details);
+  assert.equal(f.created.length, 2, JSON.stringify({
+    replies: f.nativeReplies.slice(repliesBefore),
+    traces: f.traces.slice(tracesBefore).filter(({ label }) => /FinalBookingValidation|Idempotency|BookingOperation|BookingState|Contact|Outbound/iu.test(String(label))),
+  }));
+  assert.equal(f.recorded.length, 2);
+  assert.equal(f.events.size, 1);
+  assert.equal(f.created[0].dateTime, f.created[1].dateTime);
+  const confirmation = /Everything is set.*14:15/su;
+  assert.match(f.nativeReplies.slice(repliesBefore).join(' '), confirmation);
+  await f.nativeTurn(details);
+  assert.equal(f.created.length, 2);
+  assert.equal(f.recorded.length, 2);
+  assert.equal(f.nativeReplies.slice(repliesBefore).filter(reply => confirmation.test(reply)).length, 1);
 });
