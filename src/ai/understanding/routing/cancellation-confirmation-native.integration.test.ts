@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test, { type TestContext } from 'node:test';
 import { incidentChannels, incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend, type IncidentChannel } from '../../../../tests/helpers/p0-incident-knowledge';
 import { SemanticRoutingRuntime, readSemanticRoutingConfig, type RoutingBookingSummary } from './runtime';
@@ -174,11 +175,16 @@ function fixture(t: TestContext, row: typeof examples[number],
             customer_name: appointment.customerName, phone_number: appointment.phone, start_time: databaseStart, end_time: databaseEnd, status: databaseStatus }] : [],
       recordAppointment: async () => {
         actions.push('create_database');
+        databaseStatus = 'booked';
         databaseStart = event.start.dateTime;
         databaseEnd = event.end.dateTime;
         return { id: appointment.id, business_id: 77, platform: channel, user_id: recipient, service: appointment.service,
           start_time: databaseStart, end_time: databaseEnd, status: databaseStatus };
       },
+      readSlotReservationAppointment: async (id: string) => id === appointment.id ? {
+        id, business_id: 77, platform: channel, user_id: recipient,
+        start_time: databaseStart, end_time: databaseEnd, status: databaseStatus,
+      } : null,
       notifyBooking: async () => true,
       notifyReschedule: async () => true,
     } : {}),
@@ -364,7 +370,7 @@ const moveExamples = [
   ['en', 'Can you move my appointment from 17:00 to 18:15 tomorrow?', 'Yes, please move my appointment to 18:15.', /has been rescheduled/u],
   ['de', 'Können Sie meinen Termin morgen auf 18:15 statt 17:00 verschieben?', 'Ja, bitte verschieben Sie meinen Termin auf 18:15 Uhr.', /wurde.*verschoben/u],
   ['es', '¿Puedes cambiar mi cita de las 17:00 a las 18:15 mañana?', 'Sí, por favor cambia mi cita a las 18:15.', /se ha cambiado/u],
-  ['fa', 'می‌شود وقت من فردا به ساعت ۱۸:۱۵ به جای ۱۷:۰۰ تغییر کند؟', 'بله، لطفاً وقتم را منتقل کنید به ساعت ۱۸:۱۵.', /با موفقیت.*تغییر کرد/u],
+  ['fa', 'می‌شود وقت من فردا به ساعت ۱۸:۱۵ به جای ۱۷:۰۰ تغییر کند؟', 'بله، لطفاً نوبتم رو به ساعت ۱۸:۱۵ منتقل کن.', /با موفقیت.*تغییر کرد/u],
 ] as const;
 
 for (const [language, request, confirm, success] of moveExamples) {
@@ -420,14 +426,18 @@ test('native Telegram Arabic: the same selected move accepts an affirmative with
   assert.deepEqual(f.actions, ['move_calendar', 'move_database']);
 });
 
-test('native Telegram requests explicit consent after a conditional reschedule reply', async t => {
-  const row = examples[1];
-  const conditional = 'Yes, please move my appointment to 18:15 if there is no fee.';
-  const f = fixture(t, row, 'reschedule', { text: conditional, intent: 'reschedule', selected: movedStart });
-  await f.turn(conditional);
-  assert.deepEqual(f.moved(), { calendarStart: oldStart, databaseStart: oldStart });
-  assert.deepEqual(f.actions, []);
-});
+for (const [language, conditional] of [
+  ['en', 'Yes, please move my appointment to 18:15 if there is no fee.'],
+  ['fa', 'بله، لطفاً نوبتم رو به ساعت ۱۸:۱۵ منتقل کن، اگر هزینه ندارد.'],
+] as const) {
+  test(`native Telegram/${language} requests explicit consent after a conditional reschedule reply`, async t => {
+    const row = examples.find(example => example.language === language)!;
+    const f = fixture(t, row, 'reschedule', { text: conditional, intent: 'reschedule', selected: movedStart });
+    await f.turn(conditional);
+    assert.deepEqual(f.moved(), { calendarStart: oldStart, databaseStart: oldStart });
+    assert.deepEqual(f.actions, []);
+  });
+}
 
 test('native Arabic cancellation retries a Telegram failure before a connection is established', async t => {
   const row = examples[5];
@@ -511,5 +521,30 @@ for (const [language, booking, contact] of localizedBookings) {
     assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' });
     assert.deepEqual(f.actions, ['create_calendar', 'create_database', 'move_calendar', 'move_database',
       'delete', 'verify_calendar', 'update_database', 'verify_calendar']);
+    const endTime = '2026-07-02T16:55:00.000Z';
+    const operationId = createHash('sha256').update([recipient, 'owned-row', 'owned-event', movedStart, endTime].join('|')).digest('hex');
+    const calendarIdentity = createHash('sha256').update(`custom|${calendarId}`).digest('hex');
+    const reservation = { businessId: '77', calendarIdentity, startTime: movedStart, endTime,
+      customerKey: `telegram:${recipient}`, operationId };
+    assert.equal(boundary.slotReservationState({ ...reservation, claimed: true })?.status, 'released');
+    if (language === 'en') {
+      // Re-create the settled row left by an older deployment. The original
+      // receipt belongs to the booking, while this slot belongs to the move.
+      const legacy = await boundary.claimSlotReservation(reservation);
+      assert.ok(legacy.claimed && await boundary.settleSlotReservation(legacy));
+      await f.turn(booking);
+      await f.turn('Anything from 18:15?');
+      assert.equal(boundary.pendingStateSnapshot(f.sessionId)?.status, 'awaiting_time_selection', f.replies.at(-1));
+      await f.turn('۱۸:۱۵');
+      assert.equal(boundary.pendingStateSnapshot(f.sessionId)?.status, 'awaiting_confirmation', f.replies.at(-1));
+      await f.turn(row.yes);
+      assert.equal(boundary.pendingStateSnapshot(f.sessionId)?.status, 'awaiting_contact', f.replies.at(-1));
+      await f.turn(contact);
+      assert.deepEqual(f.actions.slice(-2), ['create_calendar', 'create_database'], f.replies.at(-1));
+      assert.deepEqual(f.moved(), { calendarStart: movedStart, databaseStart: movedStart });
+      await f.turn(contact);
+      assert.equal(f.actions.filter(action => action === 'create_calendar').length, 2);
+    }
+
   });
 }

@@ -9413,8 +9413,12 @@ function affirmativeRescheduleClock(text: string): string | null {
   // An affirmative may restate the move and clock. Accept only the selected
   // target and a bounded affirmative construction, with no trailing condition.
   const raw = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
-  const match = raw.match(/^(yes|ja|sí|si|بله|نعم)[,،]?\s+(?:(?:please|gärna|bitte|por favor|لطفا|من فضلك)[,،]?\s+)?(?:(?:move (?:my|the) appointment to|flytta (?:min tid|min bokning) till|verschieben Sie (?:meinen|den) Termin auf|(?:mueve|cambia) mi cita a|(?:نوبتم|وقتم) را منتقل کن(?:ید)? به|(?:انقل|أنقل|غير|غيّر) موعدي إلى)\s+)?(?:at |kl\.? |klockan |um |las |الساعة |ساعت )?([01]?\d|2[0-3]):([0-5]\d)\s*(?:uhr)?[.!]*$/iu);
+  const match = raw.match(/^(yes|ja|sí|si|بله|نعم)[,،]?\s+(?:(?:please|gärna|bitte|por favor|لطفا|من فضلك)[,،]?\s+)?(?:(?:move (?:my|the) appointment to|flytta (?:min tid|min bokning) till|verschieben Sie (?:meinen|den) Termin auf|(?:mueve|cambia) mi cita a|(?:نوبتم|وقتم) (?:را|رو) منتقل کن(?:ید)? به|(?:انقل|أنقل|غير|غيّر) موعدي إلى)\s+)?(?:at |kl\.? |klockan |um |las |الساعة |ساعت )?([01]?\d|2[0-3]):([0-5]\d)\s*(?:uhr)?[.!]*$/iu);
   if (match) return `${match[2].padStart(2, '0')}:${match[3]}`;
+  // Some languages put the command after the destination. Keep the whole
+  // utterance bounded so a condition, question or second target requires consent.
+  const finalVerb = raw.match(/^بله[,،]?\s+(?:لطفا[,،]?\s+)?(?:نوبتم|وقتم)\s+(?:را|رو)\s+به\s+(?:ساعت\s+)?([01]?\d|2[0-3]):([0-5]\d)\s+(?:منتقل\s+کن(?:ید)?|انتقال\s+بده(?:ید)?)[.!]*$/u);
+  if (finalVerb) return `${finalVerb[1].padStart(2, '0')}:${finalVerb[2]}`;
   const acceptance = raw.match(/^(?:at |kl\.? |klockan |um |a las |الساعة |ساعت )?([01]?\d|2[0-3]):([0-5]\d)\s*(?:uhr\s+)?(?:works(?: for me)?|passar(?: bra| mig)?|passt(?: mir)?|me va bien|خوبه|مناسب است|يناسبني|مناسب)[.!]*$/iu);
   return acceptance ? `${acceptance[1].padStart(2, '0')}:${acceptance[2]}` : null;
 }
@@ -18255,38 +18259,80 @@ function slotReservationMemoryKey(params: Pick<SlotReservationHandle, "businessI
   return `${params.businessId}|${params.calendarIdentity}|${new Date(params.startTime).toISOString()}|${new Date(params.endTime).toISOString()}`;
 }
 
+function exactRescheduleOperationId(userId: string, appointmentId: string, eventId: string, start: string, end: string): string {
+  return [userId, appointmentId, eventId, start, end].join("|");
+}
+
 async function settledSlotHasCancelledAppointment(
   reservation: Pick<SlotReservationHandle, "businessId" | "startTime" | "endTime" | "operationId" | "customerKey">,
 ): Promise<boolean> {
   const local = process.env.NODE_ENV === "test";
-  const { businessId, operationId, customerKey, startTime, endTime } = reservation;
+  const { businessId, operationId, customerKey } = reservation;
   if (!local && !supabase) return false;
-  const receipt = local ? testBookingResultOutbox.get(operationId) : (await supabase!
-    .from("booking_result_outbox")
-    .select("booking_id,business_id,channel,customer_id,status")
-    .eq("operation_id", operationId)
-    .eq("business_id", Number(businessId))
-    .maybeSingle()).data;
+  const start = new Date(reservation.startTime).toISOString();
+  const end = new Date(reservation.endTime).toISOString();
+  const separator = customerKey.indexOf(":");
+  if (separator <= 0 || separator === customerKey.length - 1) return false;
+  const channel = customerKey.slice(0, separator);
+  const customerId = customerKey.slice(separator + 1);
+  const scopedReceipts = () => supabase!.from("booking_result_outbox")
+    .select("booking_id,business_id,channel,customer_id,status,provider_booking_id")
+    .eq("business_id", Number(businessId)).eq("channel", channel).eq("customer_id", customerId);
+  const cancelledAppointments = () => supabase!.from("appointments")
+    .select("id,business_id,platform,user_id,start_time,end_time,status")
+    .eq("business_id", Number(businessId)).eq("platform", channel).eq("user_id", customerId)
+    .eq("start_time", start).eq("end_time", end).eq("status", "cancelled");
+  let receipt = local ? testBookingResultOutbox.get(operationId) :
+    (await scopedReceipts().eq("operation_id", operationId).maybeSingle()).data;
+  if (!receipt) {
+    // Older reschedules settled their target without creating a booking receipt.
+    // Bind that reservation to the moved appointment via its original provider
+    // event and the exact operation key before trusting the cancelled row.
+    const candidates = local ? [...testBookingResultOutbox.values()] : await (async () => {
+      const { data: cancelled } = await cancelledAppointments();
+      if (!cancelled?.length) return [];
+      const { data: receipts } = await scopedReceipts().in("booking_id", cancelled.map(row => String(row.id)));
+      return receipts || [];
+    })();
+    receipt = candidates.find(row => {
+      if (String(row.business_id) !== businessId || row.channel !== channel || row.customer_id !== customerId) return false;
+      const move = exactRescheduleOperationId(customerId, String(row.booking_id), row.provider_booking_id, start, end);
+      return crypto.createHash("sha256").update(move).digest("hex") === operationId;
+    });
+  }
   if (!receipt || !["delivered", "cancelled"].includes(receipt.status) ||
-    String(receipt.business_id) !== businessId || `${receipt.channel}:${receipt.customer_id}` !== customerKey) return false;
+    String(receipt.business_id) !== businessId || receipt.channel !== channel || receipt.customer_id !== customerId) return false;
 
-  const start = new Date(startTime).toISOString();
-  const end = new Date(endTime).toISOString();
   const appointment = local ? await priority1hTestDependencies?.readSlotReservationAppointment?.(String(receipt.booking_id)) :
-    (await supabase!.from("appointments")
-      .select("id,business_id,platform,user_id,start_time,end_time,status")
-      .eq("id", receipt.booking_id)
-      .eq("business_id", Number(businessId))
-      .eq("platform", receipt.channel)
-      .eq("user_id", receipt.customer_id)
-      .eq("start_time", start)
-      .eq("end_time", end)
-      .eq("status", "cancelled")
-      .maybeSingle()).data;
+    (await cancelledAppointments().eq("id", receipt.booking_id).maybeSingle()).data;
   return Boolean(appointment && String(appointment.id) === String(receipt.booking_id) &&
     String(appointment.business_id) === businessId && appointment.status === "cancelled" &&
-    appointment.platform === receipt.channel && String(appointment.user_id) === receipt.customer_id &&
+    appointment.platform === channel && String(appointment.user_id) === customerId &&
     Date.parse(appointment.start_time) === Date.parse(start) && Date.parse(appointment.end_time) === Date.parse(end));
+}
+
+async function releaseCancelledRescheduleSlot(subject: CancellationSubject, calendarIdentity: string): Promise<void> {
+  const { businessId, platform, userId, appointmentId, eventId, start, end } = subject;
+  const startTime = new Date(start).toISOString();
+  const endTime = new Date(end).toISOString();
+  const operationId = crypto.createHash("sha256")
+    .update(exactRescheduleOperationId(userId, appointmentId, eventId, startTime, endTime)).digest("hex");
+  const customerKey = `${platform}:${userId}`;
+  if (process.env.NODE_ENV === "test") {
+    const key = slotReservationMemoryKey({ businessId, calendarIdentity, startTime, endTime });
+    const row = testSlotReservations.get(key);
+    if (row?.status === "settled" && row.operationId === operationId && row.customerKey === customerKey) {
+      testSlotReservations.set(key, { ...row, status: "released", expiresAt: new Date().toISOString() });
+    }
+  } else if (supabase) {
+    const now = new Date().toISOString();
+    const { error } = await supabase.from("booking_slot_reservations")
+      .update({ status: "released", expires_at: now, updated_at: now })
+      .eq("business_id", Number(businessId)).eq("calendar_identity", calendarIdentity)
+      .eq("start_time", startTime).eq("end_time", endTime).eq("status", "settled")
+      .eq("operation_id", operationId).eq("customer_key", customerKey);
+    if (error) console.error("[SlotReservation] cancelled move release failed.", { code: String(error.code || "storage_error") });
+  }
 }
 
 async function claimDurableSlotReservation(params: {
@@ -22995,6 +23041,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       console.error("[CancellationNotify] crashed:", notifyError);
     }
 
+    await releaseCancelledRescheduleSlot(journal.subject, getCalendarReservationIdentity(adapter, businessConfig))
+      .catch(() => console.error("[SlotReservation] cancelled move release unavailable."));
+
     if (completedCancellation.replySent) {
       try {
         await postProcessMessage(
@@ -23405,13 +23454,10 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
 
     const operationEndIso = finalSlotValidation.endIso ||
       new Date(candidateStartMs + duration * 60000).toISOString();
-    const rescheduleOperationId = [
-      currentAppointmentStateOwner.userId,
-      context.originalAppointmentId,
-      currentEventId,
-      new Date(candidateStartMs).toISOString(),
-      operationEndIso
-    ].join("|");
+    const rescheduleOperationId = exactRescheduleOperationId(
+      currentAppointmentStateOwner.userId, context.originalAppointmentId, currentEventId,
+      new Date(candidateStartMs).toISOString(), operationEndIso,
+    );
     const operationClaim = await claimAtomicOperation({
       type: "reschedule_operation_claim",
       tenantScope: String(getBusinessIdFromConfig(businessConfig) || ""),

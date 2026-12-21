@@ -684,10 +684,16 @@ test('native Telegram Arabic: a booking goal and available times form one calend
 test('native Telegram: Persian lower bound with spoken afternoon and negated availability', async t => {
   const f = fixture(t, 'telegram', false, undefined, undefined, true);
   await f.nativeTurn("I'd like to book a Video Consultation. What times are available tomorrow?");
-  const pending = await f.nativeTurn('قبل از ساعت چهار بعدازظهر نمی‌رسم');
-  assert.equal(pending?.status, 'awaiting_time_selection');
-  assert.equal(pending.ownedOfferedSlots[0]?.start && new Date(pending.ownedOfferedSlots[0].start).toISOString(),
-    '2026-10-01T14:00:00.000Z');
+  for (const [boundaryText, hour] of [
+    ['قبل از ساعت سه بعدازظهر نمی‌رسم', 15],
+    ['قبل از ساعت چهار بعد از ظهر نمی‌توانم برسم', 16],
+  ] as const) {
+    const pending = await f.nativeTurn(boundaryText);
+    assert.equal(pending?.status, 'awaiting_time_selection');
+    const earliest = Date.parse(`2026-10-01T${hour}:00:00+02:00`);
+    assert.equal(Date.parse(pending.ownedOfferedSlots[0]?.start), earliest);
+    assert.ok(pending.ownedOfferedSlots.every((slot: { start: string }) => Date.parse(slot.start) >= earliest));
+  }
   assert.equal(f.created.length, 0);
 });
 
