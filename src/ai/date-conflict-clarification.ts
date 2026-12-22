@@ -1,3 +1,4 @@
+import { BOOKING_DATE_LOCALES } from './booking-date-presentation';
 import { createHash } from 'node:crypto';
 import {
   normalizeConversationText,
@@ -172,17 +173,8 @@ export function resolveDateConflictClarification(params: {
   return { date: parsedDate, source: 'unambiguous_date' };
 }
 
-function localeForLanguage(language: string): string {
-  if (language === 'sv') return 'sv-SE';
-  if (language === 'fa') return 'fa-IR';
-  if (language === 'de') return 'de-DE';
-  if (language === 'es') return 'es-ES';
-  if (language === 'ar') return 'ar';
-  return 'en-GB';
-}
-
 function describeDate(date: string, language: string): string {
-  return new Intl.DateTimeFormat(localeForLanguage(language), {
+  return new Intl.DateTimeFormat(BOOKING_DATE_LOCALES[language] ?? BOOKING_DATE_LOCALES.en, {
     timeZone: 'UTC',
     weekday: 'long',
     day: 'numeric',

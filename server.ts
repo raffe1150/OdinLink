@@ -250,7 +250,9 @@ import {
   selectTelegramDeliveryMode,
   type TelegramReplyPreference,
 } from "./src/ai/channel-reliability";
+import { BOOKING_DATE_LOCALES } from "./src/ai/booking-date-presentation";
 import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
+import { approvesProposedMove } from "./src/ai/reschedule-consent";
 import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
@@ -5164,18 +5166,9 @@ function formatAppointmentLookupReply(
   const selectionPrompt = formatAppointmentSelectionPrompt(result, lang);
   if (selectionPrompt) return selectionPrompt;
 
-  const localeMap: Record<string, string> = {
-    sv: "sv-SE",
-    fa: "fa-IR",
-    de: "de-DE",
-    es: "es-ES",
-    ar: "ar",
-    en: "en-GB"
-  };
-
   const formatted = result.appointments.slice(0, 3).map((appointment: any) => {
     const date = new Date(appointment.start);
-    const when = new Intl.DateTimeFormat(localeMap[lang], {
+    const when = new Intl.DateTimeFormat(BOOKING_DATE_LOCALES[lang], {
       timeZone: "Europe/Stockholm",
       weekday: "long",
       day: "numeric",
@@ -8478,18 +8471,9 @@ function formatAppointmentSelectionPrompt(result: any, language: string = "en"):
   if (appointments.length <= 1) return null;
 
   const lang = ["sv", "fa", "de", "es", "ar", "en"].includes(language) ? language : "en";
-  const localeMap: Record<string, string> = {
-    sv: "sv-SE",
-    fa: "fa-IR",
-    de: "de-DE",
-    es: "es-ES",
-    ar: "ar",
-    en: "en-GB"
-  };
-
   const rows = appointments.slice(0, APPOINTMENT_LIST_LIMIT).map((appointment: any, index: number) => {
     const date = new Date(appointment.start);
-    const when = new Intl.DateTimeFormat(localeMap[lang], {
+    const when = new Intl.DateTimeFormat(BOOKING_DATE_LOCALES[lang], {
       timeZone: "Europe/Stockholm",
       weekday: "long",
       day: "numeric",
@@ -9657,7 +9641,7 @@ function isCompoundAffirmativeReply(text?: string): boolean {
 function isRescheduleConfirmation(text?: string): boolean {
   const raw = normalizeConfirmationReply(text);
   if (/^(?:bekrafta|تایید)$/u.test(raw)) return true;
-  return isCompoundAffirmativeReply(raw);
+  return approvesProposedMove(String(text || "")) || isCompoundAffirmativeReply(raw);
 }
 
 function confirmsRescheduleTarget(text: string, context: RescheduleContext): boolean {
@@ -16565,18 +16549,29 @@ function isForwardAvailabilityAfterDateRequest(text?: string): boolean {
 
   if (!raw) return false;
 
+  // "23 december efter 15:00" limits the time on that day; only "efter 23 december" moves past the day. A bare number after the word is a
+  // date unless it is written as a clock, or the message already names its day elsewhere ("23 december efter 15").
+  const afterDate = (before: RegExp) => [...raw.matchAll(before)].some(match => {
+    const start = match.index! + match[0].length, rest = raw.slice(start);
+    if (/^\d{1,2}(?::\d{2}|\.(?:00|1[3-9]|[2-5]\d)(?![\d.]))/u.test(rest)) return false;
+    const article = /(?:den|del|تاریخ|تاريخ)\s*$/u.test(match[0]);
+    const written = parseExplicitNamedBookingDateParts(rest.split(/\s+/u).slice(0, 4).join(" "));
+    if (article || (written && Number(rest.match(/^\d+/u)?.[0]) === written.day) || /^20\d{2}-\d{2}-\d{2}/u.test(rest)) return true;
+    return !parseBookingDate(`${raw.slice(0, match.index)} ${rest.replace(/^\d+/u, "")}`, "Europe/Stockholm")?.value;
+  });
+
   return (
     /\b(?:after|following)\s+(?:the\s+)?(?:date\s+)?(?:20\d{2}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)|(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?)/iu.test(raw) ||
     /\b(?:nearest|soonest|earliest|next)\s+(?:available\s+)?(?:time|slot|appointment)?\s*after\b/iu.test(raw) ||
 
-    /\b(?:efter)\s+(?:den\s+)?(?:\d{1,2})(?:\s+[a-zåäö]+)?/iu.test(raw) ||
+    afterDate(/\befter\s+(?:den\s+)?(?=\d)/giu) ||
     /\b(?:närmast|tidigast|första\s+lediga|nästa\s+lediga)\s+efter\b/iu.test(raw) ||
 
-    /\b(?:nach)\s+(?:dem\s+)?(?:\d{1,2})(?:\s+(?:januar|februar|märz|maerz|april|mai|juni|juli|august|september|oktober|november|dezember))\b/iu.test(raw) ||
-    /\b(?:después|despues)\s+(?:del?\s+)?(?:\d{1,2})(?:\s+de\s+[a-záéíóúñ]+)?/iu.test(raw) ||
+    /\b(?:nach)\s+(?:dem\s+)?(?:\d{1,2})\.?(?:\s+(?:januar|februar|märz|maerz|april|mai|juni|juli|august|september|oktober|november|dezember))\b/iu.test(raw) ||
+    afterDate(/\b(?:después|despues)\s+(?:del?\s+)?(?=\d)/giu) ||
 
-    /(?:بعد\s+از|پس\s+از)\s*(?:تاریخ\s*)?[\d۰-۹٠-٩]+/u.test(raw) ||
-    /(?:بعد|بعد\s+من)\s*(?:تاريخ\s*)?[\d٠-٩۰-۹]+/u.test(raw)
+    afterDate(/(?:بعد\s+از|پس\s+از)\s*(?:تاریخ\s*)?(?=\d)/gu) ||
+    afterDate(/(?:بعد\s+من|بعد)\s*(?:تاريخ\s*)?(?=\d)/gu)
   );
 }
 
@@ -17422,6 +17417,8 @@ function selectOwnedOfferedSlot(text: string, pending: any): OwnedOfferedSlot | 
     Array.isArray(pending?.offeredSlots) ? pending.offeredSlots : []
   );
   const selectedOwnedSlot = findOwnedOfferedSlot(pending, selectedIso);
+  // "I can't do half past three" names an offer in order to refuse it.
+  if (selectedOwnedSlot && parseRescheduleTimeFollowUp(text).rejectedTimes.includes(getStockholmTimeFromIso(selectedOwnedSlot.start) || "")) return null;
   if (
     selectedOwnedSlot &&
     (
@@ -18133,8 +18130,7 @@ function localizeServiceName(service: string, language: string): string {
 
 function formatLocalizedDateTime(dateTime: string, language: string, timeZone: string = "Europe/Stockholm", dateOptions: Intl.DateTimeFormatOptions = {}) {
   const start = new Date(ensureStockholmOffset(dateTime));
-  const localeMap: Record<string, string> = { fa: "fa-IR-u-ca-gregory", sv: "sv-SE", en: "en-GB", de: "de-DE", es: "es-ES", ar: "ar-SA" };
-  const locale = localeMap[language] || "en-GB";
+  const locale = BOOKING_DATE_LOCALES[language] || BOOKING_DATE_LOCALES.en;
   const dateText = start.toLocaleDateString(locale, { timeZone, weekday: "long", day: "numeric", month: "long", ...dateOptions });
   const timeText = start.toLocaleTimeString("sv-SE", { timeZone, hour: "2-digit", minute: "2-digit" });
   return { dateText, timeText };

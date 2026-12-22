@@ -87,7 +87,7 @@ const labels = {
   fa: ['خدمت:', 'تاریخ:', 'زمان:', 'نام:', 'موبایل:'],
   ar: ['الخدمة:', 'التاريخ:', 'الوقت:', 'الاسم:', 'الهاتف:'],
 } as const;
-const locale = { en: 'en-GB', sv: 'sv-SE', de: 'de-DE', es: 'es-ES', fa: 'fa-IR-u-ca-gregory', ar: 'ar-SA' };
+const locale = { en: 'en-GB', sv: 'sv-SE', de: 'de-DE', es: 'es-ES', fa: 'fa-IR-u-ca-gregory', ar: 'ar-u-ca-gregory' };
 const prompt = {
   en: 'Which service would you like to book?', sv: 'Vilken tjänst vill du boka?',
   de: 'Welche Leistung möchten Sie buchen?', es: '¿Qué servicio quieres reservar?',

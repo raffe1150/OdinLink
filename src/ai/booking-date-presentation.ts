@@ -3,7 +3,9 @@
  * the validator turns exactly those days, with their times, back into the canonical "YYYY-MM-DD HH:MM" labels it already checks.
  * Anything that is not one of the verified days stays as written and is rejected there. Nothing here decides or changes a booking fact.
  */
-const LOCALES: Record<string, string> = { en: 'en-GB', sv: 'sv-SE', de: 'de-DE', es: 'es-ES', fa: 'fa-IR-u-ca-gregory', ar: 'ar-u-ca-gregory' };
+/** The one locale table for dates in booking, selection, rescheduling and cancellation replies. Always Gregorian. */
+export const BOOKING_DATE_LOCALES: Record<string, string> = { en: 'en-GB', sv: 'sv-SE', de: 'de-DE', es: 'es-ES', fa: 'fa-IR-u-ca-gregory', ar: 'ar-u-ca-gregory' };
+const LOCALES = BOOKING_DATE_LOCALES;
 const name = (language: string, date: Date, part: 'weekday' | 'month') =>
   new Intl.DateTimeFormat(LOCALES[language], { [part]: 'long', timeZone: 'UTC' }).format(date);
 const parse = (iso: string) => new Date(`${iso}T12:00:00Z`);

@@ -79,8 +79,9 @@ function readClock(raw: string): Clock | null {
   const explicit = hour > 12 || hour === 0 || /^0\d/u.test(hourText);
   if (lead?.[1]) { hour -= 1; minute = 30; } else if (lead?.[2]) minute = 30; else if (lead?.[3]) minute = 15; else if (lead?.[4]) { hour -= 1; minute = 45; }
   else if (/menos cuarto|(?:إلا|الا) (?:ال)?ربع/u.test(tail)) { hour -= 1; minute = 45; }
-  else if (/cuarto|ربع|fifteen|femton|fünfzehn/u.test(tail)) minute = 15;
-  else if (/media|نیم|nim|النصف|thirty|trettio|drei(?:ß|ss)ig/u.test(tail)) minute = 30;
+  else if (/forty[- ]?five|förtiofem|fyrtiofem|cuarenta y cinco|چهل و پنج/u.test(tail)) minute = 45;
+  else if (/cuarto|quince|ربع|rob|fifteen|femton|fünfzehn|پانزده|پونزده/u.test(tail)) minute = 15;
+  else if (/media|treinta|نیم|سی|nim|نصف?|thirty|trettio|drei(?:ß|ss)ig/u.test(tail)) minute = 30;
   if (hour < 0) hour += 24;
   if (explicit) return { am: hour * 60 + minute, pm: hour * 60 + minute, fixed: hour * 60 + minute, digital: false };
   // Twelve is noon unless a part of day says otherwise; "halv ett" / "quarter to one" is just after or before noon, not midnight.
@@ -135,6 +136,24 @@ const normalize = (text: string) => text.normalize('NFKC').replace(/[۰-۹]/gu, 
 const relationOf = (marker: string): Relation => /^(?:after|later|from|starting|efter|senare|från|nach|später|ab|von|desp|desde|بعد|از|bad?'?de?|az|من)/u.test(marker) ? 'lower'
   : /^(?:before|until|till|före|innan|senast|vor|bis|antes|hasta|قبل|تا|حتى|ghabl|ta)/u.test(marker) ? 'upper' : 'exact';
 
+// "Half past three suits me" in reply to offered times: no preposition and no "o'clock", but a stated minute. A lone number stays a list position.
+const MINUTES = String.raw`thirty|fifteen|forty[- ]?five|trettio|femton|förtiofem|fyrtiofem|y (?:media|cuarto|quince|treinta|cuarenta y cinco)|menos cuarto|و (?:نیم|ربع|سی|پانزده|پونزده|چهل و پنج)(?: دقیقه)?|o (?:nim|rob)|و ?(?:ال)?(?:نصف|نص|ربع)|(?:إلا|الا) (?:ال)?ربع`;
+const BARE_OFFER = new RegExp(`${B}((?:\\d{1,2}[:.][0-5]\\d(?!\\d|[/:.]\\d))|(?:\\d{1,2}|${WORD}) (?:${MINUTES}))${E}(?: ?,? ?(${DAYPART}))?(?!${NOT_A_CLOCK})(?! ?\\d|-\\d)`, 'giu');
+/** Resolves such a time only when it is exactly one of the offers, and only when the message names no other time. */
+function readOfferedTime(source: string, offered: readonly number[]): string | null {
+  const found = new Map<number, string>();
+  let unmatched = false;
+  source.replace(BARE_OFFER, (whole: string, clock: string, part?: string) => {
+    const reading = readClock(clock), half = partOf(part);
+    const fits = !reading ? [] : [...new Set(half ? [withPart(reading, half)] : [reading.am, reading.pm])].filter(minutes => offered.includes(minutes));
+    if (fits.length === 1) found.set(fits[0], whole); else unmatched = true;
+    return whole;
+  });
+  if (unmatched || found.size !== 1) return null;
+  const [[minutes, phrase]] = [...found];
+  return source.replaceAll(phrase, `klockan ${clockLabel(minutes)}`);
+}
+
 /** Pure. Without evidence an undecidable hour is left exactly as written; with evidence it is taken out of the text and reported. */
 export function readSpokenClock(text: string, evidence?: ClockEvidence): ClockReading {
   const source = normalize(text);
@@ -167,6 +186,8 @@ export function readSpokenClock(text: string, evidence?: ClockEvidence): ClockRe
     if (from === null || to === null) return unresolved(from === null ? start : end);
     return `${prefix} ${clockLabel(from)}${join!.replace(/\s*[-–]\s*/u, ' - ').trimEnd()} ${clockLabel(to)}`;
   });
+  const chosen = !mentions && evidence?.offered?.length ? readOfferedTime(source, evidence.offered) : null;
+  if (chosen) return { text: chosen, mentions: 1, ambiguous: null };
   return mentions ? { text: result.replace(/\s+/gu, ' ').trim(), mentions, ambiguous } : { text, mentions, ambiguous };
 }
 

@@ -119,7 +119,7 @@ try {
       new RegExp(`\\n${expectedCard.time}: 18:30`, 'u'),
     );
     const expectedDate = new Date('2026-08-26T18:30:00+02:00').toLocaleDateString(
-      testCase.language === 'ar' ? 'ar-SA' :
+      testCase.language === 'ar' ? 'ar-u-ca-gregory' :
       testCase.language === 'sv' ? 'sv-SE' :
       testCase.language === 'de' ? 'de-DE' :
       testCase.language === 'es' ? 'es-ES' :

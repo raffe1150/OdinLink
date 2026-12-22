@@ -1,3 +1,4 @@
+import { BOOKING_DATE_LOCALES } from './booking-date-presentation';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {withoutExplicitParkingFeeTerms} from './information-request-contract';
 import { cancellationInformationEvidence, hasCancellationInformationTopic } from './cancellation-information';
@@ -123,7 +124,7 @@ export function cancellationMessageTime(value: unknown, unit: 1 | 1000, now = Da
   try { return new Date(ms).toISOString(); } catch { return null; }
 }
 
-const locales: Record<string, string> = { en: 'en-GB', sv: 'sv-SE', de: 'de-DE', es: 'es-ES', fa: 'fa-IR', ar: 'ar' };
+const locales = BOOKING_DATE_LOCALES;
 export function renderCancellationConfirmation(subject: CancellationSubject, policy: CancellationPolicy,
   language: string, feeApplies: boolean, timezone = 'Europe/Stockholm'): string | null {
   if (!locales[language] || !subject.appointmentId || !subject.eventId || !subject.businessId ||
