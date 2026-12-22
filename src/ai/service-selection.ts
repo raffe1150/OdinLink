@@ -154,6 +154,28 @@ export function customerWordsNameService(businessId: number, services: unknown, 
   return !!row && serviceLabels(row).some(label => hasServiceName(words, label));
 }
 
+export type BookingServiceSelection = Readonly<{ outcome: 'selected' | 'ambiguous'; serviceIds: readonly string[] }>;
+/**
+ * Booking turns: the stable catalog id(s) Sol's proposal refers to, or null when it proves nothing (the caller then keeps its existing
+ * matching). The inventory must be this tenant's and the catalog unchanged since it was offered. A service the customer named exactly
+ * always wins over a different proposal, and an incomplete inventory needs the customer's exact words. Never authorizes a booking.
+ */
+export function resolveBookingServiceSelection(inventory: ServiceInventory | undefined, proposal: ServiceSelectionProposal | undefined,
+  businessId: number, services: unknown, words: string): BookingServiceSelection | null {
+  if (!inventory || !proposal || inventory.businessId !== businessId ||
+      configuredServiceEvidence(businessId, services)?.version !== inventory.catalogRevision) return null;
+  const resolved = resolveServiceSelection(inventory, proposal);
+  if (resolved.outcome === 'selected') {
+    const { serviceId } = resolved.entry;
+    if (contraryServiceNamed(businessId, services, words, serviceId) ||
+        !inventory.complete && !customerWordsNameService(businessId, services, words, serviceId)) return null;
+    return Object.freeze({ outcome: 'selected', serviceIds: Object.freeze([serviceId]) });
+  }
+  // One booking needs one service: several proposed services are a choice for the customer, never a guess.
+  return resolved.outcome === 'multiple' || resolved.outcome === 'ambiguous'
+    ? Object.freeze({ outcome: 'ambiguous', serviceIds: Object.freeze(resolved.entries.map(entry => entry.serviceId)) }) : null;
+}
+
 /**
  * Catalog names for a natural clarification question, read from the authoritative inventory (never model text). Ambiguous: the proposed
  * candidates. Unknown: every offered service when the inventory is complete and short; otherwise none (a generic question).
@@ -208,6 +230,8 @@ export const SERVICE_SELECTION_INSTRUCTION = [
   'With serviceSelection, serviceMention is the customer\'s own exact words that refer to that service (possibly translated or descriptive),',
   'copied verbatim from the latest message, or from the latest earlier customer turn when the latest message refers back to it; never a catalog label',
   'the customer did not write.',
+  'Fill serviceSelection on booking and availability turns too, for the service named in bookingRequest.serviceMention, even though attributes is',
+  'then empty and informationRequest.serviceMention is an empty string.',
 ].join('\n');
 
 /** Appended to the mixed-reference verifier instructions when the configured identity came from closed-set selection. */

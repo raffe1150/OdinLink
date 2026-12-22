@@ -23,7 +23,7 @@ import { groundedReasoningEnabled, premiseDerivable } from './src/ai/grounded-re
 import { bindConfiguredSemantic, boundConfiguredServicePlan, configuredSemanticCarriageEnabled, configuredSemanticShapeValid, sealConfiguredSemantic,
   validateConfiguredSemantic, type BoundConfiguredRequest } from './src/ai/configured-service-semantics';
 import { buildServiceInventory, serviceClarificationReply, serviceSelectionDecision, serviceSelectionOwnerScoped,
-  type ServiceInventory } from './src/ai/service-selection';
+  type ServiceInventory, resolveBookingServiceSelection } from './src/ai/service-selection';
 import { observeAuthorityShadow, type AuthorityShadowDiagnostic } from './src/ai/obligation-authority-shadow';
 import { selectCandidateRetrievalPolicy, type CandidateFallback, type RetrievalObservation } from './src/knowledge/candidate-retrieval';
 import { directMixedSourceInformationPlan, mixedSourceInformationQuestion } from './src/ai/mixed-source-planning';
@@ -60,6 +60,8 @@ import { assessGeneralReply, generalConversationBody, GENERAL_CLARIFICATION, sup
   type ConversationTurnText } from './src/ai/understanding/conversation/managed-general';
 import { conductRepetitionOutcome, numberFreeRestatementSelected, receptionistConductSelected, withoutRepeatedSentences } from './src/ai/understanding/conversation/conduct';
 import { ConversationStageError, mintConversationPermit, type ConversationFailure, type ManagedConversationGenerator } from './src/ai/understanding/conversation/money';
+import { BOOKING_REPLY_PILOT_ENV, bookingReplyPilotSelected, LUNA_MONEY, MANAGED_BOOKING_REPLY_MS, type BookingReplyReceipt,
+  type ManagedBookingReplyGenerator } from './src/ai/understanding/conversation/managed-booking';
 import { configureDurablePublicationScope, durablePublicationTenantGeneral } from './src/p2/durable-publication-scope';
 import { canonicalInboundSpendKey, canonicalMessageSpendPossible, configureCanonicalMessageSpend, configureRoutingTurnAllowance, inboundMessageSpendKey, knowledgeMessageRequestKey, knowledgeReferenceMoneyAuthority, knowledgeRoutingMoneyAuthority } from './src/ai/knowledge-model-policy';
 /** AI Brain V2 production bindings (src/ai/brain-v2-production-wiring.ts): every binding defaults OFF and needs its mode flag plus, where a
@@ -118,6 +120,7 @@ import {
   bookingCompositionLanguageMatches,
   bookingReplyLanguageEvidence,
   composeGroundedBookingReply,
+  type BookingComposition,
   getBookingPresentationFacts,
   registerBookingPresentation,
   recordDeliveredBookingPresentation,
@@ -247,7 +250,8 @@ import {
   selectTelegramDeliveryMode,
   type TelegramReplyPreference,
 } from "./src/ai/channel-reliability";
-import { applyNormalizedRequestToPending, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
+import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
+import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
 import {
@@ -1556,6 +1560,7 @@ function bindMetaInboundEventBusiness(businessId: unknown): void {
 async function postProcessMessage(chatId: string, platform: string, userMessage: string, agentResponse: string, tgToken?: string, aiConfigKey?: string, businessId?: string | null) {
   if (priority1hTestDependencies?.postProcess) return priority1hTestDependencies.postProcess();
   if (!supabase) return;
+  userMessage = customerWords(userMessage);
   try {
     const canonicalPlatform = normalizePlatformName(platform);
     let canonicalUserId = canonicalPlatform === "whatsapp"
@@ -1732,6 +1737,9 @@ type Priority1hTestDependencies = {
   routingRecoveryBeforeFinalAuthority?: () => Promise<void> | void;
   /** Offline managed general-conversation generator (scripted money and transport); production uses brainV2.conversationGenerator. */
   conversationGenerator?: ManagedConversationGenerator | null;
+  /** Offline booking-reply pilot generator; production uses brainV2.bookingReplyGenerator. */
+  bookingReplyGenerator?: ManagedBookingReplyGenerator | null;
+  bookingReplyPilotDiagnostic?: (event: Record<string, unknown>) => void;
   /** Test-only fault seam: runs as the managed reply's final dispatch authority starts, before its reads. */
   managedConversationBeforeFinalAuthority?: () => Promise<void> | void;
   bookingPresentationGenerate?: (request: UnifiedAiGenerationRequest) => Promise<UnifiedAiGenerationResponse>;
@@ -1918,7 +1926,7 @@ function normalizeRequestedTime(input?: string): string | null {
 
 function inferRequestedTimeFromText(text?: string): string | null {
   if (!text) return null;
-  const raw = normalizeLocalizedDigits(String(text)).trim().toLowerCase();
+  const raw = normalizeLocalizedDigits(clockText(String(text))).trim().toLowerCase();
 
   // Prefer explicit clock words so phone numbers like 0738... are not mistaken for times.
   const patterns = [
@@ -2013,7 +2021,7 @@ function rescheduleTargetText(text: string, requireResolvedDates = false): strin
 }
 
 function parseRescheduleTimeFollowUp(text?: string): RescheduleTimeFollowUp {
-  const raw = withoutRescheduleCalendarDates(rescheduleTargetText(String(text || "")))
+  const raw = clockText(withoutRescheduleCalendarDates(rescheduleTargetText(String(text || ""))))
     .trim()
     .toLowerCase()
     .replace(/\u200c/g, " ")
@@ -2053,6 +2061,12 @@ function parseRescheduleTimeFollowUp(text?: string): RescheduleTimeFollowUp {
       if (normalized && !rejectedTimes.includes(normalized)) rejectedTimes.push(normalized);
     }
   }
+  // "I can't come before 16:00" sets a limit at 16:00; it does not reject 16:00 itself.
+  const limit = parseTimeConstraint(raw);
+  const limitMinutes = limit?.kind === "before" && limit.endInclusive ? limit.endMinutes
+    : limit?.kind === "from" && /(?:\b(?:before|innan|före|vor|antes\s+de|ghabl\s+az)(?!\p{L})|قبل)/iu.test(raw) ? limit.startMinutes : undefined;
+  const limitIndex = rejectedTimes.findIndex(time => timeTextToMinutes(time) === limitMinutes);
+  if (limitIndex >= 0) rejectedTimes.splice(limitIndex, 1);
 
   const allTimes: string[] = [];
   for (const match of raw.matchAll(/(?:^|[^\d])([01]?\d|2[0-3])[\.:](\d{2})\s*(am|pm)?(?!\d)/gu)) {
@@ -2239,7 +2253,8 @@ function buildLocalizedSlotReply(slotsArray: string[], specificTime?: string, la
     const iso = parseSlotIso(slot);
     if (iso) {
       const [localDate, localTime] = iso.split('T'); const d = new Date(`${localDate}T12:00:00Z`); const dateStr = `${l.days[d.getUTCDay()]} ${d.getUTCDate()} ${l.months[d.getUTCMonth()]}`; const timeStr = localTime.slice(0, 5);
-      if (normalizedSpecificTime && timeStr === normalizedSpecificTime) foundSpecificSlot = { dateStr, timeStr };
+      // The first match, exactly as findOfferedSlotIso selects it: the customer must see the slot the booking state holds.
+      if (!foundSpecificSlot && normalizedSpecificTime && timeStr === normalizedSpecificTime) foundSpecificSlot = { dateStr, timeStr };
       if (!dayMap.has(dateStr)) dayMap.set(dateStr, []);
       dayMap.get(dateStr)!.push(timeStr);
     }
@@ -6301,6 +6316,40 @@ async function runManagedGeneralConversation(sessionId: string, options: any, se
   if (conduct) conductOwnedReplies.set(sessionId, { text, at: Date.now() });
   return { text, functionCalls: [] };
 }
+/** Content-free measurement of one pilot composition, logged with the composer's outcome. */
+type BookingReplyMeasurement = { dispatched: boolean; usage?: BookingReplyReceipt; latencyMs?: number };
+/**
+ * Owner-only booking-reply pilot: at most one accounted low-cost call per message, after its settled routing row, capped at USD 0.50 for the
+ * whole pilot by the database. Selected only for the one conversation named in ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION inside the
+ * owner canary. Null keeps the existing path (inside the canary: refused before dispatch). Any failure leaves the verified fallback.
+ */
+function managedBookingPresentationGenerate(sessionId: string, channel: string, measured: BookingReplyMeasurement):
+  ((request: UnifiedAiGenerationRequest, composition: BookingComposition) => Promise<UnifiedAiGenerationResponse>) | null {
+  if (!process.env[BOOKING_REPLY_PILOT_ENV] || !ownerCanarySpendActive()) return null;
+  const route = semanticRouteScope.getStore(), state = knowledgeTurnScope.getStore(), intake = nativeIntakeScope.getStore();
+  const event = state?.nativeEvent, businessId = route?.businessId, spendKey = route?.spendKey, admission = intake?.admission;
+  // Knowledge and mixed turns may need this message's single further paid stage for the answer itself.
+  if (!route?.native || route.routingUnavailable || route.fragmentClause || route.clauses || ['knowledge', 'mixed'].includes(String(route.decision?.lane)) ||
+      route.sessionId !== sessionId || !spendKey || !/^[a-f0-9]{64}$/u.test(spendKey) || !Number.isSafeInteger(businessId) ||
+      !event || state?.nativeChannel !== channel || !admission?.intakeOwner || admission.eventId !== event.eventId ||
+      admission.scope.businessId !== businessId || admission.scope.channel !== channel ||
+      !bookingReplyPilotSelected({ businessId: businessId!, channel, conversationId: admission.scope.conversationId })) return null;
+  return async (request, composition) => {
+    const generator = process.env.NODE_ENV === 'test' && priority1hTestDependencies && 'bookingReplyGenerator' in priority1hTestDependencies
+      ? priority1hTestDependencies.bookingReplyGenerator : brainV2.bookingReplyGenerator;
+    if (!generator) throw new ConversationStageError('NOT_INSTALLED', 'stage_not_installed');
+    const expiresAt = admission.result.acceptance?.identity.expiresAt ?? 0;
+    const deadlineAt = Math.min(expiresAt - MANAGED_DELIVERY_RESERVE_MS, Date.now() + MANAGED_BOOKING_REPLY_MS);
+    if (deadlineAt - Date.now() < MANAGED_MIN_GENERATION_MS) throw new ConversationStageError('TIMEOUT', 'insufficient_time');
+    const identity = Object.freeze({ businessId: businessId!, requestKey: spendKey, turnId: `booking-reply:${spendKey.slice(0, 32)}` });
+    const deadline = AbortSignal.timeout(Math.max(1, deadlineAt - Date.now())), startedAt = Date.now();
+    try {
+      const output = await generator.compose(composition, identity, request.signal ? AbortSignal.any([request.signal, deadline]) : deadline, deadlineAt,
+        { dispatched: () => { measured.dispatched = true; }, settled: usage => { measured.usage = usage; } });
+      return { text: JSON.stringify(output), functionCalls: [] };
+    } finally { measured.latencyMs = Date.now() - startedAt; }
+  };
+}
 /** One classification per native turn, before accuracy-first timing; the executor reuses it. Booking state is read with the
  * same owner checks the handler uses; if it cannot be read the turn keeps legacy routing (no classification). */
 async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'instagram', event: NativeKnowledgeEvent, text: string, config: any,
@@ -6840,7 +6889,7 @@ function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, in
 /** Sol's structured booking intent for exactly this booking text (the whole turn on the booking lane, or the booking span of a semantic
  * mixed split). Null otherwise: existing deterministic understanding applies unchanged. Never authority over state, availability or
  * confirmation: it only replaces lexical intent/service extraction for the text Sol classified. */
-function semanticBookingRequest(question: string): { intent: string; serviceMention: string | null } | null {
+function semanticBookingRequest(question: string): NonNullable<RouteDecision['booking']> | null {
   const route = semanticRouteScope.getStore(), d = route?.decision;
   // Affirmative initial booking requests only: continuation, confirmation, reschedule, cancellation and negated/conditional wording keep
   // the authoritative booking state machine on the customer's full words.
@@ -6849,6 +6898,17 @@ function semanticBookingRequest(question: string): { intent: string; serviceMent
   if (d.lane === 'booking' && route!.text === text) return d.booking;
   if (d.lane === 'mixed' && d.parts && normalizeConversationText(d.parts.bookingSpan) === text) return d.booking;
   return null;
+}
+/** An availability question ("do you have a time on Thursday?") is often not an affirmative booking request. It is read-only, so the service
+ * it is about may still be identified; nothing else of the reading is used. */
+function semanticAvailabilityQuestion(question: string): NonNullable<RouteDecision['booking']> | null {
+  const route = semanticRouteScope.getStore(), d = route?.decision;
+  return d?.lane === 'booking' && d.booking?.intent === 'availability' && route!.text === normalizeConversationText(question) ? d.booking : null;
+}
+/** Sol read exactly this whole text as accepting the pending slot and nothing else. Keeps the slot selected; never confirms it. */
+function semanticAffirmsPending(question: string): boolean {
+  const route = semanticRouteScope.getStore();
+  return route?.decision?.affirmsPending === true && route.text === normalizeConversationText(question);
 }
 function isCurrentBusinessInformationRequest(question:string,businessConfig:any) {
   const semantic = semanticKnowledgeOverride(question);
@@ -8117,6 +8177,7 @@ function isDeterministicActiveNewBookingContinuation(chatId: string, text: strin
 
 function shouldDispatchWhatsAppUnifiedBooking(chatId: string, text: string, intent = classifyMessagingIntent(text), businessConfig?:any): boolean {
   if (intent === "language_repair") return false;
+  if (openClockQuestion(chatId)) return true;
   if (getRecentCompletedBooking(chatId)?.bookingOperation?.ok) return true;
   if (isCurrentBusinessInformationRequest(text,businessConfig)) return true;
   // An applied owner decision that asks for clarification hands the turn to the unified engine, as on every other channel (otherwise the
@@ -8140,7 +8201,7 @@ function shouldReturnWhatsAppAmbiguousClarification(
   text: string,
   businessConfig?:any,
 ): boolean {
-  return intent === "ambiguous" &&
+  return intent === "ambiguous" && !openClockQuestion(chatId) &&
     !getRecentCompletedBooking(chatId)?.bookingOperation?.ok &&
     !isCurrentBusinessInformationRequest(text,businessConfig);
 }
@@ -10714,7 +10775,7 @@ function appendLocalHistory(chatId: string, userMessage: string, botMessage: str
     if (staged.reply === botMessage && Date.now() - staged.at < 30 * 60_000) recordDeliveredBookingPresentation(staged.scope, staged.facts, botMessage);
   }
   if (!chatSessions[chatId]) chatSessions[chatId] = [];
-  chatSessions[chatId].push({ role: "user", content: userMessage || "" });
+  chatSessions[chatId].push({ role: "user", content: customerWords(userMessage || "") });
   chatSessions[chatId].push({ role: "assistant", content: botMessage || "" });
 }
 
@@ -14545,6 +14606,16 @@ function resolveAuthoritativeBookingService(
   ));
   // With Sol's structured booking intent for this text, only its service words (or none) are service evidence.
   const semanticBooking = semanticBookingRequest(text);
+  // Sol's closed-set choice identifies the service by meaning in any language; only an eligible service of this catalog can result.
+  const businessId = Number(getBusinessIdFromConfig(businessConfig));
+  const named = semanticBooking ?? semanticAvailabilityQuestion(text);
+  const selection = named ? resolveBookingServiceSelection(semanticRouteScope.getStore()?.serviceInventory,
+    named.serviceSelection, businessId, businessConfig?.services, text) : null;
+  if (selection) {
+    const chosen = eligible.filter(service => service.id && selection.serviceIds.includes(service.id));
+    if (chosen.length === 1 && selection.outcome === "selected") return { status: "resolved", service: chosen[0], source: "evidence" };
+    if (chosen.length > 1) return { status: "ambiguous", requestedService: named!.serviceMention || text, candidates: chosen };
+  }
   const evidence = semanticBooking ? semanticBooking.serviceMention
     : semanticRefinesConcrete ? semanticPhrase! : concrete || semanticPhrase || (terseMatches ? terseEvidence : null) || (inferServiceFromText(text) !== "Bokning" ? text : null);
   if (evidence) {
@@ -16311,7 +16382,7 @@ function extractRequestedWeekdays(text?: string): Array<{ index: number; positio
     [3, /\b(?:onsdag|wednesday|mittwoch|miércoles|miercoles|chahar\s*shanbe|chaharshanbe|4\s*shanbe)\b|چهار\s*شنبه|چهارشنبه|الأربعاء|الاربعاء/giu],
     [4, /\b(?:torsdag|thursday|donnerstag|jueves|panj\s*shanbe|panjshanbe|5\s*shanbe)\b|پنج\s*شنبه|پنجشنبه|الخميس/giu],
     [5, /\b(?:fredag|friday|freitag|viernes|jome|jomeh)\b|جمعه|الجمعة/giu],
-    [6, /\b(?:lördag|lordag|saturday|samstag|sábado|sabado|(?<!yek\s)(?<!do\s)(?<!se\s)(?<!chahar\s)(?<!panj\s)(?<![1-5]\s)shanbe)\b|(?<!یک\s)(?<!دو\s)(?<!سه\s)(?<!چهار\s)(?<!پنج\s)شنبه|السبت/giu]
+    [6, /\b(?:lördag|lordag|saturday|samstag|sábado|sabado|(?<!yek\s)(?<!do\s)(?<!se\s)(?<!chahar\s)(?<!panj\s)(?<![1-5]\s)shanbe)\b|(?<!(?:یک|دو|سه|چهار|پنج)\s*)شنبه|السبت/giu]
   ];
   const matches: Array<{ index: number; position: number }> = [];
   for (const [index, pattern] of definitions) {
@@ -16336,7 +16407,7 @@ function extractAvailabilityTimeWindow(text?: string): {
   minTime: string;
   maxTime: string;
 } | null {
-  const raw = normalizeLocalizedDigits(String(text || ""))
+  const raw = normalizeLocalizedDigits(clockText(String(text || "")))
     .trim()
     .toLowerCase()
     .replace(/\u200c/g, " ")
@@ -16425,7 +16496,7 @@ function parseAvailabilityRangeRequest(
   const flexibleDays = /\b(det\s+spelar\s+ingen\s+roll\s+vilken\s+dag|vilken\s+dag\s+som\s+helst|any\s+day|doesn'?t\s+matter\s+which\s+day|jeder\s+tag|welcher\s+tag\s+ist\s+egal|cualquier\s+d[ií]a|no\s+importa\s+qu[eé]\s+d[ií]a|farghi\s+nadare\s+che\s+roozi)\b/i.test(raw) ||
     /هر\s*روز|فرقی\s*نداره\s*چه\s*روزی|أي\s*يوم|لا\s*يهم\s*أي\s*يوم/u.test(raw);
   const weekdays = extractRequestedWeekdays(raw);
-  const hasRangeConnector = /\b(till|through|until|to|och|and)\b|(?:^|\s)å(?:\s|$)|تا|و/u.test(raw);
+  const hasRangeConnector = /\b(till|through|until|to|och|and)\b|(?:^|\s)å(?:\s|$)|(?<![\p{L}\p{M}])(?:تا(?![\p{L}\p{M}])|و(?=\s|ال))/u.test(raw);
 
   let explicitStartDate: string | null = null;
   let explicitEndDate: string | null = null;
@@ -17219,6 +17290,7 @@ function selectOwnedOfferedSlot(text: string, pending: any): OwnedOfferedSlot | 
   // Explicit alternative enumeration must reach constraint replacement before
   // ordinal selection (Swedish "andra tider" means other times, not slot two).
   if (isWholeDayAvailabilityRequest(text)) return null;
+  text = clockText(String(text || ""));
   // A date in an unrelated sentence must not override the date of an owned
   // slot selection (for example, a customer selecting 14:00 then mentioning
   // something that happened today). Keep explicit date corrections in scope.
@@ -20376,11 +20448,10 @@ async function composeBookingPresentationForTurn(params: {
   history: any[]; text: string; fallback: string; facts: BookingReplyFacts;
 }): Promise<string> {
   const scope = JSON.stringify([getAppointmentBusinessScope(params.businessConfig), params.platformName, normalizePlatformUserId(params.platformName, params.recipientUserId), params.sessionId]);
-  const generate = process.env.NODE_ENV === 'test'
-    ? priority1hTestDependencies?.bookingPresentationGenerate
-    : getConfiguredAiProvider() === 'openai'
-      ? (request: UnifiedAiGenerationRequest) => runWithAiQueue(() => generateWithConfiguredProvider(request), undefined, request.signal)
-      : undefined;
+  const measured: BookingReplyMeasurement = { dispatched: false };
+  const pilot = managedBookingPresentationGenerate(params.sessionId, params.platformName, measured);
+  // Only the authorized owner pilot may generate. Every other conversation has no generator and gets the deterministic reply.
+  const generate = pilot ?? (process.env.NODE_ENV === 'test' ? priority1hTestDependencies?.bookingPresentationGenerate : undefined);
   const result = await composeGroundedBookingReply({
     scope, facts: params.facts, fallback: params.fallback, history: params.history,
     latestText: params.text, toneConfig: params.businessConfig?.toneConfig, generate,
@@ -20389,6 +20460,17 @@ async function composeBookingPresentationForTurn(params: {
   });
   const validationDiagnostic = result.validationReason ? { validationReason: result.validationReason } : {};
   priority1hTestDependencies?.bookingPresentationDiagnostic?.({ kind: params.facts.kind, source: result.source, repeated: result.repeated, fallbackReason: result.fallbackReason, ...validationDiagnostic });
+  if (pilot) {
+    const { usage } = measured;
+    // Cost is the settled ledger charge. A dispatched call without a settled receipt keeps its full reservation as exposure (cost unknown).
+    const event = { kind: params.facts.kind, language: params.facts.language, channel: params.platformName, model: LUNA_MONEY.model, source: result.source,
+      fallbackReason: result.fallbackReason ?? null, validationReason: result.validationReason ?? null, dispatched: measured.dispatched,
+      inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null,
+      reasoningTokens: usage?.reasoningTokens ?? null, costUsd: usage ? usage.estimatedNanoUsd / 1e9 : measured.dispatched ? null : 0,
+      latencyMs: measured.latencyMs ?? null };
+    priority1hTestDependencies?.bookingReplyPilotDiagnostic?.(event);
+    console.info('[BookingReplyPilot]', JSON.stringify(event));
+  }
   stagedBookingPresentations.set(params.sessionId, { scope, facts: structuredClone(params.facts), reply: result.text, fallback: params.fallback, at: Date.now() });
   if (stagedBookingPresentations.size > 10_000) stagedBookingPresentations.delete(stagedBookingPresentations.keys().next().value!);
   console.info('[BookingPresentation]', { kind: params.facts.kind, source: result.source, repeated: result.repeated, fallbackReason: result.fallbackReason, channel: params.platformName, ...validationDiagnostic });
@@ -20519,6 +20601,75 @@ async function handleUnifiedBookingEngine(params: UnifiedBookingEngineParams): P
   return runSerializedUnifiedBookingTurn(params.sessionId, runTurn);
 }
 
+/** One undecided AM/PM question per conversation, held in memory only. The original request waits here untouched: asking changes no booking,
+ * offer or appointment state, and the answer replays that request with the hour the customer chose. */
+type ClockQuestion = { asked: AmbiguousClock; request: string; language: string; owner: AppointmentStateOwner; at: number;
+  route: Pick<SemanticRouteState, 'decision' | 'legacyBookingFallback'> | null };
+const clockQuestions = new Map<string, ClockQuestion>();
+const CLOCK_QUESTION_MS = 15 * 60_000;
+
+function openClockQuestion(sessionId: string, owner?: AppointmentStateOwner): ClockQuestion | null {
+  const question = clockQuestions.get(sessionId);
+  if (!question) return null;
+  if (Date.now() - question.at < CLOCK_QUESTION_MS && (!owner || appointmentStateOwnerMatches(question.owner, owner))) return question;
+  clockQuestions.delete(sessionId);
+  return null;
+}
+
+async function askClockQuestion(params: UnifiedBookingEngineParams, text: string, question: Omit<ClockQuestion, 'at'>): Promise<boolean> {
+  const reply = guardCustomerFacingReply(params.sessionId, clockQuestion(question.language, question.asked), question.language);
+  if (await params.send(reply) === false) return false;
+  if (clockQuestions.size >= 5_000) clockQuestions.delete(clockQuestions.keys().next().value!);
+  clockQuestions.set(params.sessionId, { ...question, at: Date.now() });
+  appendLocalHistory(params.sessionId, text, reply);
+  try {
+    await postProcessMessage(params.recipientUserId, params.postProcessPlatform, text, reply,
+      params.businessConfig?.telegramToken, params.businessConfig?.apiKey, getBusinessIdFromConfig(params.businessConfig));
+  } catch { console.error("[BookingPostProcess]", { channel: params.platformName, stage: "clock_clarification", success: false }); }
+  return true;
+}
+
+/** The reply to an open AM/PM question. A part of day (or the hour in 24-hour form) resumes the original request; "yes" or the same bare hour
+ * decides nothing and must never reach a pending confirmation, so the question is repeated. Anything else is an ordinary new turn. */
+async function answerClockQuestion(params: UnifiedBookingEngineParams): Promise<SharedTurnExecutionResult | null> {
+  const question = openClockQuestion(params.sessionId, routingAppointmentOwner(params.sessionId, params.businessConfig, params.platformName, params.recipientUserId));
+  if (!question) return null;
+  clockQuestions.delete(params.sessionId);
+  const text = normalizeConversationText(params.text), half = answeredHalfDay(text, question.asked);
+  const timezone = String(params.businessConfig?.timezone || "Europe/Stockholm");
+  const short = text.split(' ').length <= 8 && !extractPhoneOnly(text) && !isCancellationIntent(text) &&
+    // "morgen" and "mañana" answer the question here; any other date starts a different request.
+    !parseBookingDate(text.replace(/(?<!\p{L})(?:morgen|mañana)(?!\p{L})/giu, ' '), timezone, params.now ?? new Date());
+  if (short && half) {
+    const request = readSpokenClock(question.request, { answered: half }).text;
+    const run = () => clockTurnScope.run({ resumed: { answer: text, request } }, () => executeLiteralTurn({ ...params, text: request }));
+    const current = semanticRouteScope.getStore();
+    return question.route || current
+      ? semanticRouteScope.run({ ...current, ...(question.route ?? { decision: null }), text: normalizeConversationText(request) }, run)
+      : run();
+  }
+  const undecided = short && !half && (isAffirmativeBookingText(text) || isPositiveBookingConfirmation(text) ||
+    readSpokenClock(text, {}).ambiguous?.am === question.asked.am || new RegExp(`^${Math.floor(question.asked.am / 60) || 12}[.!?]?$`, 'u').test(text));
+  if (!undecided) return null;
+  await askClockQuestion(params, text, question);
+  return { kind: 'handled', preparation: { kind: 'single', clauses: [{ kind: 'unclassified', text }], executionOrder: [0] } };
+}
+
+/** What can settle an hour named without a part of day: the offers on the table and the opening hours of the requested day. */
+function bookingClockEvidence(text: string, businessConfig: any, pending: any, reschedule: RescheduleContext | null, now: Date): ClockEvidence {
+  const timezone = String(businessConfig?.timezone || "Europe/Stockholm");
+  const requested = parseBookingDate(text, timezone, now)?.value || reschedule?.requestedDate || pending?.selectedDate;
+  const week = Array.from({ length: 7 }, (_, day) => addDaysToStockholmDate(getDateInTimeZone(now, timezone), day));
+  const hours = (dates: string[]) => dates.flatMap(date => resolveBusinessWorkingDay(businessConfig, date).intervals)
+    .map(({ start, end }) => ({ start: Number(timeTextToMinutes(start)), end: Number(timeTextToMinutes(end)) }));
+  const onDay = requested ? hours([String(requested)]) : [];
+  return {
+    open: onDay.length ? onDay : hours(week),
+    offered: [...(pending?.ownedOfferedSlots || []), ...(reschedule?.ownedOfferedSlots || [])]
+      .map((slot: OwnedOfferedSlot) => getZonedSlotParts(slot.start, timezone)?.minutes).filter((minutes): minutes is number => minutes !== undefined),
+  };
+}
+
 function getPendingNormalizedBookingRequest(
   pending: any,
   current: NormalizedBookingRequest
@@ -20557,6 +20708,8 @@ function getPendingNormalizedBookingRequest(
 /** Execute the already-split literal branches under the existing serialized
  * owner. The Booking Engine itself continues to enforce all domain authority. */
 async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): Promise<SharedTurnExecutionResult> {
+  const answered = await answerClockQuestion(params);
+  if (answered) return answered;
   const routing = semanticRoutingRuntime();
   const routedText = normalizeConversationText(params.text);
   if (routing.mode === 'off' || !routedText || semanticRouteScope.getStore()?.text === routedText) return executeLiteralTurn(params);
@@ -20746,7 +20899,8 @@ async function executeLiteralTurn(params: UnifiedBookingEngineParams): Promise<S
     // delivered only on the provider's acknowledgement. The knowledge reply follows as its own message.
     const fragment = Boolean(semanticParts && routeState);
     if (fragment) routeState!.fragmentClause = true;
-    try { handled = await handleUnifiedBookingEngineTurn({ ...params, text: clause.text, history }, routeState?.legacyBookingFallback ? text : undefined); }
+    try { handled = await clockTurnScope.run({ ...clockTurnScope.getStore() },
+      () => handleUnifiedBookingEngineTurn({ ...params, text: clause.text, history }, routeState?.legacyBookingFallback ? text : undefined)); }
     finally { if (fragment) routeState!.fragmentClause = false; }
     if (preparation.kind === 'mixed' && clause.kind === 'action' && !handled) {
       const reply = mixedActionClarificationReply(getConversationLanguage(params.sessionId, clause.text, params.businessConfig));
@@ -20916,6 +21070,10 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     // when the human contact field is invalid and still needs clarification.
     text = contactText;
   }
+  // Every time parser of this turn reads "after three" with the same evidence; an hour it cannot settle is asked about below, never guessed.
+  const clockTurn: ClockTurn = clockTurnScope.getStore() ?? {};
+  clockTurn.evidence = bookingClockEvidence(text, businessConfig, pending, ownedRescheduleContext(currentAppointmentStateOwner), appointmentTurnNow);
+  const ambiguousClock = readSpokenClock(text, clockTurn.evidence).ambiguous;
   const entryPendingLanguage = pending?.language || null;
   const explicitAvailabilityRequest = isWholeDayAvailabilityRequest(text);
   const refinesPendingAvailability = Boolean(
@@ -21505,6 +21663,18 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     }
   }
 
+  if (ambiguousClock && !groundedReadOnly && !currentInformationQuestion && pending?.status !== "inserting" &&
+      // While a selected slot waits for confirmation or contact details, only a scheduling request concerns another time.
+      (pending?.dateTime ? asksForAvailability(text) || hasBookingCorrectionCue(text) || isReadOnlyAvailabilityInquiry(text) || isRescheduleIntent(text)
+        : pending?.operation === "new_booking" || ownedRescheduleAtEntry || ["new_booking", "reschedule"].includes(normalizedRequest.intent) ||
+          asksForAvailability(text) || isReadOnlyAvailabilityInquiry(text))) {
+    const route = semanticDecisionApplies(text) ? semanticRouteScope.getStore()! : null;
+    await askClockQuestion(params, text, { asked: ambiguousClock, request: text, owner: currentAppointmentStateOwner,
+      language: getConversationLanguage(sessionId, text, businessConfig),
+      route: route && { decision: route.decision, legacyBookingFallback: route.legacyBookingFallback } });
+    return true;
+  }
+
   // A verified completion can be followed by an incomplete new-booking attempt.
   // A later explicit booking creation request starts another operation; service,
   // slot, contact, and availability ownership from that attempt cannot cross the
@@ -21567,12 +21737,20 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   const selectedSlotParts = authoritativeSelectedSlot
     ? getZonedSlotParts(String(pending.dateTime), String(businessConfig?.timezone || "Europe/Stockholm"))
     : null;
+  // "Yes, book it. Great that you have available times" accepts the slot; the remark is not a new search. A date, a clock time, a
+  // correction or any request form keeps its existing effect.
+  const acceptsSelectedSlot = authoritativeSelectedSlot && !normalizedRequest.date && !normalizedRequest.dateConflict &&
+    (!normalizedRequest.timeConstraint || normalizedRequest.timeConstraint.kind === "none") && (
+      semanticAffirmsPending(text) ||
+      (!asksForAvailability(text) && !hasBookingCorrectionCue(text) &&
+        isPendingSlotConfirmation(text.split(/[.!?؟。]+\s*/u)[0], pending, { ...normalizedRequest, timeConstraint: undefined }))
+    );
   const explicitSelectedSlotCorrection = Boolean(
     authoritativeSelectedSlot &&
     (authoritativeCurrentSchedulingIntent ||
       isRescheduleIntent(text) ||
       isPendingSelectionRejectionRequest(text, pending) ||
-      isWholeDayAvailabilityRequest(text) ||
+      (isWholeDayAvailabilityRequest(text) && !acceptsSelectedSlot) ||
       /\b(?:change|move|correct|switch|shift)\s+(?:(?:my|the|this|our)\s+)?(?:booking|appointment|date|day|time)\b/iu.test(text) ||
       (normalizedRequest.timeConstraint?.kind === "exact" &&
         /^\s*\d{1,2}:\d{2}(?:\s+uhr)?[.!]?\s*$/iu.test(text)) ||

@@ -40,7 +40,7 @@ const ATTESTED = { ...KEY, ...ROUTING_ON, ODINLINK_SEMANTIC_ROUTING_MONEY_STAGE:
 test('default environment: nothing installed (no classifier, no Reference binding, no request cap, no carriage)', () => {
   const w = brainV2ProductionWiring({ ...KEY }, deps([], []).d);
   assert.deepEqual(w.status, { routing: 'off', reference: 'off', interpretationCarriage: false, routingRequestCapNanoUsd: 0, canonicalSpendTenant: null,
-    routingMode: 'off', referenceMode: 'off', tenantAuthority: null, canonicalSpendAllTenantsFrom: null, conversation: 'off' });
+    routingMode: 'off', referenceMode: 'off', tenantAuthority: null, canonicalSpendAllTenantsFrom: null, conversation: 'off', bookingReply: 'off' });
   assert.equal(w.canonicalSpend, null, 'OFF deployment: no canonical policy');
   assert.equal(w.canonicalSpendTenant, null, 'OFF deployment: baseline spend keys');
   assert.equal(w.routingClassifier, null); assert.equal(w.referenceBinding, undefined); assert.equal(w.routingAllowanceNanoUsd, 0);
@@ -331,6 +331,14 @@ test('managed general conversation installs only with the installed routing stag
   const installed = brainV2ProductionWiring({ ...ATTESTED, ODINLINK_CONVERSATION_MONEY_STAGE: 'sol-conversation-v1' }, deps([], []).d);
   assert.equal(installed.status.conversation, 'installed');
   assert.ok(installed.conversationGenerator);
+});
+
+test('the booking-reply pilot installs only with installed routing AND its own attestation', () => {
+  const status = (env: Record<string, string>) => { const w = brainV2ProductionWiring(env, deps([], []).d); return [w.status.bookingReply, !!w.bookingReplyGenerator]; };
+  assert.deepEqual(status({ ...KEY, ODINLINK_BOOKING_REPLY_MONEY_STAGE: 'luna-booking-reply-v1' }), ['off', false]);
+  assert.deepEqual(status({ ...ATTESTED, ODINLINK_CONVERSATION_MONEY_STAGE: 'sol-conversation-v1' }), ['not_attested', false]);
+  assert.deepEqual(status({ ...ATTESTED, ODINLINK_BOOKING_REPLY_MONEY_STAGE: 'true' }), ['not_attested', false]);
+  assert.deepEqual(status({ ...ATTESTED, ODINLINK_BOOKING_REPLY_MONEY_STAGE: 'luna-booking-reply-v1' }), ['installed', true]);
 });
 
 // One synthetic clock covers durable intake, the real accounted classifier and the managed SDK boundary.

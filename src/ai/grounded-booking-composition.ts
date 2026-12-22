@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildRecentConversationHistory } from './conversation-context-window';
 import { buildBusinessPromptWithTone } from './tone-controls';
 import { containsUnverifiedBookingSuccessClaim } from './reliability';
+import { ConversationStageError } from './understanding/conversation/money';
 import type { UnifiedAiGenerationRequest, UnifiedAiGenerationResponse } from './providers/provider';
 
 export type BookingReplyFacts = {
@@ -294,10 +295,13 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
   return { valid: true };
 }
 
+/** Structured input of one composition, for a generator that builds its own bounded request. */
+export type BookingComposition = Readonly<{ facts: BookingReplyFacts; recent: readonly { role: string; content: string }[]; latestText: string;
+  repeated: boolean; previousReply: string | null; toneConfig?: unknown }>;
 export type BookingCompositionOptions = {
   scope: string; facts: BookingReplyFacts; fallback: string; history: any[]; latestText: string;
   businessSystemPrompt?: string;
-  toneConfig?: unknown; generate?: (request: UnifiedAiGenerationRequest) => Promise<UnifiedAiGenerationResponse>;
+  toneConfig?: unknown; generate?: (request: UnifiedAiGenerationRequest, composition: BookingComposition) => Promise<UnifiedAiGenerationResponse>;
   languageMatches: (text: string) => boolean; timeoutMs?: number;
 };
 function availabilityCorrectionAcknowledgement(text: string, facts: BookingReplyFacts): string {
@@ -358,7 +362,7 @@ export async function composeGroundedBookingReply(options: BookingCompositionOpt
         ].join('\n'), options.toneConfig),
         messages: [{ role: 'user', content: JSON.stringify({ recentConversation: recent, latestCustomerText: options.latestText.slice(0, 1200), businessPresentationGuidance }) }],
         structuredOutput: { name: 'grounded_booking_reply', strict: true, schema: { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'], additionalProperties: false } },
-      }),
+      }, { facts, recent, latestText: options.latestText, repeated, previousReply: previous?.reply ?? null, toneConfig: options.toneConfig }),
       new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('Booking composition timeout')); }, options.timeoutMs ?? 8000); }),
     ]);
     if (response.functionCalls?.length) return recover('unexpected_tool_call');
@@ -369,7 +373,12 @@ export async function composeGroundedBookingReply(options: BookingCompositionOpt
     const validation = validateGroundedBookingReplyDetailed(candidate, facts, options.languageMatches);
     if (validation.valid === false) return recover('grounding_or_language_rejected', validation.reason);
     return { text: candidate, source: 'openai', repeated };
-  } catch { return recover(controller.signal.aborted ? 'timeout' : 'provider_or_parse_error'); }
+  } catch (error) {
+    // Content-free cause. A call refused by the spend guard never reached a provider and must not read as a provider failure.
+    return recover(error instanceof ConversationStageError ? `managed_stage_${error.reason}`
+      : error instanceof Error && error.message === 'owner_canary_unmanaged_ai' ? 'unmanaged_call_refused'
+      : controller.signal.aborted ? 'timeout' : 'provider_or_parse_error');
+  }
   finally { if (timer) clearTimeout(timer); }
 }
 

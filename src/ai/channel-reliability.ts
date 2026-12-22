@@ -1,3 +1,4 @@
+import { clockText } from './spoken-clock';
 import { isBusinessInformationQuestion, isExplicitBusinessActionRequest } from './business-information';
 import { hasBookingInterruption, withoutNegatedBookingClauses } from './booking-interruption';
 import { detectNormalizedIntent, parseTimeConstraint } from './booking-intelligence';
@@ -291,7 +292,7 @@ function normalizeTime(hourValue: string, minuteValue?: string): string | null {
 }
 
 export function parseNormalizedTimeRange(text: string): NormalizedTimeRange {
-  const raw = String(text || '')
+  const raw = clockText(String(text || ''))
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[۰-۹]/g, (digit) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(digit)))

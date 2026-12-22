@@ -41,8 +41,8 @@ const FAILURES: Readonly<Record<SolStageFailure, [ConversationFailure, string]>>
   settlement_unconfirmed: ['SETTLEMENT_UNCERTAIN', 'settlement_unconfirmed'], incomplete: ['PROVIDER_FAILURE', 'provider_incomplete'],
   output_missing: ['PROVIDER_FAILURE', 'output_missing'],
 });
-const STAGE = Object.freeze({ stage: CONVERSATION_MONEY.stage, outputTokenLimit: CONVERSATION_MONEY.outputTokenLimit,
-  stageCapNanoUsd: CONVERSATION_MONEY.requestCapNanoUsd, turnBoundNanoUsd: CONVERSATION_MONEY.generalTurnBoundNanoUsd,
+/** Error mapping shared by every accounted reply stage. */
+export const CONVERSATION_STAGE_ERRORS = Object.freeze({
   fail: (kind: SolStageFailure) => new ConversationStageError(...FAILURES[kind]),
   // Phase decides the category: a failure after a validated receipt is settlement uncertainty (never a provider failure or timeout);
   // before a receipt it is a dispatch failure or timeout. The exposure is retained in both, by the shared executor.
@@ -58,6 +58,9 @@ const STAGE = Object.freeze({ stage: CONVERSATION_MONEY.stage, outputTokenLimit:
     const timeout = aborted || /abort|timeout|deadline/iu.test(String((error as any)?.message ?? error));
     return new ConversationStageError(timeout ? 'TIMEOUT' : 'PROVIDER_FAILURE', (aborted ? 'aborted' : timeout ? 'provider_timeout' : 'provider_error') + suffix);
   } });
+const STAGE = Object.freeze({ stage: CONVERSATION_MONEY.stage, outputTokenLimit: CONVERSATION_MONEY.outputTokenLimit,
+  stageCapNanoUsd: CONVERSATION_MONEY.requestCapNanoUsd, turnBoundNanoUsd: CONVERSATION_MONEY.generalTurnBoundNanoUsd,
+  ...CONVERSATION_STAGE_ERRORS });
 
 // ------------------------------------------------------------------------------------------------ single-use permit
 export type ConversationPermit = Readonly<{ kind: 'managed-conversation-permit'; requestKey: string }>;

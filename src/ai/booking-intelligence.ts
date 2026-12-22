@@ -1,3 +1,4 @@
+import { clockText } from './spoken-clock';
 import { hasBookingInterruption, isBookingResumeRequest, withoutNegatedBookingClauses } from './booking-interruption';
 import { businessInformationTopics, isBusinessInformationQuestion, isExplicitArabicBookingCreationRequest, reportedCancellationPolicyPremise } from './business-information';
 import { applyBookingTransition, mergeBookingRequest } from './booking-state-machine';
@@ -459,6 +460,15 @@ export function isWholeDayAvailabilityRequest(text?: string): boolean {
   );
 }
 
+/** Whether the customer asks for availability to be searched or listed, as opposed to only remarking on it ("great that you have
+ * available times"). Broad on purpose: any request form counts as a request. */
+export function asksForAvailability(text: string): boolean {
+  const raw = normalizeConversationText(String(text || '')).toLowerCase();
+  return /[?؟]/u.test(raw) || isReadOnlyAvailabilityInquiry(raw) || isAlternativeAvailabilityRequest(raw) ||
+    /(?<![\p{L}\p{M}])(?:show|check|find|list|send|give|tell|see|look|want|need|prefer|rather|what|which|visa|kolla|hitta|lista|skicka|ge|se|vill|behöver|föredrar|hellre|vilk(?:a|en|et)|zeig\p{L}*|prüf\p{L}*|such\p{L}*|find\p{L}*|nenn\p{L}*|schick\p{L}*|möchte|will|brauche|lieber|welche\p{L}*|mu[eé]str\p{L}*|busca\p{L}*|mira|ver|dime|env[ií]a\p{L}*|quiero|quisiera|necesito|prefiero|qu[eé]|cu[aá]l(?:es)?)(?![\p{L}\p{M}])/iu.test(raw) ||
+    /(?<![\p{L}\p{M}])(?:نشان|نشون|بررسی|پیدا|بگو|بگویید|بگید|بفرست|می\s?خوا(?:م|هم)|ترجیح|چه|کدام|کدوم|اعرض|أعرض|أرني|ارني|ابحث|تحقق|أرسل|ارسل|أخبرني|أريد|اريد|أفضل|ما|أي)(?![\p{L}\p{M}])/u.test(raw);
+}
+
 export function hasBookingCorrectionCue(text: string): boolean {
   const raw = normalizeConversationText(text);
   return /\bactually\s*[,،]?\s*(?:make\s+it|change|move|switch|correct)\b/iu.test(raw) ||
@@ -492,7 +502,8 @@ const SPOKEN_CLOCK_HOUR = new RegExp(
 const NEGATED_AVAILABILITY_BEFORE_CLOCK = /(?:\b(?:i (?:can['’]t|cannot|can not) (?:come|arrive|make it)|(?:jag )?kan inte (?:komma|hinna)|no puedo (?:llegar|ir|asistir))|لا\s+(?:أستطيع|يمكنني)\s+(?:الحضور|المجيء))\s*$/iu;
 const NEGATED_AVAILABILITY_AFTER_CLOCK = /^\s*[,،]?\s*(?:نمی\s*(?:رسم|توانم\s+(?:بیایم|برسم))(?![\p{L}\p{M}])|(?:kann ich nicht|kann ich nicht mehr)\s+(?:kommen|da sein)\b)/iu;
 
-export function parseTimeConstraint(text: string): NormalizedTimeConstraint | undefined {
+export function parseTimeConstraint(input: string): NormalizedTimeConstraint | undefined {
+  const text = clockText(input);
   // Preserve the legacy daypart parser on ordinary turns. During explicit
   // broadening, restated dayparts must reach normalization before `none` wins.
   const broadensAvailability = isWholeDayAvailabilityRequest(text);

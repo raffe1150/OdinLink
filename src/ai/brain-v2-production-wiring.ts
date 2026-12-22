@@ -30,11 +30,14 @@ import { canonicalSpendCutoverMs, type CanonicalSpendPolicy } from './knowledge-
 import { referenceAdaptiveExtractionSelected, referenceSharedBudgetSelected, referenceWaitingSelected, referenceEngineConfig, referenceTransportTimeout, type ReferenceExecutorDeps, type ReferenceTransport, type ResponsesClient } from '../p2/reference-knowledge-executor';
 import { knowledgeExecutionDeadline } from '../p2/knowledge-operation';
 import { createManagedConversationGenerator, type ManagedConversationGenerator } from './understanding/conversation/money';
+import { createManagedBookingReplyGenerator, type ManagedBookingReplyGenerator } from './understanding/conversation/managed-booking';
 import type { SolTransport } from './understanding/accounted-sol-stage';
 
 export const BRAIN_V2_ATTESTATIONS = Object.freeze({ routingMoneyStage: 'sol-routing-v1' as const,
   /** Database fact: docs/designs/conversation-ai-money-migration-package applied (the `conversation` money stage exists). */
-  conversationMoneyStage: 'sol-conversation-v1' as const });
+  conversationMoneyStage: 'sol-conversation-v1' as const,
+  /** Database fact: docs/designs/booking-reply-ai-money-migration-package applied (the `booking_reply` pilot stage exists). */
+  bookingReplyMoneyStage: 'luna-booking-reply-v1' as const });
 /** Transport bound of the managed general-conversation stage (new stage; the routing and Knowledge timeouts are unchanged). The
  * caller's absolute deadline (intake deadline minus the delivery reserve) bounds it further. */
 export const CONVERSATION_TRANSPORT_TIMEOUT_MS = 15_000;
@@ -54,6 +57,7 @@ export type BrainV2WiringDeps = Readonly<{
 }>;
 export type BrainV2Status = Readonly<{ routing: 'off' | 'not_attested' | 'no_credential' | 'endpoint_refused' | 'installed';
   conversation: 'off' | 'not_attested' | 'installed';
+  bookingReply: 'off' | 'not_attested' | 'installed';
   reference: 'off' | 'no_credential' | 'endpoint_refused' | 'installed'; interpretationCarriage: boolean; routingRequestCapNanoUsd: number; canonicalSpendTenant: number | null;
   /** Routing / Reference mode actually configured (content-free) and the tenant authority used by ACTIVE (null = pilot lists only). */
   routingMode: 'off' | 'shadow' | 'owner' | 'active'; referenceMode: 'off' | 'owner' | 'active'; tenantAuthority: typeof BRAIN_V2_TENANT_AUTHORITY | null;
@@ -63,6 +67,8 @@ export type BrainV2Wiring = Readonly<{
   routingClassifier: AccountedRoutingClassifier | null;
   /** Managed general conversation (null unless routing is installed AND the conversation money stage is attested). */
   conversationGenerator: ManagedConversationGenerator | null;
+  /** Owner-only booking-reply pilot (same conditions, own attestation). Installed is not selected: one exact conversation must be named. */
+  bookingReplyGenerator: ManagedBookingReplyGenerator | null;
   /** Per-request routing bound (0 when routing is not installed). */
   routingAllowanceNanoUsd: number;
   /** The legacy pilot tenant using the canonical per-message spend identity (attested money stage + pilot tenant; independent of mode flags). */
@@ -87,7 +93,7 @@ export function managedEndpointConfigured(env: Env): boolean {
 }
 
 /** One credential-bearing dispatch under the managed contract. Every check precedes client construction. */
-function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference' | 'conversation', routingTimeoutMs?: number) {
+function managedDispatch(env: Env, deps: BrainV2WiringDeps, name: 'routing' | 'reference' | 'conversation' | 'booking_reply', routingTimeoutMs?: number) {
   return async (body: unknown, signal: AbortSignal, projectId: string, deadlineAt?: number, milestones?: Readonly<{ dispatched(): void; headers(): void }>, adaptive = false): Promise<Readonly<{ status: number; json: any }>> => {
     if (deps.trialEnforced()) throw new Error(`${name}_controlled_trial_refused`);
     if (!managedEndpointConfigured(env)) throw new Error(`${name}_endpoint_mismatch`);
@@ -168,6 +174,17 @@ export function brainV2ProductionWiring(env: Env, deps: BrainV2WiringDeps): Brai
         transport: managedDispatch(env, deps, 'conversation', CONVERSATION_TRANSPORT_TIMEOUT_MS) as SolTransport });
     }
   }
+  // ---- 4. Owner-only booking-reply pilot (Luna).
+  let bookingReply: BrainV2Status['bookingReply'] = 'off';
+  let bookingReplyGenerator: ManagedBookingReplyGenerator | null = null;
+  if (routingClassifier) {
+    if (env.ODINLINK_BOOKING_REPLY_MONEY_STAGE !== BRAIN_V2_ATTESTATIONS.bookingReplyMoneyStage) bookingReply = 'not_attested';
+    else {
+      bookingReply = 'installed';
+      bookingReplyGenerator = createManagedBookingReplyGenerator({ authority: deps.routingAuthority,
+        transport: managedDispatch(env, deps, 'booking_reply', CONVERSATION_TRANSPORT_TIMEOUT_MS) as SolTransport });
+    }
+  }
   const interpretationCarriage = env.ODINLINK_KNOWLEDGE_INTERPRETATION_CARRIAGE === 'true';
   const routingAllowanceNanoUsd = routingClassifier ? ROUTING_MONEY.routingAllowanceNanoUsd : 0;
   // Canonical per-message spend identity: bound to the database fact (money stage attested) and the single pilot tenant, independent of
@@ -182,9 +199,9 @@ export function brainV2ProductionWiring(env: Env, deps: BrainV2WiringDeps): Brai
   const canonicalSpend: CanonicalSpendPolicy | null = canonicalSpendTenant !== null || allTenantsFromMs !== null
     ? Object.freeze({ legacyTenant: canonicalSpendTenant, allTenantsFromMs }) : null;
   const tenantAuthority = routingConfig.mode === 'active' || referenceConfig.dynamic ? BRAIN_V2_TENANT_AUTHORITY : null;
-  return Object.freeze({ routingClassifier, conversationGenerator, routingAllowanceNanoUsd, referenceBinding, interpretationCarriage, canonicalSpendTenant, canonicalSpend,
+  return Object.freeze({ routingClassifier, conversationGenerator, bookingReplyGenerator, routingAllowanceNanoUsd, referenceBinding, interpretationCarriage, canonicalSpendTenant, canonicalSpend,
     referenceDynamicTenants: referenceConfig.dynamic === true, durablePublicationAttestation: env.ODINLINK_DURABLE_PUBLICATION_SCOPE,
-    status: Object.freeze({ routing, conversation, reference, interpretationCarriage, routingRequestCapNanoUsd: routingAllowanceNanoUsd, canonicalSpendTenant,
+    status: Object.freeze({ routing, conversation, bookingReply, reference, interpretationCarriage, routingRequestCapNanoUsd: routingAllowanceNanoUsd, canonicalSpendTenant,
       routingMode: routingConfig.mode, referenceMode: referenceConfig.mode, tenantAuthority,
       canonicalSpendAllTenantsFrom: allTenantsFromMs === null ? null : new Date(allTenantsFromMs).toISOString().replace('.000Z', 'Z') }) });
 }

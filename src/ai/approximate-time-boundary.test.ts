@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { enumerateCandidateMinutes, isCanonicalSlotFree, type SlotMinuteConstraint } from './canonical-availability';
 import { detectNormalizedIntent, normalizeConversationText, parseBookingDate, parseTimeConstraint, zonedLocalIso, type NormalizedTimeConstraint } from './booking-intelligence';
 import { parseNormalizedTimeRange } from './channel-reliability';
+import { clockText } from './spoken-clock';
 
 // Execute the actual private parser and legacy caller, without server startup.
 const source = readFileSync(new URL('../../server.ts', import.meta.url), 'utf8');
@@ -42,7 +43,7 @@ interface PrivateFunctions {
 function privateFunctions() {
   const calls: SlotMinuteConstraint[] = [];
   const context = vm.createContext({
-    normalizeConversationText, parseTimeConstraint, parseNormalizedTimeRange, zonedLocalIso, isCanonicalSlotFree,
+    clockText, normalizeConversationText, parseTimeConstraint, parseNormalizedTimeRange, zonedLocalIso, isCanonicalSlotFree,
     isRescheduleIntent: (text: string) => detectNormalizedIntent(text) === 'reschedule',
     resolveExplicitBookingDate: (text: string) => parseBookingDate(text, 'Europe/Stockholm', new Date('2026-10-08'))?.value,
     Date: class extends Date { static now() { return Date.parse('2026-10-08T08:00:00Z'); } },

@@ -1,0 +1,411 @@
+/**
+ * Regression for the Telegram conversation of 2026-12-21: a service named in another language, a natural "yes" that also remarks on the
+ * available times, a repeated weekday, and booking replies that were always the deterministic fallback. Real native adapters and the shared
+ * booking engine; the routing and conversation providers are SCRIPTED, so this proves orchestration and authority, not model quality.
+ * No network, no paid call.
+ */
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend } from '../../tests/helpers/p0-incident-knowledge';
+import { configureCanonicalMessageSpend } from './knowledge-model-policy';
+import { BOOKING_REPLY_MONEY, bookingReplyBody, bookingReplyPilotSelected, createManagedBookingReplyGenerator } from './understanding/conversation/managed-booking';
+import { createAccountedRoutingClassifier } from './understanding/routing/money';
+import { readSemanticRoutingConfig, SemanticRoutingRuntime } from './understanding/routing/runtime';
+
+incidentFlags();
+Object.assign(process.env, { ODINLINK_SEMANTIC_ROUTING_CONTRACT: 'routing-v4', ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: 'true',
+  ODINLINK_KNOWLEDGE_GROUNDED_REASONING: 'true', P2_CONVERSATION_KEY_SECRET: 'synthetic-only-continuity-key' });
+const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../server');
+
+type Channel = 'telegram' | 'whatsapp' | 'messenger' | 'instagram';
+const ACCOUNT: Record<Channel, string> = { telegram: '123456', whatsapp: '10001', messenger: '40001', instagram: '30001' };
+const RECIPIENT = '46700000001', CONVERSATION = '4a42ea3a-12f0-4145-822a-6a996cb80c45';
+const SERVICES = [
+  { id: 'svc-tiktok', name: 'video for tiktok', active: true, durationMinutes: 15 },
+  { id: 'svc-consultation', name: 'Video Consultation', active: true, durationMinutes: 30 },
+  { id: 'svc-paused', name: 'Portrait', active: false, durationMinutes: 30 },
+];
+// Two days ahead, every day open: the test does not depend on the weekday it runs on.
+const target = new Date(Date.now() + 2 * 86_400_000);
+const DATE = target.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' });
+const weekday = (language: string) => target.toLocaleDateString(language, { weekday: 'long', timeZone: 'Europe/Stockholm' });
+const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+
+type Reading = { intent: string; mention?: string; selection?: { status: string; pick: string[] }; affirmed?: boolean; affirmative?: boolean; secondary?: string[] };
+type Lang = { service: string; ask: (d: string) => string; pick: string; accept: string; again: (d: string) => string };
+const L: Record<string, Lang> = {
+  en: { service: 'video advice session', ask: d => `I would like to book a video advice session on ${d} after 15:00`, pick: '15:30 works for me',
+    accept: 'Yes, please book it. Great that you have available times at that hour.', again: d => `I want that same 15:30 on ${d}. Please book it.` },
+  sv: { service: 'videorådgivning', ask: d => `Jag vill boka videorådgivning på ${d} efter 15:00`, pick: '15:30 passar mig',
+    accept: 'Ja, boka den tack. Så bra att ni har lediga tider då.', again: d => `Samma tid 15:30 på ${d}, tack.` },
+  de: { service: 'Videoberatung', ask: d => `Ich möchte eine Videoberatung am ${d} nach 15:00 buchen`, pick: '15:30 passt mir',
+    accept: 'Ja, bitte buchen. Schön, dass Sie da freie Termine haben.', again: d => `Dieselbe Uhrzeit, 15:30 am ${d}, bitte.` },
+  es: { service: 'asesoría por vídeo', ask: d => `Quiero reservar una asesoría por vídeo el ${d} después de las 15:00`, pick: 'Las 15:30 me va bien',
+    accept: 'Sí, por favor. Genial tener horarios disponibles a esa hora.', again: d => `Quiero esa misma hora, 15:30, el ${d}. Por favor, resérvala.` },
+  fa: { service: 'مشاوره ویدیویی', ask: d => `سلام، برای ${d} بعد از ساعت 15:00 مشاوره ویدیویی می خوام رزرو کنم`, pick: 'ساعت 15:30 برام مناسبه',
+    accept: 'بله, لطفاً رزرو کن. خیلی خوب شد که برای اون ساعت وقت خالی دارید.', again: d => `من همون ساعت 15:30 ${d} رو می خوام. لطفاً همون رو رزرو کن.` },
+  ar: { service: 'استشارة بالفيديو', ask: d => `أريد حجز استشارة بالفيديو يوم ${d} بعد الساعة 15:00`, pick: 'الساعة 15:30 تناسبني',
+    accept: 'نعم، من فضلك. رائع وجود المواعيد المتاحة في ذلك الوقت.', again: d => `نفس الساعة 15:30 يوم ${d} من فضلك. احجزه.` },
+};
+let serial = 0;
+
+async function harness(t: TestContext, channel: Channel, language: string, options: { managed?: boolean; pilot?: string; services?: any[]; hours?: [string, string] } = {}) {
+  const businessId = incidentConfig.id, original = { ...incidentConfig };
+  Object.assign(incidentConfig, { language, services: options.services ?? SERVICES, defaultBookingService: undefined,
+    workingHours: Object.fromEntries(DAYS.map(d => [d, [{ start: options.hours?.[0] ?? '09:00', end: options.hours?.[1] ?? '17:00' }]])) });
+  const env: Record<string, string | undefined> = {
+    ODINLINK_SEMANTIC_SERVICE_SELECTION_OWNER_CONVERSATION: `${businessId}:${channel}:${CONVERSATION}`,
+    ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION: options.managed ? `${businessId}:${channel}:${options.pilot ?? CONVERSATION}` : undefined,
+    ODINLINK_META_OWNER_CANARY_CONVERSATIONS: channel === 'telegram' || channel === 'instagram' ? undefined
+      : `${businessId}:${channel}:${ACCOUNT[channel]}:${RECIPIENT}:${CONVERSATION}` };
+  const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  const apply = (values: Record<string, string | undefined>) => { for (const [k, v] of Object.entries(values)) if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+  apply(env);
+  configureCanonicalMessageSpend({ legacyTenant: null, allTenantsFromMs: 1 });
+  boundary.reset();
+  t.after(() => { boundary.reset(); configureCanonicalMessageSpend(null); apply(prior); Object.assign(incidentConfig, original); });
+
+  const state = { reading: { intent: 'general_conversation' } as Reading, sends: [] as string[], presentations: [] as any[], observations: [] as any[],
+    routingCalls: 0, money: [] as string[], pilot: [] as any[], incomplete: false, bodies: [] as any[], unmanaged: 0, mutations: 0, denyConversation: false,
+    reply: undefined as undefined | ((facts: any) => string) };
+  t.mock.method(globalThis, 'fetch', async (input: any, init: any) => {
+    if (/sendMessage|\/messages/u.test(String(input))) { const text = interceptedIncidentSend(input, init); if (text) state.sends.push(text); }
+    return Response.json({ ok: true, result: { message_id: 1, chat: { id: Number(RECIPIENT) } }, message_id: 'm', recipient_id: RECIPIENT,
+      messaging_product: 'whatsapp', contacts: [{ wa_id: RECIPIENT }], messages: [{ id: 'wamid.x' }] });
+  });
+  const scope = { businessId, channel, providerAccount: ACCOUNT[channel], conversationId: CONVERSATION };
+  const intakeRuntime = {
+    admissionEnabled: true, admissionEnabledFor: () => true, options: { controls: () => ({ admission: true }) }, stopped: false, event: () => {},
+    bindings: { resolve: async () => ({ binding: { ...scope, account: scope.providerAccount, connectionId: 'fake', recipient: RECIPIENT, mac: 'synthetic' },
+      connection: { id: 'fake', businessId, provider: channel, providerAccountId: scope.providerAccount, status: 'connected',
+        credential: { accessToken: channel === 'telegram' ? incidentConfig.telegramToken : 'synthetic-only' } } }) },
+    beginIntake: async (inbound: any) => {
+      const eventId = String(inbound.eventId ?? inbound.order?.eventId ?? inbound.event?.eventId), acceptedAt = Date.now();
+      return { run: true, admission: { scope, eventId, order: inbound.order, intakeOwner: 'offline-owner', result: { mayAttach: true, disposition: 'ACCEPTED',
+        acceptance: { identity: { turnId: `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`, eventId, sequence: serial, acceptedAt, expiresAt: acceptedAt + 75_000 } } } } };
+    },
+    intakeStatus: async () => ({ state: 'ROUTING', owner: 'offline-owner' }), finishIntake: async () => ({ state: 'TERMINAL', reason: 'FOREGROUND_HANDLED' }),
+    history: async (_: unknown, history: unknown) => history,
+  };
+  const authority = (ledger: (c: string) => void) => () => ({ id: 'offline-owner', approvalReference: 'test', providerProjectId: 'proj_test',
+    maximumRequestNanoUsd: 100_000_000, maximumTurnNanoUsd: 900_000_000, transition: async (command: string, payload: any) => {
+      ledger(command);
+      return command !== 'reserve' ? { settled: true } : payload.quote.stage === 'booking_reply' && state.denyConversation ? { denied: 'budget_exhausted' } : { id: 'hold', reservationKey: payload.quote.reservationKey, maximumNanoUsd: payload.quote.maximumNanoUsd };
+    } });
+  const answer = (value: unknown) => ({ status: 200, json: { id: 'resp_test', status: 'completed', usage: { input_tokens: 300, output_tokens: 90, input_tokens_details: { cached_tokens: 0 } },
+    output: [{ content: [{ type: 'output_text', text: JSON.stringify(value) }] }] } });
+  const forbidden = async () => { state.mutations++; throw new Error('no mutation'); };
+  boundary.configure({
+    nativeKnowledgeRuntime: channel === 'instagram' ? undefined : intakeRuntime,
+    semanticRoutingRuntime: new SemanticRoutingRuntime({
+      config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(businessId),
+        ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${businessId}:${channel}:${RECIPIENT}` }),
+      observe: (event: any) => state.observations.push(event),
+      classifier: createAccountedRoutingClassifier({ authority: authority(() => {}) as any, transport: async (body: any) => {
+        state.routingCalls++;
+        const { message, services } = JSON.parse(body.input), r = state.reading;
+        const refs = (r.selection?.pick ?? []).map(name => services?.find((s: any) => s.labels[0] === name)?.ref).filter(Boolean);
+        return answer({ primaryIntent: r.intent, secondaryIntents: r.secondary ?? [], confidence: 0.97, requestsMutation: r.intent === 'new_booking' || r.intent === 'confirmation',
+          asksInformation: false, confirmation: r.affirmed ? 'affirmed' : 'none', continuesActiveBooking: r.intent === 'booking_continuation', language, resolvedQuestion: message,
+          referencesResolved: false, languageSwitch: false, clarificationCandidates: [], mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' },
+          bookingRequest: { serviceMention: r.mention ?? '', affirmative: r.affirmative ?? r.intent === 'new_booking' }, evidence: [r.intent, ...r.secondary ?? []].map(intent => ({ quote: message, intent })),
+          // Exactly what a booking turn carries: no attribute, no informational service mention.
+          informationRequest: { serviceMention: '', attributes: [], otherNeeds: false, premise: null,
+            ...(services ? { serviceSelection: r.selection ? { status: r.selection.status, refs } : { status: 'none', refs: [] } } : {}) } });
+      } } as any),
+    }),
+    bookingReplyGenerator: createManagedBookingReplyGenerator({ authority: authority(c => state.money.push(c)) as any, transport: async (body: any) => {
+      state.money.push('dispatch'); state.bodies.push(body);
+      const facts = JSON.parse(body.input).FACTS;
+      if (state.incomplete) return { status: 200, json: { ...answer({}).json, status: 'incomplete' } } as any;
+      return answer({ reply: state.reply?.(facts) ?? 'unscripted' }) as any;
+    } }),
+    bookingReplyPilotDiagnostic: (event: any) => state.pilot.push(event),
+    bookingPresentationDiagnostic: (event: any) => state.presentations.push(event),
+    semanticLanguageResolver: async () => ({ language, confidence: 1 }), postProcess: async () => {}, incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
+    knowledgeSearch: async () => [], semanticKnowledgeSearch: async () => [], aiGenerate: async () => { state.unmanaged++; return { text: 'unmanaged', functionCalls: [] }; },
+    calendarAdapter: { getCalendarId: () => 'cal', getEvents: async () => [], checkSlots: async () => ({ available_slots_string: '' }), insertAppointment: forbidden, cancelAppointment: forbidden },
+    recordAppointment: forbidden,
+  } as any);
+  const session = incidentSession(boundary, channel, RECIPIENT);
+  const say = async (text: string, reading: Reading) => {
+    state.reading = reading; state.sends.length = 0; state.presentations.length = 0; state.observations.length = 0; state.money.length = 0; state.pilot.length = 0;
+    await incidentInbound(boundary, channel, text, RECIPIENT);
+    return { pending: boundary.pendingStateSnapshot(session) as any, reply: state.sends.join('\n'), presentation: state.presentations.at(-1), money: [...state.money] };
+  };
+  return { state, say };
+}
+const SELECTED = (l: Lang): Reading => ({ intent: 'new_booking', mention: l.service, selection: { status: 'selected', pick: ['Video Consultation'] } });
+const localStart = (value: unknown) => new Date(String(value)).toLocaleString('sv-SE', { timeZone: 'Europe/Stockholm' }).slice(0, 16);
+
+for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) for (const [language, l] of Object.entries(L)) {
+  test(`${channel}/${language}: translated service, natural yes and repeated weekday keep one service and one slot`, async t => {
+    const h = await harness(t, channel, language), day = weekday(language);
+    const asked = await h.say(l.ask(day), SELECTED(l));
+    assert.equal(h.state.observations[0]?.serviceSelection?.status, 'selected', 'the selection of a booking turn is reported');
+    assert.equal(asked.pending?.service, 'Video Consultation', asked.reply);
+    assert.equal(asked.pending?.status, 'awaiting_time_selection', asked.reply);
+    const picked = await h.say(l.pick, { intent: 'booking_continuation' });
+    assert.equal(localStart(picked.pending?.dateTime), `${DATE} 15:30`, picked.reply);
+    assert.equal(picked.pending?.status, 'awaiting_confirmation');
+
+    // The repeated weekday names one day, never a range, and the slot shown is the slot held.
+    const again = await h.say(l.again(day), { intent: 'booking_continuation' });
+    assert.equal(localStart(again.pending?.dateTime), `${DATE} 15:30`, again.reply);
+    const constraint = again.pending?.availabilityConstraint;
+    if (constraint) assert.equal(constraint.endDate, constraint.startDate, 'one weekday is one day');
+    assert.ok((again.pending?.offeredSlots ?? []).every((slot: string) => slot.includes(DATE)), JSON.stringify(again.pending?.offeredSlots));
+
+    const accepted = await h.say(l.accept, { intent: 'confirmation', affirmed: true });
+    assert.equal(accepted.pending?.status, 'awaiting_contact', accepted.reply);
+    assert.equal(localStart(accepted.pending?.dateTime), `${DATE} 15:30`);
+    assert.equal(accepted.presentation?.kind, 'missing_contact', 'the yes is not answered with another availability search');
+    assert.equal(h.state.mutations, 0, 'nothing is booked before the contact details');
+    assert.equal(h.state.unmanaged, 0);
+  });
+}
+
+// Instagram has no owner rollout (closed at native intake), so its real adapter runs without an offered inventory; same shared engine.
+for (const [language, l] of Object.entries(L)) test(`instagram/${language}: natural yes keeps the selected slot`, async t => {
+  const h = await harness(t, 'instagram', language);
+  const asked = await h.say(l.ask(weekday(language)).replace(l.service, 'Video Consultation'), { intent: 'new_booking', mention: 'Video Consultation' });
+  assert.equal(asked.pending?.service, 'Video Consultation', asked.reply);
+  await h.say(l.pick, { intent: 'booking_continuation' });
+  const accepted = await h.say(l.accept, { intent: 'confirmation', affirmed: true });
+  assert.equal(accepted.pending?.status, 'awaiting_contact', accepted.reply);
+  assert.equal(localStart(accepted.pending?.dateTime), `${DATE} 15:30`);
+});
+
+test('fa: every fused weekday name is one day, not that day until Saturday', async t => {
+  for (let ahead = 1; ahead <= 6; ahead++) {
+    const day = new Date(Date.now() + ahead * 86_400_000), iso = day.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' });
+    const name = day.toLocaleDateString('fa', { weekday: 'long', timeZone: 'Europe/Stockholm' }).replace(/[\u200c\s]/gu, '');
+    const h = await harness(t, 'telegram', 'fa');
+    const r = await h.say(`مشاوره ویدیویی ${name} رو می خوام ساعت 15:30`, SELECTED(L.fa));
+    assert.deepEqual([r.pending?.availabilityConstraint?.startDate, r.pending?.availabilityConstraint?.endDate], [iso, iso], name);
+    t.mock.restoreAll();
+  }
+});
+
+test('fa/ar: a real weekday range stays a range', async t => {
+  for (const [language, text] of [['fa', 'مشاوره ویدیویی دوشنبه تا چهارشنبه'], ['fa', 'مشاوره ویدیویی دوشنبه و سه شنبه'], ['ar', 'استشارة بالفيديو الاثنين والثلاثاء']] as const) {
+    const h = await harness(t, 'telegram', language);
+    const r = await h.say(text, SELECTED(L[language]));
+    const c = r.pending?.availabilityConstraint;
+    assert.ok(c && c.endDate > c.startDate, `${text}: ${JSON.stringify(c)}`);
+    t.mock.restoreAll();
+  }
+});
+
+async function selectedSlot(t: TestContext, language: string, options: Parameters<typeof harness>[3] = {}, channel: Channel = 'telegram') {
+  const h = await harness(t, channel, language, options), l = L[language];
+  await h.say(l.ask(weekday(language)), SELECTED(l));
+  await h.say(l.pick, { intent: 'booking_continuation' });
+  return h;
+}
+
+// Without any semantic affirmation (routing says only "continuation"), the customer's own words still decide.
+for (const [language, l] of Object.entries(L)) test(`${language}: a remark after a deterministic yes keeps the slot without a semantic signal`, async t => {
+  const h = await selectedSlot(t, language);
+  const r = await h.say(l.accept, { intent: 'booking_continuation' });
+  assert.equal(r.pending?.status, 'awaiting_contact', r.reply);
+  assert.equal(localStart(r.pending?.dateTime), `${DATE} 15:30`);
+});
+
+const SEARCHES: Record<string, string> = {
+  en: 'Yes. But show me other available times first.', sv: 'Ja. Men visa andra lediga tider först.', de: 'Ja. Aber zeigen Sie mir zuerst freie Termine.',
+  es: 'Sí. Pero ¿qué horarios disponibles hay?', fa: 'بله. ولی اول وقت های خالی دیگه رو نشان بده؟', ar: 'نعم. لكن ما المواعيد المتاحة الأخرى؟',
+};
+for (const [language, text] of Object.entries(SEARCHES)) test(`${language}: a yes followed by a request for available times is still a search`, async t => {
+  const h = await selectedSlot(t, language);
+  const r = await h.say(text, { intent: 'booking_continuation' });
+  assert.notEqual(r.pending?.status, 'awaiting_contact', r.reply);
+  assert.equal(h.state.mutations, 0);
+});
+
+test('a semantic yes never overrides a different date or time', async t => {
+  const h = await selectedSlot(t, 'en');
+  const r = await h.say('Yes, book it at 16:00. Great that you have available times.', { intent: 'confirmation', affirmed: true });
+  assert.notEqual(r.pending?.status, 'awaiting_contact', r.reply);
+});
+
+test('service choice is never guessed: ambiguous asks, unknown and inactive stay unbookable, an exact contrary name wins', async t => {
+  // A phrase no lexical table knows, so only the catalog selection can identify the service.
+  const day = weekday('fa'), l = { ...L.fa, service: 'گفتگوی تصویری با کارشناس', ask: (d: string) => `گفتگوی تصویری با کارشناس می خوام، ${d} بعد از ساعت 15:00` };
+  const run = async (text: string, reading: Partial<Reading>) => { const h = await harness(t, 'telegram', 'fa');
+    const r = await h.say(text, { ...SELECTED(l), ...reading }); t.mock.restoreAll(); return r; };
+  const ambiguous = await run(l.ask(day), { selection: { status: 'ambiguous', pick: ['Video Consultation', 'video for tiktok'] } });
+  assert.equal(ambiguous.presentation?.kind, 'ambiguous_service');
+  assert.ok(ambiguous.reply.includes('Video Consultation') && ambiguous.reply.includes('video for tiktok'), ambiguous.reply);
+  const unknown = await run(l.ask(day), { selection: { status: 'unknown', pick: [] } });
+  assert.equal(unknown.presentation?.kind, 'unsupported_service', unknown.reply);
+  const absent = await run(l.ask(day), { selection: undefined });
+  assert.equal(absent.presentation?.kind, 'unsupported_service', absent.reply);
+  const known = await run(l.ask(day), {});
+  assert.equal(known.pending?.service, 'Video Consultation', known.reply);
+  const contrary = await run(`video for tiktok ${day} رزرو می خوام`, { mention: 'video for tiktok' });
+  assert.equal(contrary.pending?.service, 'video for tiktok', contrary.reply);
+});
+
+const NATURAL = (f: any) => `پس ${f.service} را برای ${f.slots[0]} کنار گذاشتم؛ آیا این زمان را تأیید می‌کنید تا رزرو را ادامه بدهم؟`;
+for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) {
+  test(`${channel}: in the owner pilot, the booking reply is generated once through the accounted stage`, async t => {
+    const h = await harness(t, channel, 'fa', { managed: true }), l = L.fa;
+    await h.say(l.ask(weekday('fa')), SELECTED(l));
+    h.state.reply = NATURAL;
+    const r = await h.say(l.pick, { intent: 'booking_continuation' });
+    assert.deepEqual([r.presentation?.kind, r.presentation?.source, r.presentation?.validationReason], ['confirm_slot', 'openai', undefined], JSON.stringify(r.presentation));
+    assert.ok(r.reply.includes('کنار گذاشتم') && r.reply.includes(`${DATE} 15:30`), r.reply);
+    assert.deepEqual(r.money, ['reserve', 'dispatch', 'settle'], 'one accounted dispatch');
+    assert.equal(h.state.unmanaged, 0);
+    const body = h.state.bodies.at(-1);
+    assert.equal('tools' in body, false);
+    assert.deepEqual([body.model, body.reasoning, body.max_output_tokens], ['gpt-5.6-luna', { effort: 'none' }, 150]);
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) <= BOOKING_REPLY_MONEY.maxBodyBytes);
+    const [m] = h.state.pilot;
+    assert.equal(h.state.pilot.length, 1);
+    assert.deepEqual([m.source, m.fallbackReason, m.dispatched, m.inputTokens, m.outputTokens, m.costUsd], ['openai', null, true, 300, 90, (300 * 200 + 90 * 1200) / 1e9]);
+    assert.ok(Number.isSafeInteger(m.latencyMs) && m.latencyMs >= 0);
+    assert.ok(!JSON.stringify(m).includes(RECIPIENT) && !JSON.stringify(m).includes(l.pick), 'content-free');
+  });
+}
+
+test('generated text that contradicts the facts and the switch being off both keep the verified reply', async t => {
+  const h = await harness(t, 'telegram', 'fa', { managed: true }), l = L.fa;
+  h.state.reply = f => `${f.service} برای شما رزرو شد.`;
+  await h.say(l.ask(weekday('fa')), SELECTED(l));
+  const invented = await h.say(l.pick, { intent: 'booking_continuation' });
+  assert.deepEqual([invented.presentation.source, invented.presentation.fallbackReason], ['deterministic', 'grounding_or_language_rejected']);
+  assert.ok(!invented.reply.includes('رزرو شد'), invented.reply);
+  t.mock.restoreAll();
+
+  const off = await harness(t, 'telegram', 'fa');
+  const r = await off.say(l.ask(weekday('fa')), SELECTED(l));
+  assert.equal(r.presentation.source, 'deterministic');
+  assert.deepEqual(r.money, [], 'no additional paid call without the switch');
+});
+
+const INCIDENT = 'این هفته خیلی سرم شلوغه, ولی می خوام یه مشاوره ویدیویی داشته باشم. پنجشنبه بعد از ساعت سه بعدازظهر وقت خالی دارید?';
+for (const [label, reading] of Object.entries({
+  'a longer quoted mention': { intent: 'new_booking', mention: 'یه مشاوره ویدیویی داشته باشم' },
+  'an availability question, not affirmative': { intent: 'availability', mention: 'مشاوره ویدیویی', affirmative: false },
+  'a new booking with availability': { intent: 'new_booking', secondary: ['availability'], mention: 'مشاوره ویدیویی' },
+} as Record<string, Reading>)) test(`incident wording resolves the configured service: ${label}`, async t => {
+  const h = await harness(t, 'telegram', 'fa');
+  const r = await h.say(INCIDENT, { ...reading, selection: { status: 'selected', pick: ['Video Consultation'] } });
+  assert.equal(r.pending?.service, 'Video Consultation', r.reply);
+  assert.equal(r.presentation?.kind, 'availability', r.reply);
+  assert.equal(h.state.routingCalls, 1, 'the one routing call, nothing more');
+});
+
+test('a turn whose budget is refused falls back without dispatching', async t => {
+  const h = await harness(t, 'telegram', 'fa', { managed: true }), l = L.fa;
+  h.state.denyConversation = true;
+  const r = await h.say(l.ask(weekday('fa')), SELECTED(l));
+  assert.deepEqual([r.presentation.source, r.presentation.fallbackReason, r.money], ['deterministic', 'managed_stage_money_denied', ['reserve']]);
+  assert.ok(r.reply, 'the customer still gets the verified reply');
+});
+
+test('another conversation is never in the pilot, and a truncated reply records its cost and falls back', async t => {
+  const other = await harness(t, 'telegram', 'fa', { managed: true, pilot: '00000000-0000-4000-8000-000000000000' }), l = L.fa;
+  const r = await other.say(l.ask(weekday('fa')), SELECTED(l));
+  assert.deepEqual([r.presentation.source, r.money, other.state.pilot], ['deterministic', [], []]);
+  t.mock.restoreAll();
+  for (const value of ['', '*', 'true', '3', '3:telegram', '3:telegram:a,3:telegram:b', '4:telegram:a', '3:whatsapp:a'])
+    assert.equal(bookingReplyPilotSelected({ businessId: 3, channel: 'telegram', conversationId: 'a' }, { ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION: value }), false, value);
+
+  const cut = await harness(t, 'telegram', 'fa', { managed: true });
+  cut.state.incomplete = true;
+  const c = await cut.say(l.ask(weekday('fa')), SELECTED(l));
+  assert.deepEqual([c.presentation.source, c.presentation.fallbackReason, c.money], ['deterministic', 'managed_stage_provider_incomplete', ['reserve', 'dispatch', 'settle']]);
+  assert.ok(cut.state.pilot[0].costUsd > 0 && c.reply);
+});
+
+test('the request carries only what the wording needs, and an unfittable list is never paid for', () => {
+  const recent = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `turn-${i} ${'x'.repeat(900)}` }));
+  const base = { recent, latestText: 'y'.repeat(1200), repeated: false, previousReply: 'z', toneConfig: { tonePreset: 'warm', emojiUsage: 'light', formality: 'casual' } };
+  for (const language of Object.keys(L)) {
+    const body = bookingReplyBody({ ...base, facts: { kind: 'confirm_slot', language, service: 'Video Consultation', slots: ['2026-12-24 15:30'], name: 'Private Person', phone: '+46700000009' } }) as any;
+    const wire = JSON.stringify(body), input = JSON.parse(body.input);
+    assert.ok(!/Private Person|46700000009/u.test(wire), 'no contact details');
+    assert.equal(input.conversation.length, 4); assert.ok(input.conversation[0].includes('turn-6'));
+    assert.ok(body.instructions.includes({ en: 'English', sv: 'Swedish', de: 'German', es: 'Spanish', fa: 'Persian', ar: 'Arabic' }[language]!));
+    assert.ok(/welcoming/u.test(body.instructions) && /informal/u.test(body.instructions), 'business tone');
+    assert.ok(Buffer.byteLength(wire) < 4000, String(Buffer.byteLength(wire)));
+  }
+  const slots = Array.from({ length: 12 }, (_, i) => `2026-12-24 ${String(9 + i).padStart(2, '0')}:00`);
+  assert.equal(bookingReplyBody({ ...base, facts: { kind: 'availability', language: 'fa', slots } }), 'reply_exceeds_output_limit');
+});
+
+// ---------------------------------------------------------------------------------------------- spoken hours
+const SPOKEN: Record<string, { ask: (d: string) => string; answer: string; yes: string; question: RegExp }> = {
+  en: { ask: d => `I would like to book a Video Consultation on ${d} after three`, answer: 'In the afternoon', yes: 'Yes', question: /03:00.*15:00/u },
+  sv: { ask: d => `Jag vill boka en Video Consultation på ${d} efter tre`, answer: 'På eftermiddagen', yes: 'Ja', question: /03:00 på morgonen eller 15:00/u },
+  de: { ask: d => `Ich möchte eine Video Consultation am ${d} nach drei buchen`, answer: 'Nachmittags', yes: 'Ja', question: /03:00 Uhr morgens oder 15:00/u },
+  es: { ask: d => `Quiero reservar una Video Consultation el ${d} después de las tres`, answer: 'Por la tarde', yes: 'Sí', question: /03:00 de la mañana o a las 15:00/u },
+  fa: { ask: d => `سلام، برای ${d} بعد از ساعت سه وقت خالی برای Video Consultation دارید؟`, answer: 'بعد از ظهر', yes: 'بله', question: /03:00 صبح است یا 15:00/u },
+  ar: { ask: d => `أريد حجز Video Consultation يوم ${d} بعد الساعة الثالثة`, answer: 'بعد الظهر', yes: 'نعم', question: /03:00 صباحًا أم 15:00/u },
+};
+const BOOK: Reading = { intent: 'new_booking', mention: 'Video Consultation', selection: { status: 'selected', pick: ['Video Consultation'] } };
+const slotTimes = (pending: any): string[] => (pending?.ownedOfferedSlots ?? []).map((slot: any) => localStart(slot.start));
+const afterThree = (pending: any, reply: string) => {
+  const times = slotTimes(pending);
+  assert.ok(times.length > 0, reply);
+  assert.ok(times.every(time => time.startsWith(DATE) && time.slice(11) > '15:00'), JSON.stringify(times));
+};
+
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) for (const [language, l] of Object.entries(SPOKEN)) {
+  test(`${channel}/${language}: "after three" at an office is 15:00 without a question`, async t => {
+    const h = await harness(t, channel, language);
+    const r = await h.say(l.ask(weekday(language)), BOOK);
+    assert.equal(r.pending?.service, 'Video Consultation', r.reply);
+    assert.doesNotMatch(r.reply, l.question);
+    afterThree(r.pending, r.reply);
+  });
+  test(`${channel}/${language}: "after three" open around the clock asks, changes nothing, and the answer resumes the request`, async t => {
+    const h = await harness(t, channel, language, { hours: ['00:00', '23:30'] });
+    const asked = await h.say(l.ask(weekday(language)), BOOK);
+    assert.match(asked.reply, l.question);
+    assert.equal(asked.pending ?? null, null, 'asking opens no booking');
+    assert.deepEqual(asked.money, []);
+    const yes = await h.say(l.yes, { intent: 'confirmation', affirmed: true });
+    assert.match(yes.reply, l.question, 'yes does not choose');
+    assert.equal(yes.pending ?? null, null);
+    const paid = h.state.routingCalls;
+    const answered = await h.say(l.answer, { intent: 'general_conversation' });
+    assert.equal(answered.pending?.service, 'Video Consultation', answered.reply);
+    afterThree(answered.pending, answered.reply);
+    if (channel === 'messenger') assert.ok(h.state.routingCalls - paid <= 1);
+    assert.equal(h.state.mutations + h.state.unmanaged, 0);
+  });
+}
+
+test('an AM/PM question never lets "yes" confirm the slot that was already selected', async t => {
+  const h = await harness(t, 'telegram', 'en', { hours: ['00:00', '23:30'] }), day = weekday('en');
+  await h.say(`I would like to book a Video Consultation on ${day} after 15:00`, BOOK);
+  const picked = await h.say('15:30 works for me', { intent: 'booking_continuation' });
+  assert.equal(localStart(picked.pending?.dateTime), `${DATE} 15:30`, picked.reply);
+  const asked = await h.say(`Do you have available times on ${day} after four instead?`, { intent: 'booking_continuation' });
+  assert.match(asked.reply, /04:00.*16:00/u);
+  assert.equal(localStart(asked.pending?.dateTime), `${DATE} 15:30`, 'the selection is untouched');
+  const yes = await h.say('Yes', { intent: 'confirmation', affirmed: true });
+  assert.match(yes.reply, /04:00.*16:00/u);
+  assert.equal(yes.pending?.status, 'awaiting_confirmation');
+  const answered = await h.say('16:00', { intent: 'booking_continuation' });
+  assert.ok(slotTimes(answered.pending).length > 0 && slotTimes(answered.pending).every(time => time.slice(11) > '16:00'), answered.reply);
+});
+
+test('a different request after the question is an ordinary new turn', async t => {
+  const h = await harness(t, 'telegram', 'en', { hours: ['00:00', '23:30'] });
+  await h.say(SPOKEN.en.ask(weekday('en')), BOOK);
+  const other = await h.say(`I would like to book a Video Consultation on ${weekday('en')} at 10:00`, BOOK);
+  assert.ok(slotTimes(other.pending).length > 0 && slotTimes(other.pending).some(time => time.endsWith('10:00')), other.reply);
+});
+
+test('outside the owner pilot a booking reply has no generator and stays deterministic', async t => {
+  const h = await harness(t, 'telegram', 'en', { managed: true, pilot: '00000000-0000-4000-8000-000000000000' });
+  const r = await h.say(L.en.ask(weekday('en')), SELECTED(L.en));
+  assert.equal(r.presentation?.fallbackReason ?? r.presentation?.reason, 'generation_not_configured', JSON.stringify(r.presentation));
+  assert.deepEqual(r.money, []);
+  assert.equal(h.state.unmanaged, 0);
+});

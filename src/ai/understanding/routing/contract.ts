@@ -67,7 +67,10 @@ export type RoutingUnderstanding = Readonly<{
   /** Structured booking intent (null when no booking intent is proposed). serviceMention: the customer's exact words naming the
    * requested service, verbatim from the latest message (the booking span for a mixed request), or null when no service is named.
    * Never authority: the Booking Engine still matches it against the configured catalog and owns availability and confirmation. */
-  bookingRequest: null | Readonly<{ intent: RoutingIntent; serviceMention: string | null; affirmative: boolean }>;
+  bookingRequest: null | Readonly<{ intent: RoutingIntent; serviceMention: string | null; affirmative: boolean;
+    /** Closed-set service selection v1 only: the offered reference(s) Sol proposes for serviceMention. Never authority: the Booking
+     * Engine resolves it against the current tenant catalog (resolveBookingServiceSelection). */
+    serviceSelection?: ServiceSelectionProposal }>;
   /** routing-v3 only (null otherwise, or when unusable): Sol's proposal of the configured-service attributes asked about. Never authority:
    * src/ai/configured-service-semantics.ts binds it to the current tenant catalog by stable id from the customer's own words. */
   informationRequest?: null | Readonly<{ serviceMention: string; attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean;
@@ -325,7 +328,13 @@ export function decodeRoutingUnderstanding(raw: unknown, message: string, versio
   if (bookingIntent) {
     const mention = normalizeForQuote(br.serviceMention);
     if (mention && !quoteIncluded(parts ? normalizeForQuote(parts.bookingSpan) : haystack, mention)) return { ok: false, reason: 'booking_request_invalid' };
-    booking = Object.freeze({ intent: bookingIntent, serviceMention: mention ? br.serviceMention.trim() : null, affirmative: br.affirmative });
+    // The selection is one answer for the whole turn. A booking turn normally asks for no price or duration, so informationRequest
+    // decodes to null there; the selection must not be lost with it. It is only kept for a service the customer named in this turn.
+    const info = o.informationRequest as Record<string, unknown> | null;
+    const selection = version === ROUTING_UNDERSTANDING_VERSION_V4 && serviceRefs?.length && mention && info && typeof info === 'object'
+      ? decodeServiceSelection(info.serviceSelection, serviceRefs) : undefined;
+    booking = Object.freeze({ intent: bookingIntent, serviceMention: mention ? br.serviceMention.trim() : null, affirmative: br.affirmative,
+      ...(selection ? { serviceSelection: selection } : {}) });
   }
   const candidates = o.clarificationCandidates;
   const clarificationCandidates = acceptsCandidates && primaryIntent === 'clarification' &&

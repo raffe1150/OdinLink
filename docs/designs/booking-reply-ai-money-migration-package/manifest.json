@@ -1,0 +1,21 @@
+{
+  "packageVersion": "booking-reply-stage-v1",
+  "function": "ai_money.transition_core_v2(text,text,text,jsonb,jsonb)",
+  "stage": "booking_reply",
+  "model": "gpt-5.6-luna",
+  "ratesVersion": "openai-luna-standard-2026-07-30",
+  "outputTokenLimit": 150,
+  "requestCapNanoUsd": 2500000,
+  "pilotTotalNanoUsd": 500000000,
+  "applied": false,
+  "automaticMigrationDiscovery": false,
+  "applicationAttestation": "ODINLINK_BOOKING_REPLY_MONEY_STAGE=luna-booking-reply-v1",
+  "pilotSelection": "ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION=<business>:<channel>:<durable conversation id>",
+  "expectedCurrentBodyMd5": "332d2301485069b4f56e84b5df924292",
+  "newBodyMd5": "d9db1d4d02aa2752c670ae278a297253",
+  "sha256": {
+    "booking-reply-stage-v1.sql": "0e64734d5dc5ef34226f4af1cd2bf49d5e5eadc9b669bd6d3bee7dac83280a2b",
+    "rollback-booking-reply-stage-v1.sql": "ced915ea8c7d491a8a4293468cd56789434d982b3e963e4fe112079b00eb5f07",
+    "preflight-readonly.sql": "f26194045957cdf24d67b0c01cd0c880a5eb631a3fdf470dcde36010cda3a788"
+  }
+}

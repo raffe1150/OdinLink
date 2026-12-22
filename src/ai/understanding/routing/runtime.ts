@@ -230,7 +230,7 @@ export class SemanticRoutingRuntime {
         ...(providerError && outcome.kind === 'unavailable' && outcome.reason === 'provider_error' ? { providerError } : {}),
         ...(this.offersServices(turn) ? { serviceSelection: Object.freeze({ offered: turn.serviceInventory!.entries.length,
           complete: turn.serviceInventory!.complete,
-          status: outcome.kind === 'ok' ? outcome.value.informationRequest?.serviceSelection?.status ?? 'absent' : 'unavailable' }) } : {}) }));
+          status: outcome.kind === 'ok' ? (outcome.value.informationRequest?.serviceSelection ?? outcome.value.bookingRequest?.serviceSelection)?.status ?? 'absent' : 'unavailable' }) } : {}) }));
     } catch { /* observation never changes routing */ }
     const currentLanguage = this.mode === 'owner' && applied && outcome.kind === 'ok' &&
       outcome.value.version === ROUTING_UNDERSTANDING_VERSION_V4 && outcome.value.confidence >= 0.85

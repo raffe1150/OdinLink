@@ -22,7 +22,11 @@ export type RouteDecision = Readonly<{
   /** Mixed lane only: semantic split of the customer's own words (information span -> knowledge; booking span -> Booking Engine). */
   parts?: Readonly<{ informationSpan: string; bookingSpan: string; informationQuestion: string }>;
   /** Booking and mixed lanes: Sol's structured booking intent for the booking text (service words verbatim or null). */
-  booking?: Readonly<{ intent: RoutingIntent; serviceMention: string | null; affirmative: boolean }>;
+  booking?: Readonly<{ intent: RoutingIntent; serviceMention: string | null; affirmative: boolean;
+    serviceSelection?: import('../../service-selection').ServiceSelectionProposal }>;
+  /** Confirmation decisions only: the customer accepts what is pending and asks for nothing else. It may keep the pending slot; it never
+   * confirms or books anything (the booking state machine still decides that from the customer's own words). */
+  affirmsPending?: true;
   /** Knowledge lane only: Sol's standalone restatement (references resolved from history) when it differs from the message. An aid for
    * the Reference Engine; the customer's original words always travel with it and prevail. */
   interpretation?: string;
@@ -98,7 +102,8 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   if (u.primaryIntent === 'confirmation') {
     if (u.confirmation === 'none' || !active?.awaitingConfirmation) return decision('clarify', 'deny', true, [], 'confirmation_without_pending_confirmation');
     if (hasInfo) return decision('clarify', 'deny', true, [], 'confirmation_with_information_conflict');
-    return decision('booking', 'deny', true, ['booking'], 'confirmation_to_booking_engine');
+    const confirmed = decision('booking', 'deny', true, ['booking'], 'confirmation_to_booking_engine');
+    return u.confirmation === 'affirmed' && intents.size === 1 ? Object.freeze({ ...confirmed, affirmsPending: true as const }) : confirmed;
   }
   if (u.primaryIntent === 'booking_continuation') {
     if (!active || !u.continuesActiveBooking) return decision('clarify', 'deny', true, [], 'continuation_without_active_booking');
