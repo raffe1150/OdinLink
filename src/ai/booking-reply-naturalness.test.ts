@@ -100,3 +100,68 @@ test('the model sees readable days only, and the customer gets its reply unchang
     assert.deepEqual([sent.text, sent.source], [reply, 'openai']);
   }
 });
+
+// ------------------------------------------------------------------ generated text + the existing deterministic question
+const NEXT: Record<string, { choose: string; book: string; other: string; offer: string; own: string; claim: string }> = {
+  en: { choose: 'Which proposed time would you like? I can show the list again if you ask.', book: 'Would you like me to book the selected time?', other: 'There is no availability for that same day and time constraint. Would you like to try another day or time?', offer: 'A busy week, I hear you.', own: 'Does one of those suit?', claim: 'Your appointment is booked.' },
+  sv: { choose: 'Vilken av de föreslagna tiderna väljer du? Säg till om du vill att jag visar tiderna igen.', book: 'Vill du att jag bokar den valda tiden?', other: 'Det finns ingen ledig tid för samma dag och tidsönskemål. Vill du prova en annan dag eller tid?', offer: 'Jag förstår att veckan är full av annat.', own: 'Passar någon av dem?', claim: 'Din tid är bokad.' },
+  de: { choose: 'Welche der vorgeschlagenen Zeiten wählen Sie? Ich kann die Liste auf Wunsch erneut senden.', book: 'Soll ich die ausgewählte Zeit für Sie buchen?', other: 'Für denselben Tag und Zeitwunsch gibt es keinen freien Termin. Möchten Sie einen anderen Tag oder Zeitraum versuchen?', offer: 'Das klingt nach einer vollen Woche.', own: 'Passt Ihnen etwas davon?', claim: 'Ihr Termin ist gebucht.' },
+  es: { choose: '¿Cuál de las horas propuestas eliges? Puedo mostrar la lista de nuevo si quieres.', book: '¿Quieres que reserve la hora seleccionada?', other: 'No hay disponibilidad para el mismo día y horario. ¿Quieres probar otro día u horario?', offer: 'Entiendo, vaya semana.', own: '¿Te va bien alguna?', claim: 'Tu cita está reservada.' },
+  fa: { choose: 'کدام‌یک از زمان‌های پیشنهادی را انتخاب می‌کنید؟ اگر می‌خواهید فهرست را دوباره بفرستم، بگویید «زمان‌ها را دوباره بفرست».', book: 'می‌خواهید زمان انتخاب‌شده را برایتان رزرو کنم؟', other: 'برای همین روز و محدودیت زمانی، وقت آزادی پیدا نشد. روز یا بازه زمانی دیگری می‌خواهید؟', offer: 'می‌دونم این هفته سرتون شلوغه.', own: 'کدومش براتون بهتره؟', claim: 'وقت شما رزرو شد.' },
+  ar: { choose: 'أي وقت من الأوقات المقترحة تختار؟ يمكنني إرسال القائمة مجددًا إذا أردت.', book: 'هل تريد أن أحجز لك الوقت المحدد؟', other: 'لا يوجد موعد متاح لنفس اليوم والقيد الزمني. هل تريد تجربة يوم أو وقت آخر؟', offer: 'أفهم أن أسبوعك مزدحم.', own: 'هل يناسبك أحدها؟', claim: 'تم حجز موعدك.' },
+};
+const FALLBACK = 'FALLBACK';
+const compose = (reply: string, facts: BookingReplyFacts, nextActionText?: string, history: any[] = [], fallback = FALLBACK) => composeGroundedBookingReply({ scope: `two-part-${Math.random()}`, facts, fallback, nextActionText, history, latestText: 'ok',
+  languageMatches: text => bookingCompositionLanguageMatches(text, facts.language, () => true), generate: async () => ({ text: JSON.stringify({ reply }), functionCalls: [] }) as any });
+const offerFacts = (language: string): BookingReplyFacts => ({ kind: 'availability', language, operation: 'new_booking', service: S, slots: [SLOT, '2026-12-24 16:00'] });
+const first = (text: string) => text.match(/^.*?[?؟]/u)![0];
+
+test('a missing question is supplied by the existing localized text, once, in every language', async () => {
+  for (const [language, n] of Object.entries(NEXT)) {
+    const offer = `${n.offer} ${when(language)}, 16:00.`;
+    for (const generated of [offer, `${offer} ${n.own}`]) {
+      const sent = await compose(generated, offerFacts(language), n.choose);
+      assert.deepEqual([sent.text, sent.source, sent.questionAppended], [`${offer} ${first(n.choose)}`, 'openai', true], `${language}: ${JSON.stringify(sent)}`);
+    }
+    const chosen = `${n.offer} ${when(language)}.`;
+    for (const generated of [chosen, `${chosen} ${n.own}`]) {
+      const sent = await compose(generated, slotFacts(language), n.book);
+      assert.deepEqual([sent.text, sent.questionAppended], [`${chosen} ${n.book}`, true], `${language}: ${JSON.stringify(sent)}`);
+    }
+  }
+});
+
+test('a reply that already asks is delivered exactly as generated', async () => {
+  for (const [language, n] of Object.entries(NEXT)) {
+    const offer = `${n.offer} ${when(language)}, 16:00. ${first(n.choose)}`, chosen = `${when(language)}. ${ASKS[language][0]}`;
+    for (const [reply, facts, text] of [[offer, offerFacts(language), n.choose], [chosen, slotFacts(language), n.book]] as const) {
+      const sent = await compose(reply, facts, text);
+      assert.deepEqual([sent.text, sent.source, sent.questionAppended], [reply, 'openai', undefined], `${language}: ${JSON.stringify(sent)}`);
+    }
+  }
+});
+
+test('adding the question never rescues wrong facts, claims or another action', async () => {
+  for (const [language, n] of Object.entries(NEXT)) {
+    const offer = `${when(language)}, 16:00.`;
+    const bad = [offer.replace('16:00', '17:00'), `${when(language)}.`, `${offer} 99 €.`, `${offer} ${n.claim}`, `${offer} https://example.com`, offer.replace(S, 'Massage'),
+      `${offer} ${when(language).replace('15:30', '18:00')}?`];
+    for (const reply of bad) assert.equal((await compose(reply, offerFacts(language), n.choose)).text, FALLBACK, `${language}: ${reply}`);
+    for (const reply of [when(language).replace('15:30', '16:30') + '.', `${when(language)}. ${n.claim}`, `${when(language)}?`])
+      assert.equal((await compose(reply, slotFacts(language), n.book)).text, FALLBACK, `${language}: ${reply}`);
+  }
+  const cancel: Record<string, string> = { en: 'Shall I cancel your appointment?', sv: 'Ska jag avboka din tid?', de: 'Soll ich Ihren Termin stornieren?', es: '¿Cancelo tu cita?', fa: 'وقتتان را لغو کنم؟', ar: 'هل تريد إلغاء الموعد؟' };
+  const phone: Record<string, string> = { en: 'Send me your phone number.', sv: 'Skicka ditt telefonnummer.', de: 'Senden Sie mir Ihre Telefonnummer.', es: 'Envíame tu número de teléfono.', fa: 'شماره تلفنتان را بفرستید.', ar: 'أرسل رقم هاتفك.' };
+  for (const [language, n] of Object.entries(NEXT)) for (const other of [cancel[language], phone[language]])
+    assert.equal((await compose(`${when(language)}. ${other}`, slotFacts(language), n.book)).text, FALLBACK, `${language}: ${other}`);
+});
+
+test('no availability and contact requests are completed too; repetition still falls back', async () => {
+  const none: BookingReplyFacts = { kind: 'availability', language: 'en', service: S, slots: [], constraint: { startDate: '2026-12-24', endDate: '2026-12-24' } };
+  assert.equal((await compose(`Sorry, I couldn't find a free time on ${DAY.en}.`, none, NEXT.en.other)).text, `Sorry, I couldn't find a free time on ${DAY.en}. Would you like to try another day or time?`);
+  assert.equal((await compose('I found plenty of free times.', none, NEXT.en.other)).text, FALLBACK);
+  const contact: BookingReplyFacts = { kind: 'missing_contact', language: 'en', missing: ['name', 'phone'] };
+  assert.equal((await compose('Lovely, nearly there!', contact, undefined, [], 'What are your name and phone number?')).text, 'Lovely, nearly there! What are your name and phone number?');
+  const done = `${when('en')}. ${NEXT.en.book}`;
+  assert.equal((await compose(`${when('en')}.`, slotFacts('en'), NEXT.en.book, [{ role: 'assistant', content: done }])).fallbackReason, 'repeated_reply');
+});

@@ -276,7 +276,7 @@ const SPOKEN_REPLY: Record<string, { offer: (f: any, t: string) => string; ask: 
   en: { offer: (f, t) => `Happy to help! For ${f.service} I have ${t}. Which time would you like?`, ask: f => `Great, ${f.service} on ${f.times[0].day} at ${f.times[0].times[0]} it is. May I reserve that for you?`, contact: 'Lovely! Could you provide your name and phone number?' },
   sv: { offer: (f, t) => `Vad roligt! För ${f.service} har jag ${t}. Vilken tid vill du ha?`, ask: f => `Då blir det ${f.service} ${f.times[0].day} kl. ${f.times[0].times[0]}. Ska jag reservera den åt dig?`, contact: 'Toppen! Vad heter du, och vilket nummer når jag dig på?' },
   de: { offer: (f, t) => `Sehr gern! Für ${f.service} habe ich ${t}. Welche Zeit möchten Sie?`, ask: f => `Prima, ${f.service} am ${f.times[0].day} um ${f.times[0].times[0]} Uhr. Darf ich den Termin für Sie reservieren?`, contact: 'Wunderbar! Wie heißen Sie, und unter welcher Nummer erreiche ich Sie?' },
-  es: { offer: (f, t) => `¡Claro! Para ${f.service} tengo ${t}. ¿Qué hora prefieres?`, ask: f => `Perfecto, ${f.service} el ${f.times[0].day} a las ${f.times[0].times[0]}. ¿Te la agendo?`, contact: '¡Genial! ¿Cómo te llamas y cuál es tu número de teléfono?' },
+  es: { offer: (f, t) => `¡Claro! Para ${f.service} tengo ${t}. ¿Qué hora prefieres?`, ask: f => `Perfecto, entonces te quedarías con el servicio ${f.service} el ${f.times[0].day} a las ${f.times[0].times[0]}. ¿Te la agendo?`, contact: '¡Genial! ¿Cómo te llamas y cuál es tu número de teléfono?' },
   fa: { offer: (f, t) => `حتماً! برای ${f.service} ${t} خالی دارم. کدام ساعت را می‌خواهید؟`, ask: f => `عالیه، ${f.service} برای ${f.times[0].day} ساعت ${f.times[0].times[0]}. ثبتش کنم؟`, contact: 'عالی! لطفاً اسم و شماره تلفنتان را برایم می‌فرستید؟' },
   ar: { offer: (f, t) => `بكل سرور! لدينا ${f.service} ${t}. أي وقت تريد؟`, ask: f => `رائع، ${f.service} يوم ${f.times[0].day} الساعة ${f.times[0].times[0]}. هل تود حجز هذا الموعد؟`, contact: 'رائع! ما اسمك وما رقم هاتفك؟' },
 };
@@ -295,6 +295,23 @@ for (const language of Object.keys(L)) test(`telegram/${language}: natural offer
   assert.deepEqual([contact.presentation?.kind, contact.presentation?.source], ['missing_contact', 'openai'], JSON.stringify([contact.presentation, contact.reply]));
   assert.equal(contact.reply, w.contact);
   assert.deepEqual(contact.money, ['reserve', 'dispatch', 'settle'], 'one paid call');
+  assert.equal(h.state.mutations, 0);
+});
+
+// The production failure of 2026-12-22: a good offer whose own question was not recognized. Real engine and its real localized question.
+for (const language of Object.keys(L)) test(`telegram/${language}: an offer and a selection without the required question are completed, not discarded`, async t => {
+  const h = await harness(t, 'telegram', language, { managed: true }), l = L[language], w = SPOKEN_REPLY[language];
+  const statement = (reply: string) => reply.replace(/[^.!?؟]*[?؟]\s*$/u, '').trim();
+  h.state.reply = f => statement(w.offer(f, f.times.map((d: any) => `${d.day}: ${d.times.join(', ')}`).join('; ')));
+  const offer = await h.say(l.ask(weekday(language)), SELECTED(l));
+  assert.deepEqual([offer.presentation?.kind, offer.presentation?.source, offer.presentation?.questionAppended], ['availability', 'openai', true], JSON.stringify([offer.presentation, offer.reply]));
+  assert.equal(offer.reply.match(/[?؟]/gu)?.length, 1, offer.reply);
+  assert.deepEqual(offer.money, ['reserve', 'dispatch', 'settle'], 'one paid call');
+  h.state.reply = f => statement(w.ask(f));
+  const ask = await h.say(l.pick, { intent: 'booking_continuation' });
+  assert.deepEqual([ask.presentation?.kind, ask.presentation?.source, ask.presentation?.questionAppended], ['confirm_slot', 'openai', true], JSON.stringify([ask.presentation, ask.reply]));
+  assert.equal(localStart(ask.pending?.dateTime), `${DATE} 15:30`);
+  assert.equal(h.state.pilot.at(-1).questionAppended, true);
   assert.equal(h.state.mutations, 0);
 });
 

@@ -20443,6 +20443,14 @@ async function composeAdapterBookingPresentation(params: {
   });
 }
 
+/** The existing localized text that asks for this turn's next step, where the fallback may state facts without asking. */
+function bookingNextActionText(facts: BookingReplyFacts): string | undefined {
+  if (facts.kind === 'choose_slot' || (facts.kind === 'availability' && facts.slots?.length)) return fallbackChooseStoredSlotClarification(facts.language);
+  if (facts.kind === 'availability') return fallbackNoAvailabilityRecovery(facts.language);
+  if (facts.kind === 'confirm_slot' && facts.operation !== 'reschedule') return fallbackSelectedSlotConfirmationPrompt(facts.language);
+  return undefined;
+}
+
 async function composeBookingPresentationForTurn(params: {
   sessionId: string; platformName: string; recipientUserId: string; businessConfig: any;
   history: any[]; text: string; fallback: string; facts: BookingReplyFacts;
@@ -20453,18 +20461,18 @@ async function composeBookingPresentationForTurn(params: {
   // Only the authorized owner pilot may generate. Every other conversation has no generator and gets the deterministic reply.
   const generate = pilot ?? (process.env.NODE_ENV === 'test' ? priority1hTestDependencies?.bookingPresentationGenerate : undefined);
   const result = await composeGroundedBookingReply({
-    scope, facts: params.facts, fallback: params.fallback, history: params.history,
+    scope, facts: params.facts, fallback: params.fallback, history: params.history, nextActionText: bookingNextActionText(params.facts),
     latestText: params.text, toneConfig: params.businessConfig?.toneConfig, generate,
     businessSystemPrompt: params.businessConfig?.systemPrompt ?? params.businessConfig?.system_prompt,
     languageMatches: (prose) => bookingPresentationLanguageMatches(prose, params.facts.language),
   });
   const validationDiagnostic = result.validationReason ? { validationReason: result.validationReason } : {};
-  priority1hTestDependencies?.bookingPresentationDiagnostic?.({ kind: params.facts.kind, source: result.source, repeated: result.repeated, fallbackReason: result.fallbackReason, ...validationDiagnostic });
+  priority1hTestDependencies?.bookingPresentationDiagnostic?.({ kind: params.facts.kind, source: result.source, repeated: result.repeated, fallbackReason: result.fallbackReason, ...(result.questionAppended ? { questionAppended: true } : {}), ...validationDiagnostic });
   if (pilot) {
     const { usage } = measured;
     // Cost is the settled ledger charge. A dispatched call without a settled receipt keeps its full reservation as exposure (cost unknown).
     const event = { kind: params.facts.kind, language: params.facts.language, channel: params.platformName, model: LUNA_MONEY.model, source: result.source,
-      fallbackReason: result.fallbackReason ?? null, validationReason: result.validationReason ?? null, dispatched: measured.dispatched,
+      fallbackReason: result.fallbackReason ?? null, validationReason: result.validationReason ?? null, questionAppended: result.questionAppended === true, dispatched: measured.dispatched,
       inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null,
       reasoningTokens: usage?.reasoningTokens ?? null, costUsd: usage ? usage.estimatedNanoUsd / 1e9 : measured.dispatched ? null : 0,
       latencyMs: measured.latencyMs ?? null };

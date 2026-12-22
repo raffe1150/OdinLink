@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildRecentConversationHistory } from './conversation-context-window';
 import { buildBusinessPromptWithTone } from './tone-controls';
-import { canonicalBookingReply, namesUnverifiedDate } from './booking-date-presentation';
+import { canonicalBookingReply, latinDigits, namesUnverifiedDate } from './booking-date-presentation';
 import { containsUnverifiedBookingSuccessClaim } from './reliability';
 import { ConversationStageError } from './understanding/conversation/money';
 import type { UnifiedAiGenerationRequest, UnifiedAiGenerationResponse } from './providers/provider';
@@ -90,7 +90,10 @@ const SLOT_PERMISSION: Record<string, { new_booking: RegExp; reschedule: RegExp 
   ar: { new_booking: /هل (?:(?:تريد|تود|ترغب|تحب|تسمح|يمكنن[يا])\S* .*(?:حجز|تأكيد|أؤكد|نؤكد|تثبيت|أثبت|نثبت)|(?:أحجز|نحجز|أؤكد|نؤكد|أثبت|نثبت|أقوم ب(?:حجز|تأكيد|تثبيت)))/iu,
     reschedule: /هل (?:(?:تريد|تود|ترغب|تحب|تسمح|يمكنن[يا])\S* .*(?:نقل|أنقل|ننقل)|(?:أنقل|ننقل|أقوم بنقل))/iu },
 };
+const CANCEL = /cancel|avbok|stornier|absagen|anular|لغو|کنسل|إلغاء|ألغي/iu;
 function asksSlotPermission(question: string, facts: BookingReplyFacts): boolean {
+  // "avboka" contains "boka", and "cancel your booking" contains "book": a yes to either is not permission to book.
+  if (CANCEL.test(question)) return false;
   const actions = ACTIONS[facts.language];
   if (actions.confirm.test(question)) return true;
   // Confirming or recording a name or phone number is not permission to book.
@@ -225,7 +228,8 @@ function presentableDates(facts: BookingReplyFacts): string[] {
 
 // Report only the first failed rule in the existing validation order. Never
 // include reply text, booking facts, customer details or conversation history.
-export function validateGroundedBookingReplyDetailed(written: string, facts: BookingReplyFacts, languageMatches: (text: string) => boolean): BookingReplyValidationResult {
+export function validateGroundedBookingReplyDetailed(written: string, facts: BookingReplyFacts, languageMatches: (text: string) => boolean,
+  verifiedQuestion?: string): BookingReplyValidationResult {
   // Readable days ("Thursday 24 December at 15:30") are checked as the canonical labels they stand for; only verified days are translated.
   const reply = canonicalBookingReply(written, facts.language, presentableDates(facts), facts.slots ?? [],
     [facts.requestedService, facts.service, facts.name, facts.phone, facts.dateLabel, ...(facts.services || [])].filter(Boolean) as string[]);
@@ -250,8 +254,10 @@ export function validateGroundedBookingReplyDetailed(written: string, facts: Boo
     : facts.kind === 'date' || (facts.kind === 'availability' && !facts.slots?.length) ? ['date']
     : facts.kind === 'time' || facts.kind === 'choose_slot' || facts.kind === 'availability' ? ['time']
     : facts.kind === 'missing_contact' ? facts.missing || [] : [];
-  if (needs.some(action => !actions[action]?.test(prose))) return { valid: false, reason: 'required_next_action_missing' };
-  if (['missing_contact', 'confirm_slot'].includes(facts.kind) && !NEXT_REQUEST[facts.language]?.test(prose)) return { valid: false, reason: 'required_next_action_missing' };
+  // The deterministic question asks for the next step by construction. Permission to book is still checked below, whoever wrote it.
+  const asked = !!verifiedQuestion && written.endsWith(verifiedQuestion);
+  if (!asked && needs.some(action => !actions[action]?.test(prose))) return { valid: false, reason: 'required_next_action_missing' };
+  if (!asked && ['missing_contact', 'confirm_slot'].includes(facts.kind) && !NEXT_REQUEST[facts.language]?.test(prose)) return { valid: false, reason: 'required_next_action_missing' };
   if (facts.kind === 'confirm_slot') {
     const question = prose.match(/[^.!?؟;؛\n]+[?؟](?=[\s\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0f]*$)/u)?.[0];
     if (!question || !asksSlotPermission(question, facts) ||
@@ -331,12 +337,45 @@ export function validateGroundedBookingReplyDetailed(written: string, facts: Boo
   return { valid: true };
 }
 
+// A "." after a day number ("24. Dezember") or "kl" does not end a sentence; one after a clock time does.
+const SENTENCE_END = /(?<=[!?؟\n]|(?<!(?<![:.\d])\d{1,2}|(?<!\p{L})kl)\.)(?=\s)/u;
+const sentences = (text: string) => text.split(SENTENCE_END).map(sentence => sentence.trim()).filter(Boolean);
+const CLOCK = /\d{1,2}[:.]\d{2}/u, QUESTION = /[?؟]/u;
+
+/** The last question of an existing deterministic text, or the whole text when it asks without a question mark. */
+export function deterministicNextQuestion(text: string): string {
+  return sentences(text).filter(sentence => QUESTION.test(sentence)).at(-1) ?? text.trim();
+}
+/**
+ * The generated text followed by the deterministic question it lacks, or null when it steers to another action. An unrecognized question of its
+ * own is dropped, so the customer answers one question; the verified times inside such a sentence are kept.
+ */
+function withNextQuestion(generated: string, question: string, facts: BookingReplyFacts): string | null {
+  const actions = ACTIONS[facts.language];
+  if (!actions || CANCEL.test(generated) || (facts.operation !== 'reschedule' && RESCHEDULE_WORDING[facts.language].test(generated)) ||
+    (facts.kind !== 'missing_contact' && (actions.name.test(bookingReplyLanguageEvidence(generated, facts)) || actions.phone.test(bookingReplyLanguageEvidence(generated, facts))))) return null;
+  const kept: string[] = [];
+  for (const sentence of sentences(generated)) {
+    if (!QUESTION.test(sentence)) { kept.push(sentence); continue; }
+    if (!CLOCK.test(latinDigits(sentence))) continue;
+    const times = [...latinDigits(sentence).matchAll(new RegExp(CLOCK, 'gu'))], after = times.at(-1)!.index! + times.at(-1)![0].length;
+    const cut = sentence.slice(after).search(/\s*(?:[;؛:¿]|\s[-–—]\s|[–—])/u);
+    if (cut >= 0 && !sentence.slice(0, after + cut).includes('¿')) kept.push(`${sentence.slice(0, after + cut).trim()}.`);
+    // One question about the offered times may precede "which one?". Beside a yes/no permission question it would make "yes" ambiguous.
+    else if (facts.kind === 'availability' && facts.slots?.length && !asksSlotPermission(sentence, facts)) kept.push(sentence);
+    else return null;
+  }
+  return kept.length ? [...kept, question].join(' ') : null;
+}
+
 /** Structured input of one composition, for a generator that builds its own bounded request. */
 export type BookingComposition = Readonly<{ facts: BookingReplyFacts; recent: readonly { role: string; content: string }[]; latestText: string;
   repeated: boolean; previousReply: string | null; toneConfig?: unknown }>;
 export type BookingCompositionOptions = {
   scope: string; facts: BookingReplyFacts; fallback: string; history: any[]; latestText: string;
   businessSystemPrompt?: string;
+  /** Existing localized text whose question asks for this turn's next step; the fallback's own question when absent. */
+  nextActionText?: string;
   toneConfig?: unknown; generate?: (request: UnifiedAiGenerationRequest, composition: BookingComposition) => Promise<UnifiedAiGenerationResponse>;
   languageMatches: (text: string) => boolean; timeoutMs?: number;
 };
@@ -351,7 +390,7 @@ function availabilityCorrectionAcknowledgement(text: string, facts: BookingReply
   return replies[facts.language] || '';
 }
 
-export async function composeGroundedBookingReply(options: BookingCompositionOptions): Promise<{ text: string; source: 'openai' | 'deterministic'; repeated: boolean; fallbackReason?: string; validationReason?: BookingValidationReason }> {
+export async function composeGroundedBookingReply(options: BookingCompositionOptions): Promise<{ text: string; source: 'openai' | 'deterministic'; repeated: boolean; questionAppended?: true; fallbackReason?: string; validationReason?: BookingValidationReason }> {
   const { facts, fallback, scope } = options;
   const previous = previousOutcome(scope);
   const repeated = previous?.key === bookingOutcomeKey(facts);
@@ -405,9 +444,23 @@ export async function composeGroundedBookingReply(options: BookingCompositionOpt
     const parsed = JSON.parse(response.text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length !== 1 || typeof parsed.reply !== 'string') return recover('invalid_response_shape');
     const candidate = parsed.reply.trim();
-    if ((previous && normalize(candidate) === normalize(previous.reply)) || recent.filter(message => message.role === 'assistant').slice(-3).some(message => normalize(candidate) === normalize(message.content))) return recover('repeated_reply');
+    const alreadySaid = (text: string) => (!!previous && normalize(text) === normalize(previous.reply)) ||
+      recent.filter(message => message.role === 'assistant').slice(-3).some(message => normalize(text) === normalize(message.content));
+    if (alreadySaid(candidate)) return recover('repeated_reply');
     const validation = validateGroundedBookingReplyDetailed(candidate, facts, options.languageMatches);
-    if (validation.valid === false) return recover('grounding_or_language_rejected', validation.reason);
+    if (validation.valid === false) {
+      if (validation.reason !== 'required_next_action_missing') return recover('grounding_or_language_rejected', validation.reason);
+      const question = deterministicNextQuestion(options.nextActionText ?? fallback);
+      const complete = withNextQuestion(candidate, question, facts);
+      if (!complete) return recover('grounding_or_language_rejected', validation.reason);
+      // Everything that was generated must be otherwise valid, including a question that is dropped, and so must the exact delivered text.
+      for (const text of [`${candidate} ${question}`, complete]) {
+        const checked = validateGroundedBookingReplyDetailed(text, facts, options.languageMatches, question);
+        if (checked.valid === false) return recover('grounding_or_language_rejected', checked.reason);
+      }
+      if (alreadySaid(complete)) return recover('repeated_reply');
+      return { text: complete, source: 'openai', repeated, questionAppended: true };
+    }
     return { text: candidate, source: 'openai', repeated };
   } catch (error) {
     // Content-free cause. A call refused by the spend guard never reached a provider and must not read as a provider failure.

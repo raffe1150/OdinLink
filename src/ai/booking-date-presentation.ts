@@ -26,7 +26,7 @@ export function readableBookingSlots(slots: readonly string[], language: string)
 const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 /** Persian compound weekdays are written fused, spaced or with a zero-width non-joiner. */
 const weekdayPattern = (value: string) => escape(value.replace(/\u200c/gu, '')).replace(/^(یک|دو|سه|چهار|پنج)(?=شنبه)/u, '$1[\\u200c ]?');
-const latinDigits = (value: string) => value.replace(/[٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 0xf));
+export const latinDigits = (value: string) => value.replace(/[٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 0xf));
 
 /** The reply with every verified day and time in canonical form. `dates` are the only days it may name. */
 export function canonicalBookingReply(reply: string, language: string, dates: readonly string[], slots: readonly string[], exact: readonly string[]): string {
