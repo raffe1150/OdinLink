@@ -9,6 +9,7 @@ import test, { type TestContext } from 'node:test';
 import { incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend } from '../../tests/helpers/p0-incident-knowledge';
 import { configureCanonicalMessageSpend } from './knowledge-model-policy';
 import { BOOKING_REPLY_MONEY, bookingReplyBody, bookingReplyPilotSelected, createManagedBookingReplyGenerator } from './understanding/conversation/managed-booking';
+import { readableBookingDate } from './booking-date-presentation';
 import { createAccountedRoutingClassifier } from './understanding/routing/money';
 import { readSemanticRoutingConfig, SemanticRoutingRuntime } from './understanding/routing/runtime';
 
@@ -247,7 +248,7 @@ test('service choice is never guessed: ambiguous asks, unknown and inactive stay
   assert.equal(contrary.pending?.service, 'video for tiktok', contrary.reply);
 });
 
-const NATURAL = (f: any) => `پس ${f.service} را برای ${f.slots[0]} کنار گذاشتم؛ آیا این زمان را تأیید می‌کنید تا رزرو را ادامه بدهم؟`;
+const NATURAL = (f: any) => `پس ${f.service} را برای ${f.times[0].day} ساعت ${f.times[0].times[0]} کنار گذاشتم؛ آیا این زمان را تأیید می‌کنید تا رزرو را ادامه بدهم؟`;
 for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) {
   test(`${channel}: in the owner pilot, the booking reply is generated once through the accounted stage`, async t => {
     const h = await harness(t, channel, 'fa', { managed: true }), l = L.fa;
@@ -255,7 +256,7 @@ for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) {
     h.state.reply = NATURAL;
     const r = await h.say(l.pick, { intent: 'booking_continuation' });
     assert.deepEqual([r.presentation?.kind, r.presentation?.source, r.presentation?.validationReason], ['confirm_slot', 'openai', undefined], JSON.stringify(r.presentation));
-    assert.ok(r.reply.includes('کنار گذاشتم') && r.reply.includes(`${DATE} 15:30`), r.reply);
+    assert.ok(r.reply.includes('کنار گذاشتم') && r.reply.includes(`${readableBookingDate(DATE, 'fa')} ساعت 15:30`) && !r.reply.includes(DATE), r.reply);
     assert.deepEqual(r.money, ['reserve', 'dispatch', 'settle'], 'one accounted dispatch');
     assert.equal(h.state.unmanaged, 0);
     const body = h.state.bodies.at(-1);
@@ -269,6 +270,33 @@ for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) {
     assert.ok(!JSON.stringify(m).includes(RECIPIENT) && !JSON.stringify(m).includes(l.pick), 'content-free');
   });
 }
+
+// Readable days, a permission question without the plain verb "book", and a contact request, all the way to the delivered message.
+const SPOKEN_REPLY: Record<string, { offer: (f: any, t: string) => string; ask: (f: any) => string; contact: string }> = {
+  en: { offer: (f, t) => `Happy to help! For ${f.service} I have ${t}. Which time would you like?`, ask: f => `Great, ${f.service} on ${f.times[0].day} at ${f.times[0].times[0]} it is. May I reserve that for you?`, contact: 'Lovely! Could you provide your name and phone number?' },
+  sv: { offer: (f, t) => `Vad roligt! För ${f.service} har jag ${t}. Vilken tid vill du ha?`, ask: f => `Då blir det ${f.service} ${f.times[0].day} kl. ${f.times[0].times[0]}. Ska jag reservera den åt dig?`, contact: 'Toppen! Vad heter du, och vilket nummer når jag dig på?' },
+  de: { offer: (f, t) => `Sehr gern! Für ${f.service} habe ich ${t}. Welche Zeit möchten Sie?`, ask: f => `Prima, ${f.service} am ${f.times[0].day} um ${f.times[0].times[0]} Uhr. Darf ich den Termin für Sie reservieren?`, contact: 'Wunderbar! Wie heißen Sie, und unter welcher Nummer erreiche ich Sie?' },
+  es: { offer: (f, t) => `¡Claro! Para ${f.service} tengo ${t}. ¿Qué hora prefieres?`, ask: f => `Perfecto, ${f.service} el ${f.times[0].day} a las ${f.times[0].times[0]}. ¿Te la agendo?`, contact: '¡Genial! ¿Cómo te llamas y cuál es tu número de teléfono?' },
+  fa: { offer: (f, t) => `حتماً! برای ${f.service} ${t} خالی دارم. کدام ساعت را می‌خواهید؟`, ask: f => `عالیه، ${f.service} برای ${f.times[0].day} ساعت ${f.times[0].times[0]}. ثبتش کنم؟`, contact: 'عالی! لطفاً اسم و شماره تلفنتان را برایم می‌فرستید؟' },
+  ar: { offer: (f, t) => `بكل سرور! لدينا ${f.service} ${t}. أي وقت تريد؟`, ask: f => `رائع، ${f.service} يوم ${f.times[0].day} الساعة ${f.times[0].times[0]}. هل تود حجز هذا الموعد؟`, contact: 'رائع! ما اسمك وما رقم هاتفك؟' },
+};
+for (const language of Object.keys(L)) test(`telegram/${language}: natural offer, permission question and contact request are delivered as written`, async t => {
+  const h = await harness(t, 'telegram', language, { managed: true }), l = L[language], w = SPOKEN_REPLY[language];
+  h.state.reply = f => w.offer(f, f.times.map((d: any) => `${d.day}: ${d.times.join(', ')}`).join('; '));
+  const offer = await h.say(l.ask(weekday(language)), SELECTED(l));
+  assert.deepEqual([offer.presentation?.kind, offer.presentation?.source], ['availability', 'openai'], JSON.stringify([offer.presentation, offer.reply]));
+  h.state.reply = w.ask;
+  const ask = await h.say(l.pick, { intent: 'booking_continuation' });
+  assert.deepEqual([ask.presentation?.kind, ask.presentation?.source], ['confirm_slot', 'openai'], JSON.stringify([ask.presentation, ask.reply]));
+  assert.ok(ask.reply.includes(readableBookingDate(DATE, language)) && !ask.reply.includes(DATE), ask.reply);
+  assert.equal(localStart(ask.pending?.dateTime), `${DATE} 15:30`);
+  h.state.reply = () => w.contact;
+  const contact = await h.say(l.accept, { intent: 'confirmation', affirmed: true });
+  assert.deepEqual([contact.presentation?.kind, contact.presentation?.source], ['missing_contact', 'openai'], JSON.stringify([contact.presentation, contact.reply]));
+  assert.equal(contact.reply, w.contact);
+  assert.deepEqual(contact.money, ['reserve', 'dispatch', 'settle'], 'one paid call');
+  assert.equal(h.state.mutations, 0);
+});
 
 test('generated text that contradicts the facts and the switch being off both keep the verified reply', async t => {
   const h = await harness(t, 'telegram', 'fa', { managed: true }), l = L.fa;

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildRecentConversationHistory } from './conversation-context-window';
 import { buildBusinessPromptWithTone } from './tone-controls';
+import { canonicalBookingReply, namesUnverifiedDate } from './booking-date-presentation';
 import { containsUnverifiedBookingSuccessClaim } from './reliability';
 import { ConversationStageError } from './understanding/conversation/money';
 import type { UnifiedAiGenerationRequest, UnifiedAiGenerationResponse } from './providers/provider';
@@ -67,12 +68,36 @@ export function resetBookingPresentationMemory(): void { deliveredOutcomes.clear
 // that the model followed the instructions.
 const ACTIONS: Record<string, Record<string, RegExp>> = {
   en: { service: /(?:which|choose|select|would you like|can help you choose).*(?:service|one|those)|(?:service|one|those).*(?:choose|prefer|like)|help.*choose/iu, date: /(?:another|different|other|what|which|give|send|share|choose).*(?:date|day|period)/iu, time: /(?:what|which|choose|send|share).*(?:time|slot)/iu, confirm: /(?:would|shall|should|want|like|confirm).*(?:book|reserve|confirm|move|reschedule)|book.*\?/iu, name: /name/iu, phone: /phone|mobile|number/iu },
-  sv: { service: /(?:vilk|välj|välja|önskar|vill).*(?:tjänst|dem|en)|hjälp.*välja/iu, date: /(?:annat|annan|vilk|ange|skicka|välj).*(?:datum|dag|period)/iu, time: /(?:vilk|välj|ange).*(?:tid)/iu, confirm: /(?:vill|ska|bekräft).*(?:boka|bokning|flytta|omboka)|boka.*\?/iu, name: /namn/iu, phone: /telefon|mobil|nummer/iu },
-  de: { service: /(?:welch|wähl|möcht).*(?:leistung|service|davon)|helf.*wähl/iu, date: /(?:ander|welch|nenn|senden|datum).*(?:datum|tag|zeitraum)|datum.*\?/iu, time: /(?:welch|wähl|nenn).*(?:zeit|termin)/iu, confirm: /(?:möcht|soll|bestätig).*(?:buch|reserv|verschieben)|buch.*\?/iu, name: /name/iu, phone: /telefon|mobil|nummer/iu },
-  es: { service: /(?:qué|cuál|eleg|escog|quier).*(?:servicio|uno|esos)|ayud.*eleg/iu, date: /(?:otra|otro|qué|cuál|dime|envía|elige).*(?:fecha|día|periodo)/iu, time: /(?:qué|cuál|elig|escog).*(?:hora|cita)/iu, confirm: /(?:quier|confirm|puedo).*(?:reserv|cambi|mov|muev)|reserv.*\?/iu, name: /nombre/iu, phone: /teléfono|telefono|móvil|movil|número|numero/iu },
+  sv: { service: /(?:vilk|välj|välja|önskar|vill).*(?:tjänst|dem|en)|hjälp.*välja/iu, date: /(?:annat|annan|vilk|ange|skicka|välj).*(?:datum|dag|period)/iu, time: /(?:vilk|välj|ange).*(?:tid)/iu, confirm: /(?:vill|ska|bekräft).*(?:boka|bokning|flytta|omboka)|boka.*\?/iu, name: /namn|heter du|heter ni/iu, phone: /telefon|mobil|nummer/iu },
+  de: { service: /(?:welch|wähl|möcht).*(?:leistung|service|davon)|helf.*wähl/iu, date: /(?:ander|welch|nenn|senden|datum).*(?:datum|tag|zeitraum)|datum.*\?/iu, time: /(?:welch|wähl|nenn).*(?:zeit|termin)/iu, confirm: /(?:möcht|soll|bestätig).*(?:buch|reserv|verschieben)|buch.*\?/iu, name: /name|hei(?:ß|ss)en sie|hei(?:ß|ss)t du/iu, phone: /telefon|mobil|nummer/iu },
+  es: { service: /(?:qué|cuál|eleg|escog|quier).*(?:servicio|uno|esos)|ayud.*eleg/iu, date: /(?:otra|otro|qué|cuál|dime|envía|elige).*(?:fecha|día|periodo)/iu, time: /(?:qué|cuál|elig|escog).*(?:hora|cita)/iu, confirm: /(?:quier|confirm|puedo).*(?:reserv|cambi|mov|muev)|reserv.*\?/iu, name: /nombre|te llamas|se llama/iu, phone: /teléfono|telefono|móvil|movil|número|numero/iu },
   fa: { service: /(?:کدام|انتخاب|کمک).*(?:خدمت|خدمات|سرویس|انتخاب)|(?:خدمت|سرویس).*می.*خواه/iu, date: /(?:تاریخ|روز|بازه).*(?:دیگر|دیگری|می.*خواه|مدنظر|بفرست|بگوی)|(?:چه|کدام).*تاریخ/iu, time: /(?:کدام|چه|انتخاب).*(?:وقت|زمان|ساعت)/iu, confirm: /(?:می.*خواه|تأیید|تایید).*(?:رزرو|منتقل|تغییر)|رزرو.*[؟?]/iu, name: /نام|اسم/iu, phone: /تلفن|موبایل|شماره/iu },
   ar: { service: /(?:أي|ما|اختيار|اختر|اختَر|أساعد).*(?:خدمة|الخدمات|اختيار)|(?:خدمة).*تريد/iu, date: /(?:يوم|تاريخ|فترة).*(?:آخر|أخرى|تريد)|(?:ما|أي|أرسل|اختر|أعطني).*(?:تاريخ|يوم)/iu, time: /(?:أي|ما|اختر).*(?:وقت|موعد)/iu, confirm: /(?:تريد|أحجز|تأكيد).*(?:حجز|لك|أنقل|نقل)|أحجز.*[؟?]/iu, name: /اسم/iu, phone: /هاتف|جوال|رقم/iu },
 };
+// Permission to act on the one named slot, asked in other words than "book". Each pattern needs the receptionist asking to do it, or the
+// customer being asked to confirm the slot itself. "Does that time suit you?" is not permission and matches nothing here.
+const SLOT_PERMISSION: Record<string, { new_booking: RegExp; reschedule: RegExp }> = {
+  en: { new_booking: /\b(?:me to|(?:shall|should|can|could|may) (?:i|we)|(?:okay|ok|happy) (?:if|for) (?:i|me|us|we))\b.*\b(?:reserve|schedule|secure|lock|put you (?:down|in)|confirm (?:it|(?:this|that|the|your) (?:slot|time|appointment|booking)))\b|\byou (?:please )?confirm (?:this|that|the|your) (?:slot|time|appointment|booking)\b/iu,
+    reschedule: /\b(?:me to|(?:shall|should|can|could|may) (?:i|we))\b.*\b(?:move|reschedule|change)\b/iu },
+  sv: { new_booking: /(?:(?:ska|skall|kan|får|vill du att) (?:jag|vi)|går det bra (?:om|att) (?:jag|vi)) .*(?:reserver|(?:lägg|skriv)\S*(?: \S+){0,2} (?:in|upp)(?!\p{L})|bekräfta\S* (?:den|det|tiden|bokningen))|(?:vill|kan) du bekräfta (?:den här |denna )?(?:tiden|bokningen)/iu,
+    reschedule: /(?:ska|skall|kan|får|vill du att) (?:jag|vi) .*(?:flytta|omboka|ändra)/iu },
+  de: { new_booking: /(?:soll|sollen|darf|dürfen|kann|können) (?:ich|wir) .*(?:reservier|eintrag|einplan|festmach|vereinbar|bestätigen\s*\?)|(?:möchten sie|möchtest du) (?:den|diesen) termin .*(?:bestätigen|reservieren|vereinbaren)|bestätig(?:en sie|st du) (?:den|diesen) termin/iu,
+    reschedule: /(?:soll|sollen|darf|dürfen|kann|können) (?:ich|wir) .*(?:verschieb|umbuch|verleg|änder)/iu },
+  es: { new_booking: /(?<!\p{L})(?:agend(?:o|e|amos)|apunt(?:o|e|amos)|anot(?:o|e|amos)|program(?:o|e|amos)|(?:lo|la) confirm(?:o|e|amos)|confirm(?:o|e|as|a) (?:la|el|tu|su|esta|este) (?:cita|hora|reserva|horario)|(?:puedo|podemos) (?:agend|apunt|anot|program|confirm)[aá]r\S*)(?!\p{L})/iu,
+    reschedule: /(?<!\p{L})(?:cambi(?:o|e|amos)|muev(?:o|a)|movemos|traslad(?:o|e|amos)|reprogram(?:o|e|amos))(?!\p{L})/iu },
+  fa: { new_booking: /(?:ثبت|نهایی|قطعی|رزرو|تأیید|تایید|تائید)(?: ?ش)?(?: (?:را|رو))? (?:کنم|کنیم|بکنم)|(?:وقت|زمان|نوبت|ساعت|قرار)(?: \S+){0,3} (?:تأیید|تایید|تائید)(?: ?ش)? می ?کنی(?:د|ن)?(?!\p{L})/iu,
+    reschedule: /(?:منتقل|جابه ?جا|عوض|تغییر)(?: ?ش)?(?: \S+)? (?:کنم|کنیم|بدهم|دهم|بدم)/iu },
+  ar: { new_booking: /هل (?:(?:تريد|تود|ترغب|تحب|تسمح|يمكنن[يا])\S* .*(?:حجز|تأكيد|أؤكد|نؤكد|تثبيت|أثبت|نثبت)|(?:أحجز|نحجز|أؤكد|نؤكد|أثبت|نثبت|أقوم ب(?:حجز|تأكيد|تثبيت)))/iu,
+    reschedule: /هل (?:(?:تريد|تود|ترغب|تحب|تسمح|يمكنن[يا])\S* .*(?:نقل|أنقل|ننقل)|(?:أنقل|ننقل|أقوم بنقل))/iu },
+};
+function asksSlotPermission(question: string, facts: BookingReplyFacts): boolean {
+  const actions = ACTIONS[facts.language];
+  if (actions.confirm.test(question)) return true;
+  // Confirming or recording a name or phone number is not permission to book.
+  if (actions.name.test(question) || actions.phone.test(question)) return false;
+  const plain = question.normalize('NFKC').replace(/[\u064b-\u0652\u0640]/gu, '').replace(/[\u200c\s]+/gu, ' ');
+  return SLOT_PERMISSION[facts.language][facts.operation === 'reschedule' ? 'reschedule' : 'new_booking'].test(plain);
+}
 const NEXT_REQUEST: Record<string, RegExp> = {
   en: /\?|please|(?:can|could|would) you|what|which|i need|needed|required|tell me|share|provide|give|let me know/iu,
   sv: /\?|skicka|ange|behöver|vad heter|vilk|kan du|bekräfta/iu,
@@ -192,9 +217,18 @@ export function validateGroundedBookingReply(reply: string, facts: BookingReplyF
   return validateGroundedBookingReplyDetailed(reply, facts, languageMatches).valid;
 }
 
+/** The days a reply may name: the offered ones, or for an empty search the searched ones. */
+function presentableDates(facts: BookingReplyFacts): string[] {
+  if (facts.slots?.length) return facts.slots.map(slot => slot.slice(0, 10));
+  return facts.kind === 'availability' ? [facts.closedDate, facts.constraint?.startDate, facts.constraint?.endDate].filter((date): date is string => typeof date === 'string') : [];
+}
+
 // Report only the first failed rule in the existing validation order. Never
 // include reply text, booking facts, customer details or conversation history.
-export function validateGroundedBookingReplyDetailed(reply: string, facts: BookingReplyFacts, languageMatches: (text: string) => boolean): BookingReplyValidationResult {
+export function validateGroundedBookingReplyDetailed(written: string, facts: BookingReplyFacts, languageMatches: (text: string) => boolean): BookingReplyValidationResult {
+  // Readable days ("Thursday 24 December at 15:30") are checked as the canonical labels they stand for; only verified days are translated.
+  const reply = canonicalBookingReply(written, facts.language, presentableDates(facts), facts.slots ?? [],
+    [facts.requestedService, facts.service, facts.name, facts.phone, facts.dateLabel, ...(facts.services || [])].filter(Boolean) as string[]);
   if (!reply.trim() || reply.length > 1800 || /https?:|<[^>]+>/iu.test(reply)) return { valid: false, reason: 'other_grounding_rejection' };
   const exactFacts = [facts.requestedService, facts.service, facts.name, facts.phone, facts.dateLabel, facts.timeLabel, ...(facts.services || []), ...(facts.slots || [])].filter(Boolean) as string[];
   exactFacts.sort((a, b) => b.length - a.length);
@@ -202,7 +236,7 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
   if (!languageMatches(prose)) return { valid: false, reason: 'language_mismatch' };
   if (POLICY_OR_PRICE.test(prose)) return { valid: false, reason: 'policy_or_price' };
   if (MUTATION.test(prose)) return { valid: false, reason: 'mutation_claim' };
-  if (RELATIVE_DATE.test(prose)) return { valid: false, reason: 'relative_date' };
+  if (RELATIVE_DATE.test(prose) || namesUnverifiedDate(prose, facts.language)) return { valid: false, reason: 'relative_date' };
   // Unknown numbers include invented prices, dates, clock times and contact data.
   const allowedNumbers = new Set((JSON.stringify(facts).match(/\d+/gu) || []));
   if ((reply.match(/\d+/gu) || []).some(number => !allowedNumbers.has(number))) return { valid: false, reason: 'unknown_number' };
@@ -215,12 +249,12 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
   const needs = facts.kind === 'service_date' ? ['service', 'date'] : facts.kind === 'unsupported_service' || facts.kind === 'missing_service' || facts.kind === 'ambiguous_service' ? ['service']
     : facts.kind === 'date' || (facts.kind === 'availability' && !facts.slots?.length) ? ['date']
     : facts.kind === 'time' || facts.kind === 'choose_slot' || facts.kind === 'availability' ? ['time']
-    : facts.kind === 'confirm_slot' ? ['confirm'] : facts.kind === 'missing_contact' ? facts.missing || [] : [];
+    : facts.kind === 'missing_contact' ? facts.missing || [] : [];
   if (needs.some(action => !actions[action]?.test(prose))) return { valid: false, reason: 'required_next_action_missing' };
   if (['missing_contact', 'confirm_slot'].includes(facts.kind) && !NEXT_REQUEST[facts.language]?.test(prose)) return { valid: false, reason: 'required_next_action_missing' };
   if (facts.kind === 'confirm_slot') {
-    const question = prose.match(/[^.!?؟;؛\n]+[?؟]\s*$/u)?.[0];
-    if (!question || !actions.confirm.test(question) ||
+    const question = prose.match(/[^.!?؟;؛\n]+[?؟](?=[\s\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0f]*$)/u)?.[0];
+    if (!question || !asksSlotPermission(question, facts) ||
       RESCHEDULE_WORDING[facts.language].test(question) !== (facts.operation === 'reschedule')) {
       return { valid: false, reason: 'required_next_action_missing' };
     }
@@ -241,7 +275,7 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
   // Validate complete values, not just their constituent digits.
   const serializedFacts = JSON.stringify(facts);
   for (const value of reply.match(/\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}/gu) || []) if (!serializedFacts.includes(value)) return { valid: false, reason: 'slot_or_datetime_grounding' };
-  if (/\b(?:january|february|march|april|may|june|july|august|september|october|november|december|januari|februari|mars|maj|juni|juli|augusti|oktober|dezember|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\b/iu.test(prose)) return { valid: false, reason: 'slot_or_datetime_grounding' };
+  if (/\b(?:january|february|march|april|may(?! (?:i|we)\b)|june|july|august|september|october|november|december|januari|februari|mars|maj|juni|juli|augusti|oktober|dezember|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\b/iu.test(prose)) return { valid: false, reason: 'slot_or_datetime_grounding' };
   for (const pair of reply.match(/\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/gu) || []) {
     if (!facts.slots?.includes(pair)) return { valid: false, reason: 'slot_or_datetime_grounding' };
   }
@@ -268,7 +302,9 @@ export function validateGroundedBookingReplyDetailed(reply: string, facts: Booki
   // offers. Service catalogs are allowed only after their exact names are removed.
   if ((facts.kind === 'availability' && !facts.slots?.length) || (facts.kind === 'confirm_slot' && !facts.slots?.length) || ['unsupported_service', 'missing_service', 'service_date', 'ambiguous_service', 'date', 'time', 'missing_contact'].includes(facts.kind)) {
     for (const originalClause of bookingClauses(reply)) {
-      const sentence = exactFacts.reduce((text, fact) => text.split(fact).join(' '), originalClause);
+      let sentence = exactFacts.reduce((text, fact) => text.split(fact).join(' '), originalClause);
+      // "Could you provide your name?" asks the customer to provide it; the business offers nothing.
+      if (facts.kind === 'missing_contact' && (actions.name.test(sentence) || actions.phone.test(sentence))) sentence = sentence.replace(/\bprovide\b|ارائه/giu, ' ');
       if (AVAILABILITY.test(sentence) && !NEGATIVE[facts.language]?.test(sentence)) {
         if (!['unsupported_service', 'missing_service', 'service_date', 'ambiguous_service', 'date'].includes(facts.kind) || !(facts.services || [facts.service]).filter(Boolean).some(fact => originalClause.includes(fact!))) return { valid: false, reason: 'availability_grounding' };
         // Only catalog availability, never appointment/clock availability.
