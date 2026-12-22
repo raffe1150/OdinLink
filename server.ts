@@ -4587,7 +4587,8 @@ async function findCustomerAppointments(
       }
       verifiedPhoneFallbackUsed = secureSelection.matchedBy === "phone";
 
-      const dbAppointments = secureSelection.rows.slice(0, 5).map((row: any) => ({
+      // A change must see every upcoming appointment, or one outside the first five could not be named by its date and time.
+      const dbAppointments = secureSelection.rows.slice(0, args?.secureRecovery === true ? 50 : 5).map((row: any) => ({
         id: row.id || null,
         calendarEventId: null,
         summary: row.service || "Appointment",
@@ -4936,13 +4937,15 @@ async function findOwnedAppointmentForMutation(
     );
     if (exact?.found) {
       const appointments = Array.isArray(exact.appointments) ? exact.appointments : [];
-      const futureOrActive = appointments.find(
+      const futureOrActive = appointments.filter(
         (appointment: any) =>
           classifyAppointmentTemporalState(appointment, nowMs) === "future_or_active"
       );
-      if (futureOrActive) {
+      if (futureOrActive.length > 0) {
+        // Several appointments on that day: the named time decides, otherwise the customer does. Never simply the first one.
+        const atTime = futureOrActive.filter((appointment: any) => getStockholmTimeFromIso(String(appointment.start)) === args?.approximateTime);
         return {
-          result: { ...exact, appointments: [futureOrActive] },
+          result: { ...exact, appointments: atTime.length > 0 ? atTime : futureOrActive },
           pastAppointment: null,
           temporalState: "future_or_active"
         };
@@ -5849,6 +5852,12 @@ async function deterministicAppointmentReply(owner: AppointmentStateOwner, pendi
       order: ['booking'], reason: 'owned_reschedule_reply' };
   const confirm = isCancellationConfirmation(text);
   if (!active && !reschedule && !pending) {
+    // A list number or a listed day and time answers the pending list; read alone it looks like nothing at all.
+    const list = ownedAppointmentSelection(owner);
+    const selection = list?.intent && !/[?؟]/u.test(text) ? selectAppointmentFromText(text, list.appointments) : null;
+    if (selection?.type === "one" && selection.by !== "identity" && !selection.destinationText && !isRescheduleIntent(text) && !isCancellationIntent(text))
+      return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
+        order: ['booking'], reason: 'owned_appointment_selection' };
     if (!hasAppointmentConversationState(owner.sessionId) &&
         (confirm || owner.platform === 'telegram' && /[?؟]/u.test(text) && isCompletedCancellationStatusQuestion(text))) {
       const completed = await getRecentCompletedCancellation(owner);
@@ -7883,7 +7892,9 @@ async function publishWebsiteReply(req: WebsiteVisitorRequest, res: any, body: a
 }
 const completedBookingSupportTurns: Record<string, CompletedBookingSupportTurn> = {};
 const appointmentContexts: Record<string, { appointment: any; savedAt: number; language: string }> = {};
-const appointmentSelectionContexts: Record<string, { appointments: any[]; savedAt: number; language: string; intent?: "reschedule" | "cancel" | "lookup" }> = {};
+const appointmentSelectionContexts: Record<string, { appointments: any[]; savedAt: number; language: string; intent?: "reschedule" | "cancel" | "lookup";
+  /** Where the customer already asked to move the appointment, kept while they say which one they mean. */
+  destinationText?: string }> = {};
 type AppointmentLookupContext = {
   savedAt: number;
   language: string;
@@ -8321,6 +8332,13 @@ function getAppointmentSelectionContext(sessionId: string) {
   return context;
 }
 
+/** The pending appointment list, only for the customer it was shown to. */
+function ownedAppointmentSelection(owner: AppointmentStateOwner) {
+  const context = getAppointmentSelectionContext(owner.sessionId);
+  const storedOwner = appointmentStateOwners[owner.sessionId];
+  return context && storedOwner && appointmentStateOwnerMatches(storedOwner, owner) ? context : null;
+}
+
 function clearAppointmentSelectionContext(sessionId: string) {
   delete appointmentSelectionContexts[sessionId];
 }
@@ -8335,49 +8353,121 @@ function normalizeAppointmentSelectionText(value?: string): string {
     .trim();
 }
 
+const namesAppointmentTime = (text: string) => Boolean(resolveExplicitBookingDate(text) || inferRequestedTimeFromText(withoutRescheduleCalendarDates(text)));
+
+/** The appointment a move starts from and the place it goes to, when the wording separates them. */
+function splitRescheduleRequest(text: string): { source: string; target: string | null } {
+  const raw = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
+  const instead = RESCHEDULE_INSTEAD_OF.exec(raw);
+  if (instead) {
+    const target = raw.slice(0, instead.index), source = raw.slice(instead.index + instead[0].length);
+    if (namesAppointmentTime(source) && namesAppointmentTime(target)) return { source, target };
+  }
+  let destination: string | null = null;
+  for (const separator of raw.matchAll(RESCHEDULE_TO)) {
+    const source = raw.slice(0, separator.index), target = raw.slice(separator.index + separator[0].length);
+    if (!namesAppointmentTime(target)) continue;
+    if (namesAppointmentTime(source)) return { source, target };
+    const from = RESCHEDULE_FROM.exec(target);
+    if (from) {
+      const before = target.slice(0, from.index), after = target.slice(from.index + from[0].length);
+      if (namesAppointmentTime(before) && namesAppointmentTime(after)) return { source: after, target: before };
+    }
+    destination ??= target;
+  }
+  if (destination !== null) return { source: '', target: destination };
+  // "mi cita del miércoles a las 15:30 a las 17:00": two clock times without a separating word. The caller checks the first against real appointments.
+  const clocks = [...raw.matchAll(/(?<![\d:.])(?:[01]?\d|2[0-3])[:.][0-5]\d(?![\d:.])/gu)];
+  if (clocks.length === 2 && clocks[0][0] !== clocks[1][0]) return { source: raw.slice(0, clocks[1].index), target: raw.slice(clocks[1].index) };
+  return { source: '', target: null };
+}
+
+/** Appointments that fit every date and time the text names. A bare weekday fits that weekday in any week, so two of them stay ambiguous. */
+function appointmentsNamedByTime(text: string, appointments: any[], requireBoth = false): any[] {
+  const normalized = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
+  const withoutDates = withoutRescheduleCalendarDates(text);
+  const time = inferRequestedTimeFromText(withoutDates);
+  const date = resolveExplicitBookingDate(text);
+  const weekday = withoutDates === normalized ? getBookingWeekdayReference(text) : null;
+  if ((!time && !date) || (requireBoth && !(time && date)) || (!date && (weekday || withoutDates !== normalized))) return [];
+  return appointments.filter((appointment: any) => {
+    const start = new Date(ensureStockholmOffset(String(appointment?.start || "")));
+    if (Number.isNaN(start.getTime())) return false;
+    const day = stockholmDateString(start);
+    const dayFits = !date || (weekday?.qualifier === 'bare' ? new Date(`${day}T12:00:00Z`).getUTCDay() === weekday.weekday : day === date);
+    return dayFits && (!time || getStockholmTimeFromIso(String(appointment.start)) === time);
+  });
+}
+
+/** The one appointment the customer named by date and time, or null when that is missing or fits several. */
+function resolveRescheduleSource(text: string, appointments: any[]): { appointment: any; destinationText: string | null } | null {
+  const { source, target } = splitRescheduleRequest(text);
+  // Without a separate destination, a date and time identify the source only when the customer already has that exact appointment.
+  const named = source ? appointmentsNamedByTime(source, appointments) : target === null ? appointmentsNamedByTime(text, appointments, true) : [];
+  return named.length === 1 ? { appointment: named[0], destinationText: target } : null;
+}
+
+const APPOINTMENT_LIST_LIMIT = 5;
+const LIST_NUMBER_WORD = String.raw`(?:nummer|numret|nr|number|num|numero|option|alternativ|شماره(?: ?ی)?|گزینه|رقم|الرقم)`;
+const LIST_SHORT_REPLY = String.raw`(?:the|la|el|den|det|die|der|das|please|tack|bitte|por favor|gracias|thanks|لطفا|من فضلك|شکرا)`;
+const LIST_ORDINALS: RegExp[] = [
+  "första|forsta|first|erster?|erstes|primer[oa]?|اول|اولی|الاول|الاولی", "(?<=(?:den|det) )andra|^andra$|second|zweiter?|zweites|segund[oa]|دوم|دومی|الثانی|الثانیة",
+  "tredje|third|dritter?|drittes|tercer[oa]?|سوم|سومی|الثالث|الثالثة", "fjärde|fjarde|fourth|vierter?|viertes|cuart[oa]|چهارم|چهارمی|الرابع|الرابعة",
+  "femte|fifth|fünfter?|fünftes|quint[oa]|پنجم|پنجمی|الخامس|الخامسة",
+].map(words => new RegExp(`(?<!\\p{L})(?:${words})(?!\\p{L})`, "iu"));
+
+/** The list position a reply points at ("2", "۲", "number 2 please", "la segunda"), and the reply without it. */
+function appointmentListPosition(text: string): { index: number; rest: string } | null {
+  const raw = normalizeLocalizedDigits(text).normalize("NFKC").toLowerCase().replace(/[\u064b-\u065f\u0670]/gu, "").replace(/[أإآ]/gu, "ا").replace(/[يى]/gu, "ی")
+    .replace(/\u200c/gu, " ").replace(/número/gu, "numero").trim();
+  const numbered = [...raw.matchAll(new RegExp(`(?<!\\p{L})(?:${LIST_NUMBER_WORD}\\s*[.:#]?\\s*|#\\s*)([1-9]\\d?)(?![\\d:]|\\.\\d|\\s\\d)`, "giu"))];
+  if (numbered.length) return new Set(numbered.map(match => match[1])).size === 1
+    ? { index: Number(numbered[0][1]) - 1, rest: raw.replace(numbered[0][0], " ") } : null;
+  const alone = raw.match(new RegExp(`^(?:(?:${LIST_SHORT_REPLY}|no\\.?|n:o)\\s*)*([1-9]\\d?)\\s*[.)]?(?:[\\s,،]+${LIST_SHORT_REPLY})*[\\s.!]*$`, "iu"));
+  if (alone) return { index: Number(alone[1]) - 1, rest: "" };
+  // "Andra tider?", "الساعة الثالثة" or "the first of January" use the same words for something else.
+  if (/[?؟]|الساعة/u.test(raw) || raw.split(/\s+/u).length > 5 || resolveExplicitBookingDate(text)) return null;
+  const ordinals = LIST_ORDINALS.flatMap((pattern, index) => pattern.test(raw) ? [{ index, rest: raw.replace(pattern, " ") }] : []);
+  return ordinals.length === 1 ? ordinals[0] : null;
+}
+
 function selectAppointmentFromText(
   text: string,
   appointments: any[]
-): { type: "one"; appointment: any } | { type: "all" } | null {
+): { type: "one"; appointment: any; by: "position" | "time" | "identity"; destinationText?: string } | { type: "all" } | null {
   const raw = normalizeAppointmentSelectionText(text);
   if (!raw || !Array.isArray(appointments) || appointments.length === 0) return null;
 
-  if (/\b(båda|bada|alla|allihop|both|all|har do|hardota|هر دو|هردو|همه|دوتا|دوتاش)\b/i.test(raw)) {
+  const position = appointmentListPosition(text);
+  if (position) {
+    // Only a row the customer was shown can be chosen by its number.
+    const appointment = appointments.slice(0, APPOINTMENT_LIST_LIMIT)[position.index];
+    return appointment ? { type: "one", appointment, by: "position",
+      ...(namesAppointmentTime(position.rest) ? { destinationText: splitRescheduleRequest(position.rest).target ?? position.rest } : {}) } : null;
+  }
+
+  if (/(?<!\p{L})(?:båda|bada|alla|allihop|both|all|beide|alle|ambas|ambos|todas|todos|har do|hardota|هر دو|هردو|همه|دوتا|دوتاش|الكل|كلاهما)(?!\p{L})/iu.test(raw)) {
     return { type: "all" };
   }
 
-  const numericSelection = raw.match(/^(?:(?:nummer|numret|nr|number|no|n:o|شماره|رقم)\s*)?([1-9]\d*)$/i);
-  if (numericSelection) {
-    const index = Number(numericSelection[1]) - 1;
-    if (appointments[index]) return { type: "one", appointment: appointments[index] };
-  }
+  const split = splitRescheduleRequest(text);
+  const named = split.source || split.target === null ? appointmentsNamedByTime(split.source || text, appointments) : [];
+  if (named.length === 1) return { type: "one", appointment: named[0], by: "time", ...(split.source && split.target ? { destinationText: split.target } : {}) };
 
-  const ordinalMap: Array<[RegExp, number]> = [
-    [/\b(första|forsta|first|اولی|اول)\b/i, 0],
-    [/\b(andra|second|دومی|دوم)\b/i, 1],
-    [/\b(tredje|third|سومی|سوم)\b/i, 2],
-    [/\b(fjärde|fjarde|fourth|چهارمی|چهارم)\b/i, 3]
-  ];
-
-  for (const [pattern, index] of ordinalMap) {
-    if (pattern.test(raw) && appointments[index]) {
-      return { type: "one", appointment: appointments[index] };
-    }
-  }
-
-  const byName = appointments.find((appointment: any) => {
+  // Several appointments often share one name and phone number; those then identify the customer, not the appointment.
+  const byName = appointments.filter((appointment: any) => {
     const name = normalizeAppointmentSelectionText(appointment?.customerName);
     return name.length >= 2 && (raw === name || raw.includes(name) || name.includes(raw));
   });
-  if (byName) return { type: "one", appointment: byName };
+  if (byName.length === 1) return { type: "one", appointment: byName[0], by: "identity" };
 
   const rawDigits = normalizeLookupDigits(raw);
   if (rawDigits.length >= 4) {
-    const byPhone = appointments.find((appointment: any) => {
+    const byPhone = appointments.filter((appointment: any) => {
       const phone = normalizeLookupDigits(appointment?.phone);
       return phone && (phone.endsWith(rawDigits) || rawDigits.endsWith(phone));
     });
-    if (byPhone) return { type: "one", appointment: byPhone };
+    if (byPhone.length === 1) return { type: "one", appointment: byPhone[0], by: "identity" };
   }
 
   return null;
@@ -8397,7 +8487,7 @@ function formatAppointmentSelectionPrompt(result: any, language: string = "en"):
     en: "en-GB"
   };
 
-  const rows = appointments.slice(0, 5).map((appointment: any, index: number) => {
+  const rows = appointments.slice(0, APPOINTMENT_LIST_LIMIT).map((appointment: any, index: number) => {
     const date = new Date(appointment.start);
     const when = new Intl.DateTimeFormat(localeMap[lang], {
       timeZone: "Europe/Stockholm",
@@ -8435,10 +8525,20 @@ function formatAppointmentSelectionPrompt(result: any, language: string = "en"):
     en: 'Which one do you mean? Reply with the name, list number, or "both". 📅'
   };
 
-  return `${intro[lang]}\n${rows.join("\n")}\n${question[lang]}`;
+  // "Both" means something only for two.
+  const single: Record<string, string> = {
+    sv: "Vilken menar du? Svara med numret i listan eller med dag och tid. 📅",
+    fa: "منظورتان کدام است؟ شماره فهرست یا روز و ساعت آن را بفرستید. 📅",
+    de: "Welche meinen Sie? Antworten Sie mit der Nummer oder mit Tag und Uhrzeit. 📅",
+    es: "¿Cuál quieres decir? Responde con el número o con el día y la hora. 📅",
+    ar: "أي حجز تقصد؟ أرسل رقمه في القائمة أو اليوم والساعة. 📅",
+    en: "Which one do you mean? Reply with the list number, or the day and time. 📅"
+  };
+
+  return `${intro[lang]}\n${rows.join("\n")}\n${(appointments.length > 2 ? single : question)[lang]}`;
 }
 
-function formatAllAppointmentsSelectedReply(language: string = "en"): string {
+function formatAllAppointmentsSelectedReply(language: string = "en", count = 2): string {
   const lang = ["sv", "fa", "de", "es", "ar", "en"].includes(language) ? language : "en";
   const replies: Record<string, string> = {
     sv: "Okej, du menar båda bokningarna. Vad vill du göra med dem — kontrollera, flytta eller avboka? 📅",
@@ -8448,6 +8548,14 @@ function formatAllAppointmentsSelectedReply(language: string = "en"): string {
     ar: "حسنًا، تقصد الحجزين معًا. هل تريد التحقق منهما أو تغييرهما أو إلغاءهما؟ 📅",
     en: "Okay, you mean both bookings. Would you like to check, move, or cancel them? 📅"
   };
+  if (count > 2) return ({
+    sv: "Okej, du menar alla bokningarna. Vad vill du göra med dem — kontrollera, flytta eller avboka? 📅",
+    fa: "باشه، منظورتان همه رزروهاست. می‌خواهید آن‌ها را بررسی، جابه‌جا یا لغو کنید؟ 📅",
+    de: "Okay, Sie meinen alle Buchungen. Möchten Sie sie prüfen, verschieben oder stornieren? 📅",
+    es: "De acuerdo, te refieres a todas las reservas. ¿Quieres revisarlas, cambiarlas o cancelarlas? 📅",
+    ar: "حسنًا، تقصد جميع الحجوزات. هل تريد التحقق منها أو تغييرها أو إلغاءها؟ 📅",
+    en: "Okay, you mean all the bookings. Would you like to check, move, or cancel them? 📅"
+  } as Record<string, string>)[lang];
   return replies[lang];
 }
 
@@ -9328,14 +9436,16 @@ function formatRescheduleSuccess(language: string, dateTime: string): string {
   return `Your appointment has been rescheduled to ${dateText} at ${timeText}. 😊`;
 }
 
-function fallbackRescheduleConfirmation(language: string, dateTime: string): string {
-  const { dateText, timeText } = formatLocalizedDateTime(dateTime, language);
-  if (language === "fa") return `${dateText} ساعت ${timeText} خالیه. وقتتون رو به همون زمان منتقل کنم؟`;
-  if (language === "sv") return `${dateText} kl. ${timeText} är ledigt. Ska jag flytta din bokning dit?`;
-  if (language === "de") return `${dateText} um ${timeText} Uhr ist frei. Soll ich Ihren Termin dorthin verschieben?`;
-  if (language === "es") return `${dateText} a las ${timeText} está libre. ¿Cambio tu cita a esa hora?`;
-  if (language === "ar") return `${dateText} الساعة ${timeText} متاح. هل أنقل موعدك إلى هذا الوقت؟`;
-  return `${dateText} at ${timeText} is available. Shall I move your appointment there?`;
+/** Names the verified appointment being moved and where it goes, so a wrong pick is visible before the customer agrees. */
+function fallbackRescheduleConfirmation(language: string, dateTime: string, originalStart: string): string {
+  const { dateText, timeText } = formatLocalizedDateTime(dateTime, language, "Europe/Stockholm", { calendar: "gregory" });
+  const { dateText: oldDate, timeText: oldTime } = formatLocalizedDateTime(originalStart, language, "Europe/Stockholm", { calendar: "gregory" });
+  if (language === "fa") return `${dateText} ساعت ${timeText} خالیه. وقتتون رو از ${oldDate} ساعت ${oldTime} به این زمان منتقل کنم؟`;
+  if (language === "sv") return `${dateText} kl. ${timeText} är ledigt. Ska jag flytta din bokning från ${oldDate} kl. ${oldTime} till den tiden?`;
+  if (language === "de") return `${dateText} um ${timeText} Uhr ist frei. Soll ich Ihren Termin von ${oldDate} um ${oldTime} Uhr auf diese Zeit verschieben?`;
+  if (language === "es") return `${dateText} a las ${timeText} está libre. ¿Cambio tu cita del ${oldDate} a las ${oldTime} a ese horario?`;
+  if (language === "ar") return `${dateText} الساعة ${timeText} متاح. هل أنقل موعدك من ${oldDate} الساعة ${oldTime} إلى هذا الوقت؟`;
+  return `${dateText} at ${timeText} is available. Shall I move your appointment from ${oldDate} at ${oldTime} to that time?`;
 }
 
 function formatRescheduleFailure(language: string): string {
@@ -17180,9 +17290,12 @@ function pendingRescheduleDate(context: RescheduleContext): string | null {
     : context.requestedDate || null;
 }
 
+const RESCHEDULE_SAME_DAY = /(?<!\p{L})(?:samma dag|samma datum|den dagen|same day|same date|(?:am )?(?:selben|gleichen) tag|mismo d[ií]a|hamon rooz|hamoon rooz|همان روز|همون روز|همان ?روز|(?:في )?نفس اليوم|اليوم نفسه)(?!\p{L})/iu;
+
 function resolveRescheduleDate(text: string, appointment?: any, pendingDate?: string | null): string | null {
   const target = rescheduleTargetText(text);
-  const explicit = resolveExplicitBookingDate(target);
+  // Arabic "نفس اليوم" (the same day) contains the word for today, so the phrase is read before any date in it.
+  const explicit = resolveExplicitBookingDate(target.replace(RESCHEDULE_SAME_DAY, " "));
   if (explicit) return explicit;
 
   const raw = target.trim().toLowerCase();
@@ -17191,7 +17304,7 @@ function resolveRescheduleDate(text: string, appointment?: any, pendingDate?: st
     ? stockholmDateString(new Date(ensureStockholmOffset(appointmentStart)))
     : null;
 
-  if (appointmentDate && /\b(samma dag|samma datum|den dagen|same day|same date|hamon rooz|hamoon rooz|همان روز|همون روز)\b/i.test(raw)) {
+  if (appointmentDate && RESCHEDULE_SAME_DAY.test(raw)) {
     return appointmentDate;
   }
 
@@ -17872,7 +17985,7 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
 
   const preparedReschedule = getRescheduleContext(sessionId);
   const reschedulePrompt = preparedReschedule?.lastOperation === "awaiting_confirmation" && preparedReschedule.selectedNewStartTime
-    ? fallbackRescheduleConfirmation(getRescheduleReplyLanguage(preparedReschedule), preparedReschedule.selectedNewStartTime)
+    ? fallbackRescheduleConfirmation(getRescheduleReplyLanguage(preparedReschedule), preparedReschedule.selectedNewStartTime, String(preparedReschedule.appointment?.start || ""))
     : null;
   if (raw === reschedulePrompt) return raw;
 
@@ -17991,7 +18104,7 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
   if (presentationFacts && presentationFallback) return presentationFallback;
   const reschedule = rescheduleContexts[sessionId];
   if (reschedule?.selectedNewStartTime) {
-    return formatRescheduleConfirmation(language, reschedule.selectedNewStartTime);
+    return formatRescheduleConfirmation(language, reschedule.selectedNewStartTime, String(reschedule.appointment?.start || ""));
   }
   if (Array.isArray(reschedule?.offeredSlots) && reschedule.offeredSlots.length > 0) {
     return formatSwedishTimeSlots(reschedule.offeredSlots, reschedule.requestedTime, language, toneConfig);
@@ -20367,8 +20480,8 @@ function formatRescheduleOutsideHours(language: string, openAtRequestedTime: boo
   return (messages[language] || messages.en)[openAtRequestedTime ? 1 : 0];
 }
 
-function formatRescheduleConfirmation(language: string, dateTime: string): string {
-  return registerBookingPresentation(fallbackRescheduleConfirmation(language, dateTime), { kind: 'confirm_slot', language, operation: 'reschedule', selectedStart: dateTime, slots: bookingSlotPresentationLabels([`(ISO: ${dateTime})`]) });
+function formatRescheduleConfirmation(language: string, dateTime: string, originalStart: string): string {
+  return registerBookingPresentation(fallbackRescheduleConfirmation(language, dateTime, originalStart), { kind: 'confirm_slot', language, operation: 'reschedule', selectedStart: dateTime, slots: bookingSlotPresentationLabels([`(ISO: ${dateTime})`]) });
 }
 
 function formatNewBookingServiceDatePrompt(language: string): string {
@@ -20459,7 +20572,9 @@ async function composeBookingPresentationForTurn(params: {
   const measured: BookingReplyMeasurement = { dispatched: false };
   const pilot = managedBookingPresentationGenerate(params.sessionId, params.platformName, measured);
   // Only the authorized owner pilot may generate. Every other conversation has no generator and gets the deterministic reply.
-  const generate = pilot ?? (process.env.NODE_ENV === 'test' ? priority1hTestDependencies?.bookingPresentationGenerate : undefined);
+  // A move is confirmed in fixed wording: it must name both the original and the new time, and a generated reply is given only the new one.
+  const fixedWording = params.facts.kind === 'confirm_slot' && params.facts.operation === 'reschedule';
+  const generate = fixedWording ? undefined : pilot ?? (process.env.NODE_ENV === 'test' ? priority1hTestDependencies?.bookingPresentationGenerate : undefined);
   const result = await composeGroundedBookingReply({
     scope, facts: params.facts, fallback: params.fallback, history: params.history, nextActionText: bookingNextActionText(params.facts),
     latestText: params.text, toneConfig: params.businessConfig?.toneConfig, generate,
@@ -23450,7 +23565,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       return true;
     }
     const raw = getRescheduleContext(sessionId)?.serializedOffer;
-    if (!await replyAndRecord(formatRescheduleConfirmation(lockedLanguage, selected)).catch(() => false)) {
+    if (!await replyAndRecord(formatRescheduleConfirmation(lockedLanguage, selected, String(getRescheduleContext(sessionId)?.appointment?.start || ""))).catch(() => false)) {
       if (raw) await replaceRescheduleOffer(currentAppointmentStateOwner, raw, null).catch(() => undefined);
       clearRescheduleContext(sessionId);
     }
@@ -23734,6 +23849,36 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   // Backward-compatible name retained for existing focused source-level regressions.
   // This now prepares and confirms a verified target; it does not report success.
   const completeReschedule = prepareRescheduleTarget;
+
+  /** The customer has said which appointment. Prepares the destination for confirmation, or asks for it; never moves anything. */
+  const continueSelectedReschedule = async (appointment: any, destinationText: string | null, lockedLanguage: string): Promise<boolean> => {
+    appointmentContexts[sessionId] = { appointment, savedAt: Date.now(), language: lockedLanguage };
+    clearAppointmentSelectionContext(sessionId);
+    const destination = destinationText ?? "";
+    const timeFollowUp = parseRescheduleTimeFollowUp(destination);
+    const requestedTime = timeFollowUp.boundary?.kind === "approximate" ? timeFollowUp.boundary.time
+      : timeFollowUp.boundary ? null : timeFollowUp.explicitTime;
+    const resolvedDate = destination ? resolveRescheduleDate(destination, appointment) : null;
+    // Where the appointment already is cannot be where it should go.
+    const unchanged = resolvedDate === stockholmDateString(new Date(ensureStockholmOffset(String(appointment.start)))) &&
+      requestedTime === getStockholmTimeFromIso(String(appointment.start));
+    const requestedDaypart = inferRequestedDaypart(rescheduleTargetText(destination));
+    if (resolvedDate && !unchanged) {
+      return prepareRescheduleTarget(appointment, resolvedDate, requestedTime, lockedLanguage, {
+        ...getDaypartSlotOptions(requestedDaypart),
+        ...(timeFollowUp.boundary ? { timeBoundary: timeFollowUp.boundary } : {}),
+        ...(timeFollowUp.rejectedTimes.length ? { excludedTimes: timeFollowUp.rejectedTimes } : {}),
+        ...(timeFollowUp.boundary && timeFollowUp.boundary.kind !== "approximate" ? { selectFirstAvailable: true } : {})
+      }, requestedDaypart);
+    }
+    rememberRescheduleContext(sessionId, appointment, lockedLanguage, null, unchanged ? null : requestedTime, {
+      timeBoundary: timeFollowUp.boundary || undefined,
+      requestedDaypart: requestedDaypart || undefined,
+      lastOperation: "awaiting_target"
+    });
+    await replyAndRecord(formatAskRescheduleTarget(lockedLanguage));
+    return true;
+  };
 
   const executeConfirmedReschedule = async (context: RescheduleContext): Promise<boolean> => {
     const lockedLanguage = getRescheduleReplyLanguage(context, text);
@@ -24555,7 +24700,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
 
       if (isRescheduleConfirmation(text)) {
         await replyAndRecord(priorityReschedule.selectedNewStartTime
-          ? formatRescheduleConfirmation(lockedLanguage, priorityReschedule.selectedNewStartTime)
+          ? formatRescheduleConfirmation(lockedLanguage, priorityReschedule.selectedNewStartTime, String(priorityReschedule.appointment?.start || ""))
           : formatChooseRescheduleTime(lockedLanguage), lockedLanguage);
         return true;
       }
@@ -24573,7 +24718,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           await replyAndRecord(
             formatRescheduleConfirmation(
               lockedLanguage,
-              priorityReschedule.selectedNewStartTime
+              priorityReschedule.selectedNewStartTime,
+              String(priorityReschedule.appointment?.start || "")
             )
           );
           return true;
@@ -24891,7 +25037,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
 
       if (enrichedContext.selectedNewStartTime) {
         await replyAndRecord(
-          formatRescheduleConfirmation(lockedLanguage, enrichedContext.selectedNewStartTime)
+          formatRescheduleConfirmation(lockedLanguage, enrichedContext.selectedNewStartTime, String(enrichedContext.appointment?.start || ""))
         );
         return true;
       }
@@ -24938,7 +25084,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     // whether they already have an appointment.
     const lookupContextForIntent = getAppointmentLookupContext(sessionId);
     const activeRescheduleForIntent = getRescheduleContext(sessionId);
-    const appointmentLookupFollowUpRequested = !activeRescheduleForIntent && Boolean(
+    const listedAppointments = !pending && !activeRescheduleForIntent ? ownedAppointmentSelection(currentAppointmentStateOwner) : null;
+    // An answer to the list is read against that list. Looking the appointments up again would only repeat the question.
+    const answersAppointmentList = Boolean(listedAppointments?.intent && listedAppointments.intent !== "lookup" &&
+      selectAppointmentFromText(text, listedAppointments.appointments)?.type === "one");
+    const appointmentLookupFollowUpRequested = !answersAppointmentList && !activeRescheduleForIntent && Boolean(
       getAppointmentContext(sessionId) ||
       getAppointmentSelectionContext(sessionId) ||
       lookupContextForIntent
@@ -25004,6 +25154,13 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     }
 
     let rememberedAppointment = getAppointmentContext(sessionId);
+    const rescheduleRequest = rescheduleRequested ? splitRescheduleRequest(text) : null;
+    if (rememberedAppointment && !activeRescheduleForIntent && rescheduleRequest?.source && namesAppointmentTime(rescheduleRequest.source) &&
+        appointmentsNamedByTime(rescheduleRequest.source, [rememberedAppointment.appointment]).length === 0) {
+      // The customer names another appointment than the one last discussed.
+      delete appointmentContexts[sessionId];
+      rememberedAppointment = null;
+    }
     if (rememberedAppointment && (rescheduleRequested || cancellationRequested)) {
       const temporalState = classifyAppointmentTemporalState(
         rememberedAppointment.appointment,
@@ -25040,10 +25197,13 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
 
     // Memory is in-process and may be empty after deploy/restart. Recover the customer's
     // existing booking directly from Supabase/Google Calendar before handling the change.
-    if (!pending && !rememberedAppointment && (rescheduleRequested || cancellationRequested)) {
+    if (!pending && !rememberedAppointment && !answersAppointmentList && (rescheduleRequested || cancellationRequested)) {
       const adapter = getCalendarAdapter(businessConfig);
       const lookupContact = extractNameAndPhone(text);
-      const initialIdentification = getLookupIdentificationDetails(text);
+      const wholeIdentification = getLookupIdentificationDetails(text);
+      // The destination of a move says nothing about which appointment it is.
+      const sourceIdentification = rescheduleRequest && rescheduleRequest.target !== null ? getLookupIdentificationDetails(rescheduleRequest.source) : wholeIdentification;
+      const initialIdentification = { ...wholeIdentification, requestedDate: sourceIdentification.requestedDate, approximateTime: sourceIdentification.approximateTime };
       const retainInitialDateTime =
         isExistingBookingIdentificationStatement(text) ||
         isPastAppointmentLookupIntent(text);
@@ -25107,6 +25267,12 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           selectionContext.intent = rescheduleRequested ? "reschedule" : cancellationRequested ? "cancel" : "lookup";
           selectionContext.language = language;
           selectionContext.savedAt = Date.now();
+          if (rescheduleRequested) {
+            const source = resolveRescheduleSource(text, selectionContext.appointments);
+            if (source) return continueSelectedReschedule(source.appointment, source.destinationText, language);
+            const destinationText = rescheduleRequest?.target ?? text;
+            if (namesAppointmentTime(destinationText)) selectionContext.destinationText = destinationText;
+          }
         } else {
           const suppliedPhone = normalizeAcceptedPhone(
             lookupContact?.phone || extractPhoneOnly(text) || undefined
@@ -25448,7 +25614,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       if (selection?.type === "all") {
         const message = cancellationRequested || activeSelectionContext.intent === "cancel"
           ? (lockedLanguage === "sv" ? "För säkerhets skull kan jag bara avboka en bokning åt gången. Svara med numret eller namnet på bokningen du vill avboka." : lockedLanguage === "fa" ? "برای امنیت، هر بار فقط یک رزرو قابل لغو است. شماره یا نام رزروی را که می‌خواهید لغو کنید بفرستید." : "For safety, I can only cancel one appointment at a time. Reply with the number or name of the appointment to cancel.")
-          : formatAllAppointmentsSelectedReply(lockedLanguage);
+          : formatAllAppointmentsSelectedReply(lockedLanguage, activeSelectionContext.appointments.length);
         await replyAndRecord(message);
         return true;
       }
@@ -25471,44 +25637,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           return true;
         }
         if (rescheduleRequested || activeSelectionContext.intent === "reschedule") {
-          const requestedDate = resolveRescheduleDate(text, selection.appointment);
-          const timeFollowUp = parseRescheduleTimeFollowUp(text);
-          const requestedTime = timeFollowUp.boundary?.kind === "approximate"
-            ? timeFollowUp.boundary.time
-            : timeFollowUp.boundary
-              ? null
-              : timeFollowUp.explicitTime;
-          const requestedDaypart = inferRequestedDaypart(rescheduleTargetText(text));
-          const slotOptions: SlotSearchOptions = {
-            ...getDaypartSlotOptions(requestedDaypart),
-            ...(timeFollowUp.boundary
-              ? { timeBoundary: timeFollowUp.boundary }
-              : {}),
-            ...(timeFollowUp.rejectedTimes.length
-              ? { excludedTimes: timeFollowUp.rejectedTimes }
-              : {}),
-            ...(timeFollowUp.boundary &&
-              timeFollowUp.boundary.kind !== "approximate"
-              ? { selectFirstAvailable: true }
-              : {})
-          };
-          if (requestedDate) {
-            return prepareRescheduleTarget(
-              selection.appointment,
-              requestedDate,
-              requestedTime,
-              lockedLanguage,
-              slotOptions,
-              requestedDaypart
-            );
-          }
-          rememberRescheduleContext(sessionId, selection.appointment, lockedLanguage, requestedDate, requestedTime, {
-            timeBoundary: timeFollowUp.boundary || undefined,
-            requestedDaypart: requestedDaypart || undefined,
-            lastOperation: "awaiting_target"
-          });
-          await replyAndRecord(formatAskRescheduleTarget(lockedLanguage));
-          return true;
+          // A destination in this message replaces the earlier one; otherwise the original request still stands.
+          return continueSelectedReschedule(selection.appointment, selection.destinationText ?? activeSelectionContext.destinationText ?? null, lockedLanguage);
         }
         await replyAndRecord(
           formatAppointmentLookupReply(
