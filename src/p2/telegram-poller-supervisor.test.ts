@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DisposableNativeKnowledgeDatabase } from '../../tests/helpers/disposable-native-knowledge-db';
 import { TelegramPollerLease } from './telegram-poller-lease';
-import { TelegramPollerSupervisor, recoverableTelegramLeaseFailure } from './telegram-poller-supervisor';
+import { isTransientTelegramIdentityFailure, TelegramPollerSupervisor, recoverableTelegramLeaseFailure } from './telegram-poller-supervisor';
 
 test('restart frequency is capped, cancellation fences callbacks, and credentials are terminal', async () => {
   const delays: number[] = []; const callbacks: (() => void)[] = [];
@@ -85,4 +85,16 @@ test('a rejected lease transport is classified as recoverable storage unavailabi
   await assert.rejects(lease.acquire(), /telegram_poller_storage_unavailable/);
   assert.equal(lease.controller.signal.aborted, true);
   assert.equal(recoverableTelegramLeaseFailure(lease.controller.signal.reason), true);
+});
+
+test('a provider delay only lengthens the backoff, and only unusable getMe answers are transient', () => {
+  const delays: number[] = []; let fire!: () => void;
+  const supervisor = new TelegramPollerSupervisor((work, ms) => { delays.push(ms); fire = work; return () => {}; });
+  supervisor.activate();
+  for (const minimum of [60_000, 500, 0, 1e13]) { supervisor.recover(async () => {}, 0, minimum); fire(); }
+  assert.deepEqual(delays, [60_000, 2000, 4000, 2_147_483_647]);
+  for (const [status, parsed] of [[null, false], [429, true], [500, true], [503, false], [200, false]] as const)
+    assert.equal(isTransientTelegramIdentityFailure(status, parsed), true);
+  for (const [status, parsed] of [[200, true], [400, true], [401, false], [403, false], [404, false]] as const)
+    assert.equal(isTransientTelegramIdentityFailure(status, parsed), false);
 });

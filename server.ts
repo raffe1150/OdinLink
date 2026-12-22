@@ -37,7 +37,7 @@ import { hasConditionalWording,isArrivalInformationQuestion,isConditionalArrival
 import { compactKnowledgeVerifierInput } from './src/ai/knowledge-verifier-input';
 import { hasForeignAddressPreposition } from './src/ai/knowledge-prose-language';
 import { detectGrammaticalLatinLanguage, hasSharedGermanSwedishLexeme, resolveSharedGermanSwedishLexeme, scoreGrammaticalLatinLanguage, germanSwedishDuEvidence, unicodeWordPattern } from './src/ai/latin-language-markers';
-import { TelegramPollerSupervisor, recoverableTelegramLeaseFailure } from './src/p2/telegram-poller-supervisor';
+import { isTransientTelegramIdentityFailure, TelegramPollerSupervisor, recoverableTelegramLeaseFailure } from './src/p2/telegram-poller-supervisor';
 import { TelegramPollerLease } from './src/p2/telegram-poller-lease';
 import { NativeIntakeAcknowledgement } from './src/p2/native-intake-acknowledgement';
 import { classifyNativeSendResponse } from './src/p2/native-knowledge-transport';
@@ -19842,6 +19842,8 @@ async function startTelegramPolling(
   telegramPollerSupervisors.set(token, supervisor); supervisor.activate();
   const attemptStarted = Date.now();
   let recoverable = false;
+  let identityFailed = false;
+  let minimumRecoveryDelayMs = 0;
   const pollingConfig = { ...activeConfig, ...config, telegramToken: token };
   const tokenFingerprint = telegramTokenFingerprint(token);
   const businessId =
@@ -19920,7 +19922,9 @@ async function startTelegramPolling(
     if (recoverable && telegramPollers[token] === state) supervisor.recover(async () => {
       if (telegramPollers[token] !== state) return;
       await startTelegramPolling(state.config, source);
-    }, Date.now() - attemptStarted);
+    // Time spent waiting for the lease is not healthy polling: an identity
+    // failure must keep growing the backoff.
+    }, identityFailed ? 0 : Date.now() - attemptStarted, minimumRecoveryDelayMs);
   };
   // Standby instances wait without getUpdates/deleteWebhook. A deployment may
   // overlap instances even when the configured service size is one.
@@ -20010,6 +20014,19 @@ async function startTelegramPolling(
     });
   }
   if (!identityOk) {
+    identityFailed = true;
+    const identityStatus = identityResponse?.status ?? null;
+    if (identityStatus === 429) {
+      minimumRecoveryDelayMs = 1000 * (Number(identityData?.parameters?.retry_after || 0) ||
+        Number(identityResponse?.headers.get("retry-after") || 0) || 0);
+    }
+    // No usable answer (network failure, timeout, unreadable body, 429, 5xx)
+    // says nothing about the credentials. Any definite answer stays terminal,
+    // and a deliberate stop during getMe is never revived.
+    if (state.isPolling && isTransientTelegramIdentityFailure(identityStatus, Boolean(identityData))) {
+      recoverable = true;
+      stopPoller("bot_identity_temporarily_unavailable");
+    }
     // A lease abort may interrupt getMe; retain that recoverable reason.
     // Explicit invalid credentials remain terminal even during lease loss.
     if (state.isPolling || [401, 403].includes(identityResponse?.status || 0)) stopPoller("bot_identity_not_verified");
