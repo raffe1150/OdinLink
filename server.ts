@@ -6908,6 +6908,11 @@ function semanticAvailabilityQuestion(question: string): NonNullable<RouteDecisi
   const route = semanticRouteScope.getStore(), d = route?.decision;
   return d?.lane === 'booking' && d.booking?.intent === 'availability' && route!.text === normalizeConversationText(question) ? d.booking : null;
 }
+/** The answer to "which service?" continues the active booking. Only the listed service it names is used, never as consent. */
+function semanticServiceAnswer(question: string): NonNullable<RouteDecision['serviceAnswer']> | null {
+  const route = semanticRouteScope.getStore(), d = route?.decision;
+  return d?.lane === 'booking' && d.serviceAnswer && route!.text === normalizeConversationText(question) ? d.serviceAnswer : null;
+}
 /** Sol read exactly this whole text as accepting the pending slot and nothing else. Keeps the slot selected; never confirms it. */
 function semanticAffirmsPending(question: string): boolean {
   const route = semanticRouteScope.getStore();
@@ -14652,6 +14657,7 @@ function resolveAuthoritativeBookingService(
   businessConfig: any,
   requireExplicitSelection = false,
   semanticPhrase: string | null = null,
+  answersServiceQuestion = false,
 ): BookingServiceResolution {
   if (hasBookingInterruption(text)) {
     text = withoutNegatedBookingClauses(text);
@@ -14703,7 +14709,7 @@ function resolveAuthoritativeBookingService(
   const semanticBooking = semanticBookingRequest(text);
   // Sol's closed-set choice identifies the service by meaning in any language; only an eligible service of this catalog can result.
   const businessId = Number(getBusinessIdFromConfig(businessConfig));
-  const named = semanticBooking ?? semanticAvailabilityQuestion(text);
+  const named = semanticBooking ?? semanticAvailabilityQuestion(text) ?? (answersServiceQuestion ? semanticServiceAnswer(text) : null);
   const selection = named ? resolveBookingServiceSelection(semanticRouteScope.getStore()?.serviceInventory,
     named.serviceSelection, businessId, businessConfig?.services, text) : null;
   if (selection) {
@@ -22775,6 +22781,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
 
   const configuredServiceNames = getConfiguredBookingServiceNames(businessConfig);
   let resumedAwaitingServiceDuration: number | null = null;
+  // The same turn is checked again before the calendar search; it must keep the service it just answered with.
+  let answeredServiceQuestion = false;
   let resumedNoCatalogDefault = false;
   if (pending?.status === "awaiting_service") {
     const serviceResolutionLanguage = entryPendingLanguage || pending.language || language;
@@ -22813,7 +22821,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       });
       delete availabilitySearchContexts[sessionId];
     }
-    const serviceResolution = resolveAuthoritativeBookingService(text, businessConfig, false, semanticServicePhrase);
+    const serviceResolution = resolveAuthoritativeBookingService(text, businessConfig, false, semanticServicePhrase, true);
     const choseExplicitDefault = serviceResolution.status === "resolved" &&
       serviceResolution.source === "explicit_default" && resumesExplicitDefaultChoice;
     if (serviceResolution.status === "resolved" && (serviceResolution.source === "evidence" || choseExplicitDefault)) {
@@ -22824,6 +22832,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         });
         delete availabilitySearchContexts[sessionId];
       }
+      answeredServiceQuestion = true;
       const selectedConfiguredService = serviceResolution.service.name;
       pending.service = selectedConfiguredService;
       pending.serviceId = serviceResolution.service.id;
@@ -26480,7 +26489,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         (isExplicitNewBookingPivotText(text) || isExplicitDatedBookingCreationText(text, normalizedRequest))
       );
       const turnServiceResolution = resolveAuthoritativeBookingService(
-        text, businessConfig, freshBookingAfterCompletion, semanticServicePhrase,
+        text, businessConfig, freshBookingAfterCompletion, semanticServicePhrase, answeredServiceQuestion,
       );
       const turnHasServiceEvidence =
         !continuesOwnedBooking &&

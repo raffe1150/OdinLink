@@ -166,6 +166,46 @@ for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) for (const
   });
 }
 
+// The live pilot defect: the answer to "which service?" is a continuation turn, and the listed service Sol identified for it was dropped,
+// so a service the business offers was refused. The reading's `affirmative` flag is about consent and must not decide this.
+const SERVICE_ANSWER: Record<string, [ask: (d: string) => string, answer: (service: string) => string]> = {
+  en: [d => `Hi, what times are available on ${d}?`, s => `For ${s}, preferably in the afternoon`],
+  sv: [d => `Hej, vilka tider är lediga på ${d}?`, s => `För ${s}, helst på eftermiddagen`],
+  de: [d => `Hallo, welche Zeiten sind am ${d} frei?`, s => `Für ${s}, am liebsten nachmittags`],
+  es: [d => `Hola, ¿qué horas hay disponibles el ${d}?`, s => `Para ${s}, preferiblemente por la tarde`],
+  fa: [d => `سلام، برای ${d} چه وقت‌های خالی دارید؟`, s => `برای ${s} می‌خوام، ترجیحاً بعدازظهر`],
+  ar: [d => `مرحبا، ما المواعيد المتاحة يوم ${d}؟`, s => `من أجل ${s}، ويفضل بعد الظهر`],
+};
+for (const channel of ['telegram', 'whatsapp'] as const) for (const [language, l] of Object.entries(L)) for (const affirmative of [true, false]) {
+  test(`${channel}/${language}: the service named in answer to "which service?" is kept (affirmative=${affirmative})`, async t => {
+    const h = await harness(t, channel, language), [ask, answer] = SERVICE_ANSWER[language];
+    const asked = await h.say(ask(weekday(language)), { intent: 'availability' });
+    assert.equal(asked.pending?.status, 'awaiting_service', asked.reply);
+    const r = await h.say(answer(l.service), { ...SELECTED(l), intent: 'booking_continuation', affirmative });
+    assert.equal(r.pending?.service, 'Video Consultation', r.reply);
+    assert.equal(r.pending?.status, 'awaiting_time_selection', r.reply);
+    const times = (r.pending?.ownedOfferedSlots ?? []).map((slot: any) => localStart(slot.start));
+    assert.ok(times.length > 0 && times.every((time: string) => time.startsWith(DATE) && time.slice(11) >= '12:00'), times.join());
+    assert.equal(h.state.mutations, 0);
+  });
+}
+for (const [name, text, mention, selection, service, kind] of [
+  ['an unlisted service is never guessed', 'For a haircut, please', 'haircut', { status: 'unknown', pick: [] }, 'Bokning', 'missing_service'],
+  ['two possible services are asked about', 'For a video advice session or a clip', 'video advice session or a clip',
+    { status: 'ambiguous', pick: ['Video Consultation', 'video for tiktok'] }, 'Bokning', 'ambiguous_service'],
+  ['an exactly named service wins over a different selection', 'For video for tiktok, please', 'video for tiktok',
+    { status: 'selected', pick: ['Video Consultation'] }, 'video for tiktok', 'availability'],
+] as const) {
+  test(`answer to "which service?": ${name}`, async t => {
+    const h = await harness(t, 'telegram', 'en');
+    await h.say(SERVICE_ANSWER.en[0](weekday('en')), { intent: 'availability' });
+    const r = await h.say(text, { intent: 'booking_continuation', mention, selection: { status: selection.status, pick: [...selection.pick] } });
+    assert.equal(r.pending?.service, service, r.reply);
+    assert.equal(r.presentation?.kind, kind, r.reply);
+    assert.equal(h.state.mutations, 0);
+  });
+}
+
 // The live pilot defect: "Tuesday next week", asked midweek, was searched one week late. Every weekday, so the run day does not matter.
 const NEXT_WEEK_DAY: Record<string, (d: string) => string> = { en: d => `${d} next week`, sv: d => `${d} nästa vecka`, de: d => `${d} nächste Woche`,
   es: d => `${d} de la próxima semana`, fa: d => `${d}ٔ هفتهٔ آینده`, ar: d => `${d} الأسبوع القادم` };

@@ -24,6 +24,8 @@ export type RouteDecision = Readonly<{
   /** Booking and mixed lanes: Sol's structured booking intent for the booking text (service words verbatim or null). */
   booking?: Readonly<{ intent: RoutingIntent; serviceMention: string | null; affirmative: boolean;
     serviceSelection?: import('../../service-selection').ServiceSelectionProposal }>;
+  /** Continuation decisions only: the listed service this turn names, for a booking that is waiting for one. Never intent or consent. */
+  serviceAnswer?: Readonly<{ serviceMention: string; serviceSelection: import('../../service-selection').ServiceSelectionProposal }>;
   /** Confirmation decisions only: the customer accepts what is pending and asks for nothing else. It may keep the pending slot; it never
    * confirms or books anything (the booking state machine still decides that from the customer's own words). */
   affirmsPending?: true;
@@ -107,7 +109,9 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   }
   if (u.primaryIntent === 'booking_continuation') {
     if (!active || !u.continuesActiveBooking) return decision('clarify', 'deny', true, [], 'continuation_without_active_booking');
-    return decision('booking', 'deny', true, ['booking'], 'booking_continuation');
+    const continued = decision('booking', 'deny', true, ['booking'], 'booking_continuation'), named = u.bookingRequest;
+    return named?.serviceMention && named.serviceSelection ? Object.freeze({ ...continued,
+      serviceAnswer: Object.freeze({ serviceMention: named.serviceMention, serviceSelection: named.serviceSelection }) }) : continued;
   }
   if (BOOKING_INTENTS.has(u.primaryIntent)) {
     // A booking-labelled question that requests nothing is a policy question mislabelled: contradictory.
