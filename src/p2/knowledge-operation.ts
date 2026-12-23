@@ -22,6 +22,12 @@ export function knowledgeExecutionDeadline(task:Pick<KnowledgeTask,'acceptedAt'|
   // not a production latency percentile or a guarantee of successful delivery.
   return task.expiresAt-Math.min(15000,Math.max(1500,Math.floor((task.expiresAt-task.acceptedAt)*0.375)));
 }
+/** The provider could not be asked. This is not a denial: it grants no send
+ * authority, and it says nothing against an already verified answer. Carries no
+ * URL, token or provider text. */
+export class KnowledgeProviderUnavailable extends Error {
+  constructor(readonly reason: 'network' | 'timeout' | 'rate_limit' | 'provider_status') { super('knowledge_provider_unavailable'); }
+}
 export async function knowledgeOperation<T>(work:(signal:AbortSignal)=>PromiseLike<T>,options:{
   signal?:AbortSignal;deadlineAt?:number;timeoutMs?:number;independent?:boolean;factualResult?:boolean;
 }={}):Promise<T> {

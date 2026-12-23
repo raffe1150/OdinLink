@@ -102,7 +102,7 @@ for(const [status,body] of [[400,{error:{code:190}}],[401,{}],[403,{}],[429,{}],
   whatsappAppConfig(t,'26871846599183572');const f=fixture();const reasons:any[]=[];let calls=0;
   const fetcher:typeof fetch=async()=>{calls++;return new Response(typeof body==='string'?body:JSON.stringify(body),{status});};
   assert.equal(await nativeProviderEligible(f.bindings,f.task,fetcher,new AbortController().signal,undefined,r=>reasons.push(r)),false);
-  assert.deepEqual(reasons,['WHATSAPP_TOKEN_APP']);assert.equal(calls,1);
+  assert.deepEqual(reasons,['WHATSAPP_TOKEN_APP']);assert.equal(calls,status===500?2:1,'only a server error is asked once more');
 });
 for(const channel of ['instagram','messenger','telegram'])test(`${channel} does not require or consume WhatsApp-specific app configuration`,async t=>{
   whatsappAppConfig(t,undefined,'1803759420803693');const f=fixture(channel);
@@ -368,5 +368,5 @@ test('Messenger introspection timeout, malformed JSON and transport errors fail 
   for (const fetcher of [brokenJson,brokenNetwork,graphRejection]) {
     assert.equal(await nativeProviderEligible(f.bindings,f.task,fetcher),false);
   }
-  assert.equal(calls,4);
+  assert.equal(calls,5,'only the interrupted connection is asked once more');
 });

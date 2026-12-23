@@ -1,6 +1,6 @@
 import { CORRECTNESS_FIRST, correctnessOwners } from './correctness-first';
 import { configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
-import { knowledgeCycleTimeoutMs, knowledgeDatabaseRead, knowledgeOperation, knowledgeOperationSignal } from './knowledge-operation';
+import { knowledgeCycleTimeoutMs, knowledgeDatabaseRead, knowledgeOperation, knowledgeOperationSignal, KnowledgeProviderUnavailable } from './knowledge-operation';
 import { durableTiming, emitDurableTiming, timeDurableWork } from './durable-knowledge-trace';
 import { preflightRejected } from './knowledge-preflight-diagnostic';
 import { ACCEPTED_TURN_WAITING_MS, SmartWaitingCoordinator, smartWaitingControls, type WaitingControls, type WaitingSchedule, type WaitingHandle } from './smart-waiting';
@@ -123,7 +123,7 @@ export class NativeKnowledgeRuntime {
     };
     const provider={canonicalConversationKey:async(task:KnowledgeTask)=>this.bindings.canonicalKey(task.scope),
       eligible:async(task:KnowledgeTask)=>await ownerCurrent(task) && nativeProviderEligible(this.bindings,task,fetcher,knowledgeOperationSignal(),
-        undefined,undefined,{allowLimitedWhatsAppReply:true})};
+        undefined,undefined,{allowLimitedWhatsAppReply:true,reportUnavailable:true})};
     const authority=options.sources?createKnowledgeAuthority(db,options.sources,provider):createDatabaseKnowledgeAuthority(db,provider);
     this.repository=new SupabaseOrderedKnowledgeRepository(db,s=>this.bindings.canonicalKey(s),authority,true);
     const waitingAllowed=()=>options.controls().processing&&options.controls().delivery&&!this.stopped;
@@ -182,9 +182,13 @@ export class NativeKnowledgeRuntime {
         // Nothing has been dispatched yet: a denial or an authority exception is definitively unsent.
         try {
           if (!await authority(task,'send')) return {...noSend,retryable};
-        } catch {
-          this.event({stage:'native_authority_unavailable',turnId:task.turnId,channel:task.scope.channel});
-          return {...noSend,retryable};
+        } catch (error) {
+          const unavailable = error instanceof KnowledgeProviderUnavailable;
+          this.event({stage:'native_authority_unavailable',turnId:task.turnId,channel:task.scope.channel,
+            reason:unavailable ? `provider_${error.reason}` : (error as Error)?.message === 'knowledge_operation_stopped' ? 'operation_timeout' : 'storage'});
+          // An unanswered provider check says nothing against the stored text, so
+          // even a source-free final keeps its bounded retries.
+          return {...noSend,retryable:retryable || unavailable};
         }
         // Meta customer-service window: the signed inbound event time, read once and re-applied at the final boundary below.
         const metaEventAt = scope.channel !== 'telegram' ? await this.bindings.eventTime(task) : null;

@@ -18,8 +18,9 @@ import type { ResolvedChannelConnection } from '../channels/connections/contract
 incidentFlags();
 const { priority1hUnifiedEngineTestBoundary: boundary } = await import('../../server');
 
-type Native = 'whatsapp' | 'messenger' | 'telegram';
-const ACCOUNT = { whatsapp: '10001', messenger: '40001', telegram: '123456' } as const;
+type Native = 'whatsapp' | 'messenger' | 'telegram' | 'instagram';
+const CHANNELS = ['telegram', 'whatsapp', 'messenger', 'instagram'] as const;
+const ACCOUNT = { whatsapp: '10001', messenger: '40001', telegram: '123456', instagram: '30001' } as const;
 const WABA = '20001', APP = '999';
 const DB_MS = 130, GRAPH_MS = 420, POST_MS = 600;
 const ENV_KEYS = ['META_APP_ID', 'META_APP_SECRET', 'META_WHATSAPP_APP_ID', 'CHANNEL_CREDENTIAL_ENCRYPTION_KEY'];
@@ -56,16 +57,20 @@ after(() => {
 type Post = { channel: string; token: string; recipient: string; text: string };
 function harness() {
   const controls: NativeAsyncControls = { admission: true, processing: true, delivery: true, executionMs: 60000, publicationV2: true };
-  const connections = new Map<Native, ResolvedChannelConnection>((['whatsapp', 'messenger', 'telegram'] as const).map(channel => [channel, {
+  const connections = new Map<Native, ResolvedChannelConnection>(CHANNELS.map(channel => [channel, {
     id: 'conn-' + channel, businessId: 3, provider: channel, providerAccountId: ACCOUNT[channel],
     providerConnectionId: channel === 'whatsapp' ? WABA : null, tokenExpiresAt: null, status: 'connected', reconnectRequired: false,
-    grantedScopes: channel === 'whatsapp' ? ['whatsapp_business_messaging', 'whatsapp_business_management'] : channel === 'messenger' ? ['pages_messaging'] : [],
+    grantedScopes: channel === 'whatsapp' ? ['whatsapp_business_messaging', 'whatsapp_business_management'] : channel === 'messenger' ? ['pages_messaging'] :
+      channel === 'instagram' ? ['instagram_business_manage_messages'] : [],
     connectedAt: null, lastVerifiedAt: null, displayName: null, source: 'self_service', credential: { accessToken: 'tok-1' }, metadata: {},
   } satisfies ResolvedChannelConnection]));
   const source: KnowledgeSource = { id: 'offline-parking', businessId: 3, type: 'text', title: 'Parking', status: 'ready',
     content: 'Parking is in the courtyard.', createdAt: 'offline', updatedAt: 'offline', metadata: {} };
   const posts: Post[] = [];
-  let passes = 0, ambiguousPost = false;
+  let passes = 0, ambiguousPost = false, executions = 0;
+  // Provider reads that still fail, and how; sends are never affected by it.
+  let outage: { left: number; kind: 'network' | 'status' } | null = null;
+  let duringExecution: (() => void) | null = null;
   // Hooks run right after the delivery lease is granted: after the claim's authorization, before the send's own.
   let afterClaim: (() => void | Promise<void>) | null = null;
   const db = {
@@ -90,14 +95,15 @@ function harness() {
   const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
-    assert.ok(['graph.facebook.com', 'api.telegram.org'].includes(url.hostname), 'no request leaves the offline providers');
+    assert.ok(['graph.facebook.com', 'graph.instagram.com', 'api.telegram.org'].includes(url.hostname), 'no request leaves the offline providers');
     const path = url.pathname.replace('/v25.0', '');
     const auth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? '');
     if (init?.method === 'POST') {
       cost(POST_MS);
       const body = JSON.parse(String(init.body));
       const recipient = String(body.chat_id ?? body.to ?? body.recipient?.id);
-      const channel = url.hostname === 'api.telegram.org' ? 'telegram' : path === `/${ACCOUNT.whatsapp}/messages` ? 'whatsapp' : 'messenger';
+      const channel = url.hostname === 'api.telegram.org' ? 'telegram' : path === `/${ACCOUNT.whatsapp}/messages` ? 'whatsapp' :
+        url.hostname === 'graph.instagram.com' ? 'instagram' : 'messenger';
       const token = url.hostname === 'api.telegram.org' ? url.pathname.split('/')[1].slice(3) : auth.replace('Bearer ', '');
       posts.push({ channel, token, recipient, text: String(body.text?.body ?? body.text ?? body.message?.text) });
       if (ambiguousPost) throw new TypeError('synthetic connection reset after the request was written');
@@ -106,6 +112,11 @@ function harness() {
         : json({ recipient_id: recipient, message_id: 'mid.synthetic' + posts.length });
     }
     cost(GRAPH_MS);
+    if (outage && outage.left > 0) {
+      outage.left--;
+      if (outage.kind === 'network') throw new TypeError('fetch failed');
+      return new Response('{}', { status: 503 });
+    }
     if (url.hostname === 'api.telegram.org') {
       const token = url.pathname.split('/')[1].slice(3);
       if (token !== connections.get('telegram')!.credential.accessToken) return json({ ok: false });
@@ -124,6 +135,11 @@ function harness() {
     if (path === `/${WABA}/assigned_users`) return json({ data: [{ id: '4567', tasks: ['MANAGE'] }] });
     if (path === `/${WABA}/phone_numbers`) return json({ data: [{ id: ACCOUNT.whatsapp }] });
     if (path === `/${ACCOUNT.whatsapp}`) { passes++; return json({ id: ACCOUNT.whatsapp, health_status: { can_send_message: 'AVAILABLE' } }); }
+    if (path === '/me') return json({ user_id: ACCOUNT.instagram });
+    if (path === `/${ACCOUNT.instagram}/conversations`) {
+      passes++;
+      return json({ data: [{ participants: { data: [{ id: ACCOUNT.instagram }, { id: user }] } }] });
+    }
     if (path === `/${ACCOUNT.messenger}/conversations`) {
       passes++;
       return json({ data: [{ id: 'thread-1', can_reply: true, participants: { data: [{ id: ACCOUNT.messenger }, { id: user }] } }] });
@@ -136,7 +152,7 @@ function harness() {
     db: db as any, secret: 'synthetic-delivery-deadline-binding-secret-0123456789', controls: () => controls,
     connections: resolver, fetcher, waiting: () => ({ enabled: false }) as any,
     sources: { list: async () => { cost(DB_MS); return [structuredClone(source)]; } },
-    execute: async () => sourcedResult() as any,
+    execute: async () => { executions++; duringExecution?.(); duringExecution = null; return sourcedResult() as any; },
   });
   // The pre-correction runner composition: no claim-authority identity and no dispatch-authorization declaration, so the
   // runner repeats the full authorization before the claim and again before send (byte-identical legacy code paths).
@@ -149,14 +165,17 @@ function harness() {
     transport: { ...runtime.transport, authorizesDispatch: undefined } as GuardedKnowledgeTransport,
   };
   let serial = 0;
-  const queue = async (channel: Native, recipient = customer(channel)) => {
+  const admit = async (channel: Native, recipient = customer(channel)) => {
     const eventId = `evt-${channel}-${++serial}-${realNow()}`;
     const intake = await runtime.beginIntake({ businessId: 3, channel, account: ACCOUNT[channel], recipient, eventId,
       order: { atMs: nextAt(), sequence: channel === 'telegram' ? serial : null } }, 'Where can I park?');
     assert.ok(intake?.run, 'durable intake admitted');
     const attached = await runtime.attach(intake.admission, { question: 'Where can I park?', language: 'en', history: [] });
     await runtime.finishIntake(intake.admission, 'reconcile');
-    const task = attached!.acceptance!.task!;
+    return { task: attached!.acceptance!.task!, recipient };
+  };
+  const queue = async (channel: Native, to = customer(channel)) => {
+    const { task, recipient } = await admit(channel, to);
     const delivery = await runtime.runner.run(task.scope, task.id);
     assert.ok(delivery, 'finalized with a delivery');
     const finalized = await runtime.repository.get(task.scope, task.id);
@@ -172,7 +191,7 @@ function harness() {
       const out = await deliverKnowledge(parts.repository, parts.transport, queued.task.scope, queued.task.id, queued.delivery.id, 'sender');
       return { out, passes, elapsedMs: Date.now() - started, ops: { ...ops } };
     } catch (error) {
-      assert.match(String((error as Error)?.message), /knowledge_operation_stopped|synthetic connection reset/);
+      assert.match(String((error as Error)?.message), /knowledge_operation_stopped|knowledge_provider_unavailable|synthetic connection reset/);
       return { out: null, passes, elapsedMs: Date.now() - started, ops: { ...ops }, error };
     } finally { latent = false; offset = 0; } // the database clock is real: virtual latency ends with the attempt
   };
@@ -180,7 +199,11 @@ function harness() {
     FROM public.odin_outbox WHERE id='${deliveryId}') o;`) || 'null');
   // The database clock is real, so a retry backoff is elapsed explicitly instead of waited for.
   const backoffElapsed = (deliveryId: string) => pg.sql(`UPDATE public.odin_outbox SET available_at=clock_timestamp() WHERE id='${deliveryId}';`);
-  return { runtime, connections, source, posts, queue, deliver, outbox, backoffElapsed,
+  const taskBackoffElapsed = (taskId: string) =>
+    pg.sql(`UPDATE public.odin_tasks SET knowledge_available_at=clock_timestamp() WHERE id='${taskId}';`);
+  return { runtime, connections, source, posts, admit, queue, deliver, taskBackoffElapsed, executions: () => executions,
+    setOutage: (left: number, kind: 'network' | 'status' = 'network') => { outage = { left, kind }; },
+    onExecute: (hook: () => void) => { duringExecution = hook; }, outbox, backoffElapsed,
     onClaim: (hook: () => void | Promise<void>) => { afterClaim = hook; },
     setAmbiguousPost: (value: boolean) => { ambiguousPost = value; } };
 }
@@ -208,10 +231,10 @@ test('Test 13 reproduction: the legacy composition exhausts the 15 s delivery bu
   t.diagnostic(`legacy ${legacy.passes} passes ${legacy.elapsedMs} ms ${JSON.stringify(legacy.ops)}; corrected ${corrected.passes} passes ${corrected.elapsedMs} ms ${JSON.stringify(corrected.ops)}`);
 });
 
-test('Messenger and Telegram use the same shared contract: two authorizations and exactly one POST', async t => {
+test('Messenger, Telegram and Instagram use the same shared contract: two authorizations and exactly one POST', async t => {
   const h = harness();
   t.after(() => h.runtime.stop());
-  for (const channel of ['messenger', 'telegram'] as const) {
+  for (const channel of ['messenger', 'telegram', 'instagram'] as const) {
     h.posts.length = 0;
     const legacy = await h.deliver(await h.queue(channel), 'legacy');
     const queued = await h.queue(channel);
@@ -286,3 +309,58 @@ test('an ambiguous provider outcome is quarantined and never re-sent', async t =
   for (let attempt = 0; attempt < 3; attempt++) await h.deliver(queued);
   assert.equal(h.posts.length, 1, 'no duplicate after an ambiguous outcome');
 });
+
+// Live Telegram incident: a verified answer was never delivered because one unanswered provider check was read as a refusal.
+const ANSWER = 'Parking is in the courtyard.';
+for (const channel of CHANNELS) {
+  test(`${channel}: one interrupted provider check costs neither the answer nor the attempt`, async t => {
+    const h = harness();
+    t.after(() => h.runtime.stop());
+    for (const kind of ['network', 'status'] as const) {
+      h.posts.length = 0;
+      const queued = await h.queue(channel);
+      h.setOutage(1, kind);
+      h.onClaim(() => h.setOutage(1, kind));
+      const result = await h.deliver(queued);
+      assert.equal(result.out?.outcome.kind, 'API_ACCEPTED', kind);
+      assert.deepEqual(h.posts.map(post => [post.channel, post.text]), [[channel, ANSWER]], kind);
+    }
+  });
+
+  test(`${channel}: a provider outage while finalizing keeps the verified answer and never recomputes it`, async t => {
+    const h = harness();
+    t.after(() => h.runtime.stop());
+    const { task } = await h.admit(channel);
+    h.onExecute(() => h.setOutage(Infinity));
+    await assert.rejects(h.runtime.runner.run(task.scope, task.id), /knowledge_provider_unavailable/);
+    const held = await h.runtime.repository.get(task.scope, task.id);
+    assert.deepEqual([held?.state, held?.result?.text], ['VERIFIED', ANSWER]);
+    h.setOutage(0);
+    h.taskBackoffElapsed(task.id);
+    const delivery = await h.runtime.runner.run(task.scope, task.id);
+    assert.equal(delivery?.text, ANSWER);
+    assert.equal(h.executions(), 1);
+    const result = await h.deliver({ task, delivery: delivery!, recipient: '' });
+    assert.equal(result.out?.outcome.kind, 'API_ACCEPTED');
+    assert.deepEqual(h.posts.map(post => post.text), [ANSWER]);
+  });
+
+  test(`${channel}: a provider outage before the claim or at the final check delays the same answer and sends it once`, async t => {
+    const h = harness();
+    t.after(() => h.runtime.stop());
+    const queued = await h.queue(channel);
+    h.setOutage(Infinity);
+    assert.match(String((await h.deliver(queued)).error), /knowledge_provider_unavailable/);
+    h.setOutage(0);
+    h.backoffElapsed(queued.delivery.id);
+    h.onClaim(() => h.setOutage(Infinity));
+    const refused = await h.deliver(queued);
+    assert.deepEqual([refused.out?.outcome.kind, (refused.out?.outcome as any)?.retryable, refused.out?.settled], ['DEFINITIVELY_UNSENT', true, true]);
+    assert.equal(h.posts.length, 0, 'an unanswered permission check never sends');
+    h.setOutage(0);
+    h.backoffElapsed(queued.delivery.id);
+    assert.equal((await h.deliver(queued)).out?.outcome.kind, 'API_ACCEPTED');
+    assert.equal((await h.deliver(queued)).out, null);
+    assert.deepEqual(h.posts.map(post => post.text), [ANSWER]);
+  });
+}

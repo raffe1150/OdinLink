@@ -60,16 +60,30 @@ const configuredLabels: Record<Language, readonly [price: string, duration: stri
   ar: ['السعر', 'المدة', 'دقيقة'],
 };
 
+/** The value, unit and official service name stay host-written; only the sentence around them is prose.
+ * Arabic and Persian phrasing stays neutral to the grammatical gender of the service name. */
+const configuredSentences: Record<Language, Readonly<Record<'price' | 'duration', (name: string, amount: string) => string>>> = {
+  en: { price: (name, amount) => `${name} costs ${amount}.`, duration: (name, amount) => `${name} takes ${amount}.` },
+  sv: { price: (name, amount) => `${name} kostar ${amount}.`, duration: (name, amount) => `${name} tar ${amount}.` },
+  de: { price: (name, amount) => `${name} kostet ${amount}.`, duration: (name, amount) => `${name} dauert ${amount}.` },
+  es: { price: (name, amount) => `${name} cuesta ${amount}.`, duration: (name, amount) => `${name} dura ${amount}.` },
+  fa: { price: (name, amount) => `هزینهٔ ${name} ${amount} است.`, duration: (name, amount) => `${name} ${amount} طول می‌کشد.` },
+  ar: { price: (name, amount) => `سعر ${name} هو ${amount}.`, duration: (name, amount) => `مدة ${name} هي ${amount}.` },
+};
+const configuredMinutes: Record<Language, Partial<Record<Intl.LDMLPluralRule, string>> & Readonly<{ other: string }>> = {
+  en: { one: 'minute', other: 'minutes' }, sv: { one: 'minut', other: 'minuter' }, de: { one: 'Minute', other: 'Minuten' },
+  es: { one: 'minuto', other: 'minutos' }, fa: { other: 'دقیقه' }, ar: { few: 'دقائق', other: 'دقيقة' },
+};
+
 export function configuredFactText(row: ConfiguredRow, language: Language): string {
-  const [price, duration, minutes] = configuredLabels[language];
   const locale = language === 'ar' ? 'ar-u-nu-arab' : language;
   const value = new Intl.NumberFormat(locale, { useGrouping: false, maximumSignificantDigits: 21 }).format(row.value);
-  const label = row.attribute === 'price' ? price : duration;
-  const unit = row.attribute === 'price' ? row.unit : minutes;
   const rtl = language === 'ar' || language === 'fa';
   const name = rtl ? `\u2068${row.serviceName}\u2069` : row.serviceName;
-  const amount = rtl && row.attribute === 'price' ? `\u2066${value} ${unit}\u2069` : `${value} ${unit}`;
-  return `${name} — ${label}: ${amount}.`;
+  if (row.attribute === 'price')
+    return configuredSentences[language].price(name, rtl ? `\u2066${value} ${row.unit}\u2069` : `${value} ${row.unit}`);
+  const minutes = configuredMinutes[language];
+  return configuredSentences[language].duration(name, `${value} ${minutes[new Intl.PluralRules(language).select(row.value)] ?? minutes.other}`);
 }
 
 const calculationLabels: Record<Language, readonly [total: string, difference: string, remaining: string, over: string]> = {

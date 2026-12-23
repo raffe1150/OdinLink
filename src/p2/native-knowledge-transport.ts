@@ -1,4 +1,4 @@
-import { knowledgeOperation, knowledgeOperationDeadline, KNOWLEDGE_OPERATION_LIMITS } from './knowledge-operation';
+import { knowledgeOperation, knowledgeOperationDeadline, KNOWLEDGE_OPERATION_LIMITS, KnowledgeProviderUnavailable } from './knowledge-operation';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
 import { telegramPreflightFailed, type ProviderRejection, type TelegramPreflightMethod, type TelegramPreflightRead } from './knowledge-preflight-diagnostic';
 import type { ResolvedChannelConnection } from '../channels/connections/contracts';
@@ -9,15 +9,42 @@ const VERSION='v25.0'; // Match existing native send helpers, not a provider-ver
 const messageId=(v:unknown):v is string=>typeof v==='string' && /^[A-Za-z0-9:_.=+/-]{1,256}$/u.test(v);
 const unsent=(retryable=false,retryAfterMs?:number):DeliveryOutcome=>({kind:'DEFINITIVELY_UNSENT',retryable,...(retryAfterMs!==undefined?{retryAfterMs}:{})});
 const ambiguous=():DeliveryOutcome=>({kind:'AMBIGUOUS'});
-async function jsonRead(fetcher:typeof fetch,url:URL,token:string,signal:AbortSignal,read?:TelegramPreflightRead):Promise<any|null>{
+const FIRST_READ_MS = 2000;
+/** Read-only provider checks only, never a send. One interrupted connection, stalled
+ * response or server error is asked once more inside the caller's unchanged
+ * deadline. A rate limit is left to the durable backoff, and an actual provider
+ * answer is never retried. */
+async function providerRead(reportUnavailable:boolean,fetcher:typeof fetch,url:URL,token:string,signal:AbortSignal,read?:TelegramPreflightRead):Promise<any|null>{
+  const first = new AbortController();
+  const timer = setTimeout(() => first.abort(), FIRST_READ_MS);
+  try { return await readOnce(fetcher, url, token, AbortSignal.any([signal, first.signal]), read); }
+  catch (error) {
+    if (signal.aborted) throw error;
+    if (error instanceof KnowledgeProviderUnavailable && error.reason === 'rate_limit') {
+      if (reportUnavailable) throw error;
+      return null;
+    }
+  }
+  finally { clearTimeout(timer); }
+  if (read) { delete read.httpStatus; delete read.failure; delete read.bodyError; }
+  try { return await readOnce(fetcher, url, token, signal, read); }
+  catch (error) {
+    if (!reportUnavailable && error instanceof KnowledgeProviderUnavailable) return null;
+    throw error;
+  }
+}
+async function readOnce(fetcher:typeof fetch,url:URL,token:string,signal:AbortSignal,read?:TelegramPreflightRead):Promise<any|null>{
   if(signal.aborted)throw new Error('knowledge_operation_stopped');
   const response=await fetcher(url,{method:'GET',redirect:'error',headers:{Authorization:`Bearer ${token}`},signal});
   if (read) read.httpStatus = response.status;
   if (!response.ok) {
     if (read) read.failure = 'provider_rejection';
+    if (response.status === 429) throw new KnowledgeProviderUnavailable('rate_limit');
+    if (response.status >= 500) throw new KnowledgeProviderUnavailable('provider_status');
     return null;
   }
   const data = await response.json().catch(error => {
+    if (signal.aborted) throw error;
     if (read) read.bodyError = error;
     return null;
   });
@@ -74,14 +101,21 @@ export function messengerReplyWindowOpen(eventAt: number | null): boolean {
   return eventAt !== null && eventAt <= now && now - eventAt < 86_400_000;
 }
 
+/** fetch reports transport failures as a TypeError and an interrupted read as AbortError/TimeoutError. */
+const networkFailure = (error: unknown) => error instanceof TypeError && error.message === 'fetch failed' ||
+  ['AbortError', 'TimeoutError'].includes((error as Error)?.name);
+
 const telegramId = (id: unknown) => typeof id === 'string' || typeof id === 'number';
 /** Fresh, read-only provider capability checks. No AI call or send. Unknown
  * response shapes/unsupported account products fail closed. No permission cache.
  */
 export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,task:KnowledgeTask,fetcher:typeof fetch=fetch,
   signal:AbortSignal=AbortSignal.timeout(5000), expected?:ResolvedChannelConnection, rejected?:(reason:ProviderRejection)=>unknown,
-  options: { diagnoseTelegram?: boolean; allowLimitedWhatsAppReply?: boolean } = {}):Promise<boolean>{
+  options: { diagnoseTelegram?: boolean; allowLimitedWhatsAppReply?: boolean;
+    /** Delivery authority must tell "could not ask" from "not allowed". Other callers keep the plain refusal. */
+    reportUnavailable?: boolean } = {}):Promise<boolean>{
   const callerSignal=signal;
+  const jsonRead=(...args:[typeof fetch,URL,string,AbortSignal,TelegramPreflightRead?])=>providerRead(options.reportUnavailable===true,...args);
   const startedAt = Date.now();
   let deadlineAt = startedAt + KNOWLEDGE_OPERATION_LIMITS.eligibilityMs;
   let telegramRead: TelegramPreflightRead | undefined;
@@ -177,6 +211,11 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
   }
   if (b.channel === 'messenger') {
     const permission = 'pages_messaging';
+    // The original error can carry the token-bearing URL; only its kind leaves here.
+    const unreadable = () => {
+      if (options.reportUnavailable && !signal.aborted) throw new KnowledgeProviderUnavailable('network');
+      return null;
+    };
     if (!c.grantedScopes.includes(permission)) return reject('META_SAVED_SCOPE');
     const appId = (process.env.META_APP_ID || '').trim();
     const appSecret = (process.env.META_APP_SECRET || '').trim();
@@ -184,7 +223,7 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
 
     // Inspect the Page token with the issuing app's credentials. Never report
     // fetch errors here, since they can include the token-bearing request URL.
-    const debug = await jsonRead(fetcher, url('debug_token', { input_token: token }), `${appId}|${appSecret}`, signal).catch(() => null);
+    const debug = await jsonRead(fetcher, url('debug_token', { input_token: token }), `${appId}|${appSecret}`, signal).catch(unreadable);
     const page = debug?.data;
     const unexpired = () => [page?.expires_at, page?.data_access_expires_at].every(
       expiry => Number.isSafeInteger(expiry) && expiry >= 0 && (expiry === 0 || expiry > Date.now() / 1000));
@@ -204,7 +243,7 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
 
     const conversations = await jsonRead(fetcher, url(`${b.account}/conversations`, {
       platform: 'messenger', user_id: b.recipient, fields: 'id,participants,can_reply', limit: '20',
-    }), token, signal).catch(() => null);
+    }), token, signal).catch(unreadable);
     if (!Array.isArray(conversations?.data) || conversations.paging?.next || b.account === b.recipient ||
         conversations.data.length !== 1) return reject('META_CONVERSATION_OR_WINDOW');
     const thread = conversations.data[0];
@@ -239,7 +278,11 @@ export async function nativeProviderEligible(bindings:NativeKnowledgeBindings,ta
     const stopped = callerSignal.aborted || (error as Error)?.message === 'knowledge_operation_stopped';
     if (telegramRead) telegramPreflightFailed(task.turnId, telegramRead, startedAt, deadlineAt,
       stopped ? (Date.now() >= deadlineAt ? 'timeout' : 'cancelled') : 'unexpected_exception', error);
-    if (stopped) return false;
+    if (stopped) {
+      if (options.reportUnavailable && !callerSignal.aborted) throw new KnowledgeProviderUnavailable('timeout');
+      return false;
+    }
+    if (options.reportUnavailable && networkFailure(error)) throw new KnowledgeProviderUnavailable('network');
     throw error;
   }
 }

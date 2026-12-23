@@ -1,5 +1,5 @@
 import { configuredResultBound, configuredResultBytes, configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
-import { knowledgeDatabaseRead } from './knowledge-operation';
+import { knowledgeDatabaseRead, KnowledgeProviderUnavailable } from './knowledge-operation';
 import {
   finalizationRefusals, boundedInteger, captureInput, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, requireProviderId, snapshot, validateScope,
   type Acceptance, type Checkpoint, type FinalizationRefusal, type KnowledgeFinalizationOutcome, type DeliveryOutcome, type DeliveryToken, type KnowledgeAuthority,
@@ -118,9 +118,21 @@ export class SupabaseKnowledgeLifecycleRepository implements KnowledgeLifecycleR
       const result = safeUnavailableKnowledge(task.input.language);
       candidate = { ...task, result, resultDigest: resultDigest(result) };
     }
+    const approved = async () => {
+      try { return await this.authority(candidate, phase); }
+      catch (error) {
+        if (error instanceof KnowledgeProviderUnavailable) throw error;
+        // One storage interruption is no evidence against a verified answer:
+        // evaluate the complete authority afresh once before refusing it.
+        return this.authority(candidate, phase);
+      }
+    };
     try {
-      if (!await this.authority(candidate, phase)) return null;
+      if (!await approved()) return null;
     } catch (error) {
+      // Not a refusal. The caller releases its lease and the durable row is
+      // retried; the verified answer must not be replaced or terminated.
+      if (error instanceof KnowledgeProviderUnavailable) throw error;
       if (!task.publicationV2 || !candidate.result?.sources.length) throw error;
       return null;
     }

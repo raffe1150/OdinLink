@@ -1,6 +1,6 @@
 import { CORRECTNESS_FIRST, correctnessTask } from './correctness-first';
 import { configuredResultProtocol, type ConfiguredResult } from './configured-result-envelope';
-import { knowledgeOperation, knowledgeOperationSignal, knowledgeExecutionDeadline, KNOWLEDGE_OPERATION_LIMITS } from './knowledge-operation';
+import { knowledgeOperation, knowledgeOperationSignal, knowledgeExecutionDeadline, KNOWLEDGE_OPERATION_LIMITS, KnowledgeProviderUnavailable } from './knowledge-operation';
 import { runOptionalDiagnostic } from '../ai/business-information-timing';
 import { durableTiming, durableTraceFor, emitDurableExecutionSummary, emitDurableTiming, inDurableTrace, timeDurableWork } from './durable-knowledge-trace';
 import { boundedInteger, type KnowledgeFinalizationOutcome, captureVerified, safeUnavailableKnowledge, resultDigest, requireId, snapshot, type Checkpoint, type DeliveryOutcome, type DeliveryToken,
@@ -270,7 +270,8 @@ export interface GuardedKnowledgeTransport {
   /** Declares that send itself calls authorize(task, 'send') after re-reading
    * its target and before any provider request, and that a denial or an
    * authority exception returns DEFINITIVELY_UNSENT, retryable exactly when the
-   * result is a sourced publication-v2 result (one that may be withdrawn). A
+   * result is a sourced publication-v2 result (one that may be withdrawn) or the
+   * provider itself could not be asked. A
    * runner check just before send would repeat that full provider
    * authorization with the same outcome. */
   readonly authorizesDispatch?: true;
@@ -293,7 +294,7 @@ export async function deliverKnowledge(repository: KnowledgeLifecycleRepository,
   const canWithdraw = () => !!task?.publicationV2 && !!task.result?.sources.length && !!repository.withdrawFinal;
   const authorized = (candidate: KnowledgeTask) => step(async () => {
     try { return await transport.authorize(candidate, 'send'); }
-    catch (error) { if (canWithdraw()) return false; throw error; }
+    catch (error) { if (canWithdraw() && !(error instanceof KnowledgeProviderUnavailable)) return false; throw error; }
   });
   try {
     task=await step(()=>repository.get(scope,taskId));

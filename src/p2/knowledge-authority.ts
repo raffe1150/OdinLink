@@ -92,8 +92,15 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
     // The virtual catalog pin belongs only to Evidence First. Reference
     // snapshot pins and typed configured results keep their own contracts.
     if (catalogPin && (typed || snapshotPin || corpusPin || !/^[a-f0-9]{64}$/u.test(catalogPin.revision))) return false;
-    const live = typed || snapshotPin || corpusPin || cited.length
-      ? await knowledgeOperation(()=>sources.list(scope.businessId)) : [];
+    // Independent reads of current state, all after provider I/O and all before the
+    // final turn check below. Reading them together only shortens the wait.
+    const [live, catalogRead, generationCurrent, promptCurrent, policyCurrent] = await Promise.all([
+      typed || snapshotPin || corpusPin || cited.length ? knowledgeOperation(()=>sources.list(scope.businessId)) : [],
+      catalogPin ? knowledgeDatabaseRead(db.from('businesses').select('id,services').eq('id', scope.businessId).maybeSingle()) : null,
+      !generationPin || knowledgeGenerationCurrent(db, scope.businessId, generationPin.revision),
+      !promptPin || knowledgeBusinessPromptCurrent(db, scope.businessId, task.result.sources),
+      !policyPin || knowledgeCancellationCurrent(db, scope.businessId, task.result.sources),
+    ]);
     // Complete-snapshot results (Reference Knowledge verified absence / partial) carry the reserved pin SNAPSHOT_PIN_ID whose revision
     // is the digest of the exact source membership. Exact comparison, no timestamps: the tenant's live membership must be exactly the
     // pinned ready set (nothing added, removed, modified, newly ready, or still being extracted). Results without the pin: unchanged.
@@ -126,15 +133,12 @@ export function createKnowledgeAuthority(db: KnowledgeDatabase, sources: Pick<Kn
       if (matches.length !== 1 || knowledgeSourceRevision(matches[0]) !== source.revision) return false;
     }
     if (catalogPin) {
-      const { data, error } = await knowledgeDatabaseRead(db.from('businesses')
-        .select('id,services').eq('id', scope.businessId).maybeSingle());
+      const { data, error } = catalogRead!;
       if (error || !data || Number(data.id) !== scope.businessId) return false;
       const current = configuredServiceEvidence(scope.businessId, data.services);
       if (current?.sourceId !== catalogPin.id || current.version !== catalogPin.revision) return false;
     }
-    if (generationPin && !await knowledgeGenerationCurrent(db, scope.businessId, generationPin.revision)) return false;
-    if (promptPin && !await knowledgeBusinessPromptCurrent(db, scope.businessId, task.result.sources)) return false;
-    if (policyPin && !await knowledgeCancellationCurrent(db, scope.businessId, task.result.sources)) return false;
+    if (!generationCurrent || !promptCurrent || !policyCurrent) return false;
     // Source checks follow provider I/O; do not reuse a preflight source snapshot.
     // Recheck after async evidence/provider reads. SQL then atomically rechecks
     // current watermark, lease, expiry and digest-bound receipt freshness.
