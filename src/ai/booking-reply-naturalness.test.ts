@@ -165,3 +165,18 @@ test('no availability and contact requests are completed too; repetition still f
   const done = `${when('en')}. ${NEXT.en.book}`;
   assert.equal((await compose(`${when('en')}.`, slotFacts('en'), NEXT.en.book, [{ role: 'assistant', content: done }])).fallbackReason, 'repeated_reply');
 });
+
+test('the request names no lookup before one was made, and Persian gets its grammar from the request', () => {
+  const instructions = (facts: BookingReplyFacts) => (bookingReplyBody({ facts, recent: [], latestText: 'ok', repeated: false, previousReply: null }) as any).instructions as string;
+  for (const language of Object.keys(DAY)) {
+    assert.match(instructions({ kind: 'missing_service', language }), /name no day, date, time or number/u);
+    assert.equal(/Persian sentences/u.test(instructions(slotFacts(language))), language === 'fa');
+  }
+  assert.match(instructions(slotFacts('fa')), /رزرو کنم/u);
+  assert.doesNotMatch(instructions(slotFacts('fa')), /رزرو کردن/u);
+  assert.match(instructions(slotFacts('fa', { operation: 'reschedule' })), /منتقل کنم/u);
+  // The forms the request asks for are the forms the unchanged validator accepts.
+  assert.equal(check(`${when('fa')}. اجازه می‌دهید همین زمان را برایتان رزرو کنم؟`, slotFacts('fa')), 'valid');
+  assert.equal(check(`${S} برای ${DAY.fa} ساعت 15:30 و 16:00 آزاد است. کدام ساعت را می‌خواهید؟`,
+    { kind: 'availability', language: 'fa', operation: 'new_booking', service: S, slots: [SLOT, '2026-12-24 16:00'] }), 'valid');
+});

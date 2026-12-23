@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { incidentConfig, incidentFlags } from '../../../../tests/helpers/p0-incident-knowledge';
+import { incidentConfig, incidentFlags, incidentSession } from '../../../../tests/helpers/p0-incident-knowledge';
 import { FakeKnowledgeDatabase, FakeKnowledgeLifecycle } from '../../../../tests/helpers/fake-knowledge-lifecycle';
 import { configureDurablePublicationScope } from '../../../p2/durable-publication-scope';
 import type { KnowledgeInput, KnowledgeScope } from '../../../p2/knowledge-lifecycle';
@@ -13,6 +13,8 @@ import { KnowledgeRunner } from '../../../p2/knowledge-runner';
 import type { NativeKnowledgeAdmission } from '../../../p2/native-knowledge-runtime';
 import { NativeKnowledgeRuntime } from '../../../p2/native-knowledge-runtime';
 import { executeReferenceKnowledgeTask } from '../../../p2/reference-knowledge-executor';
+import { CURRENT_BOOKING_STATE_VERSION } from '../../booking-operation-state';
+import { isExplicitBusinessActionRequest } from '../../business-information';
 import { validateConfiguredSemantic } from '../../configured-service-semantics';
 import { configureCanonicalMessageSpend } from '../../knowledge-model-policy';
 import { createAccountedRoutingClassifier } from './money';
@@ -45,10 +47,12 @@ type Selection = { status: string; refs: string[] };
 let serial = 9700;
 
 async function run(t: import('node:test').TestContext, channel: 'telegram' | 'whatsapp' | 'instagram' | 'messenger', options: { selection: boolean;
-  proposal?: (refs: string[]) => Selection; mention?: string; followUp?: 'duration' | 'price'; ambiguousHistory?: boolean; shared?: boolean }) {
-  const question = options.followUp === 'duration' ? 'And how long does that service take?'
+  proposal?: (refs: string[]) => Selection; mention?: string; followUp?: 'duration' | 'price'; ambiguousHistory?: boolean; shared?: boolean;
+  /** A booking waits for confirmation and the customer withholds it while asking how long the session takes. */
+  withheld?: { language: string; question: string; earlier: string; mention: string; confirmation?: string; requestsMutation?: boolean } }) {
+  const question = options.withheld ? options.withheld.question : options.followUp === 'duration' ? 'And how long does that service take?'
     : options.followUp === 'price' ? 'And what does that service cost?' : SV;
-  const language = options.followUp ? 'en' : 'sv';
+  const language = options.withheld?.language ?? (options.followUp ? 'en' : 'sv');
   const mixed = channel === 'telegram' || channel === 'whatsapp';
   const scope = { businessId: config.id, channel, providerAccount: { telegram: '123456', whatsapp: '10001', instagram: '30001', messenger: '40001' }[channel], conversationId } as const;
   const env: Record<string, string | undefined> = {
@@ -114,7 +118,9 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
     },
     intakeStatus: async () => ({ state: 'ROUTING', owner: 'offline-owner' }),
     finishIntake: async () => ({ state: 'TERMINAL', reason: 'FOREGROUND_HANDLED' }),
-    history: async (_admission: unknown, history: KnowledgeInput['history']) => options.followUp ? [
+    history: async (_admission: unknown, history: KnowledgeInput['history']) => options.withheld ? [
+      { role: 'user', content: options.withheld.earlier }, { role: 'assistant', content: 'Video Consultation 14:15?' },
+    ] : options.followUp ? [
       { role: 'user', content: options.ambiguousHistory ? 'Video Consultation or video for Instagram?' : 'How much does Video Consultation cost, and can you confirm whether this specific service is available remotely?' },
       { role: 'assistant', content: 'I can’t verify the requested details right now.' },
     ] : history,
@@ -156,6 +162,10 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
               otherNeeds: false, premise: null, ...(mixed ? { requirements: [] } : {}), serviceSelection: { status: 'selected', refs: [refs[0]] } }
               : { serviceMention: options.mention ?? 'video för TikTok', attributes: ['price', 'duration'], otherNeeds: true, premise: null,
               requirements, ...(refs.length ? { serviceSelection: options.proposal ? options.proposal(refs) : { status: 'selected', refs: [refs[1]] } } : {}) } };
+          if (options.withheld) Object.assign(output, { primaryIntent: 'knowledge_interruption', secondaryIntents: ['confirmation'],
+            confirmation: options.withheld.confirmation ?? 'rejected', requestsMutation: options.withheld.requestsMutation ?? false,
+            resolvedQuestion: message, evidence: ['knowledge_interruption', 'confirmation'].map(intent => ({ quote: message, intent })),
+            informationRequest: { ...output.informationRequest, serviceMention: options.withheld.mention } });
           return { status: 200, json: { id: 'resp_test', status: 'completed', usage: { input_tokens: 300, output_tokens: 90 },
             output: [{ content: [{ type: 'output_text', text: JSON.stringify(output) }] }] } };
         },
@@ -165,6 +175,17 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
     incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }),
     knowledgeSearch: forbidden, semanticKnowledgeSearch: forbidden, aiGenerate: forbidden, geminiGenerate: forbidden,
   });
+  const session = incidentSession(boundary, channel, recipient);
+  if (options.withheld) {
+    const start = new Date(Date.now() + 6 * 86_400_000).toISOString(), end = new Date(Date.parse(start) + 3_600_000).toISOString();
+    boundary.seedPending(session, { businessConfig: config, businessId: String(config.id), platform: channel,
+      userId: channel === 'telegram' ? recipient : channel === 'whatsapp' ? session.replace(/\D/g, '') : session.slice(3),
+      bookingStateVersion: CURRENT_BOOKING_STATE_VERSION, operation: 'new_booking', status: 'awaiting_confirmation', service: 'Video Consultation',
+      serviceId: 'synthetic-consultation', serviceResolution: 'authoritative', language, selectedDate: start.slice(0, 10), dateTime: start, selectedSlotEnd: end, durationMinutes: 60,
+      offeredSlots: [], ownedOfferedSlots: [{ start, end, durationMinutes: 60, service: 'Video Consultation', businessId: String(config.id), platform: channel,
+        userId: recipient, generatedAt: Date.now(), searchStartDate: start.slice(0, 10), searchEndDate: start.slice(0, 10) }] });
+  }
+  const pendingBefore = boundary.pendingStateSnapshot(session) as any;
   if (channel === 'whatsapp') await boundary.whatsappInbound({ id: eventId, from: recipient, text: { body: question }, type: 'text',
     timestamp: String(Math.floor(Date.now() / 1000)) }, { phone_number_id: scope.providerAccount }, config);
   else if (channel === 'instagram' || channel === 'messenger') {
@@ -189,6 +210,8 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
           maximumRequestNanoUsd: 300_000_000, maximumTurnNanoUsd: 900_000_000,
           reserve: async () => { answerReservations++; return null; }, settle: forbidden, retainUnknown: forbidden }),
         transport: forbidden, remainingMs: () => 60000, configuredPolicyAuthority: () => true,
+        // The owner setting that answers a question whose service was named earlier in the conversation.
+        ...(options.withheld ? { groundedDraft: () => true } : {}),
         diagnostic: event => diagnostics.push(event),
         mixedAuthority: { requirePartition: true, generation: async () => 1, services: async () => services, excluded: () => false,
           configuredPolicy: () => false,
@@ -205,7 +228,7 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
     await runner.run(scope, task.id);
     return admitted;
   };
-  return { routing, diagnostics, bodies, sends, attached: () => attached, worker, answerReservations: () => answerReservations };
+  return { pendingBefore, pending: () => boundary.pendingStateSnapshot(session) as any, routing, diagnostics, bodies, sends, attached: () => attached, worker, answerReservations: () => answerReservations };
 }
 
 // The protected Instagram owner lane is deliberately closed at native intake.
@@ -302,3 +325,53 @@ for (const channel of ['telegram', 'whatsapp'] as const) {
       JSON.stringify({ sends: f.sends, diagnostics: f.diagnostics, lane: f.routing[0]?.lane }));
   });
 }
+
+// The live pilot defect: "don't book yet, first tell me how long this session takes" was answered with "What exactly do you mean?".
+const WITHHELD: Record<string, { question: string; earlier: string; mention: string }> = {
+  en: { question: "Don't book it yet, first tell me how long this session takes?", earlier: 'For a video advice session, preferably in the afternoon', mention: 'video advice session' },
+  sv: { question: 'Boka inte än, säg först hur lång tid mötet tar?', earlier: 'För videorådgivning, helst på eftermiddagen', mention: 'videorådgivning' },
+  de: { question: 'Bitte noch nicht buchen, wie lange dauert diese Sitzung?', earlier: 'Für Videoberatung, am liebsten nachmittags', mention: 'Videoberatung' },
+  es: { question: 'No lo reserves todavía, primero dime cuánto dura esta sesión.', earlier: 'Para asesoría por vídeo, preferiblemente por la tarde', mention: 'asesoría por vídeo' },
+  fa: { question: 'فعلاً رزرو نکن، اول بگو این جلسه چقدر طول می‌کشه؟', earlier: 'برای مشاوره ویدیویی می‌خوام، ترجیحاً بعدازظهر', mention: 'مشاوره ویدیویی' },
+  ar: { question: 'لا تحجز الآن، أخبرني أولاً كم تستغرق هذه الجلسة؟', earlier: 'من أجل استشارة بالفيديو، ويفضل بعد الظهر', mention: 'استشارة بالفيديو' },
+};
+for (const channel of ['telegram', 'whatsapp'] as const) {
+  for (const [language, words] of Object.entries(WITHHELD)) {
+    test(`${channel}/${language}: withheld consent with a question is answered from the service and keeps the booking waiting`, async t => {
+      const f = await run(t, channel, { selection: true, followUp: 'duration', withheld: { language, ...words } });
+      assert.equal(f.routing[0]?.lane, 'knowledge', f.routing[0]?.reason);
+      const task = f.attached()?.task;
+      assert.ok(task, JSON.stringify(f.diagnostics));
+      const semantic = task.input.semantic;
+      assert.equal(semantic?.serviceId, 'synthetic-consultation', JSON.stringify(f.diagnostics));
+      assert.deepEqual(semantic?.attributes, ['duration']);
+      const checked = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, { businessId: task.scope.businessId, channel,
+        account: task.scope.providerAccount, conversationId: task.scope.conversationId, eventId: task.eventId }, task.input, semantic!, services);
+      assert.ok(checked.ok);
+      // Validation reads the live catalog: the answer can only come from this service's configured duration.
+      const identity = { businessId: task.scope.businessId, channel, account: task.scope.providerAccount, conversationId: task.scope.conversationId, eventId: task.eventId };
+      const changed = validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, identity, task.input, semantic!, [{ ...services[0], durationMinutes: 45 }, ...services.slice(1)]);
+      assert.equal(changed.ok, false, 'a changed duration is never answered from this contract');
+      assert.equal(await f.worker(), true, 'the worker admits the configured question');
+      assert.equal(f.answerReservations(), 1, 'the answer is requested, then stopped before any paid call');
+      assert.deepEqual(f.sends.filter(Boolean), [], 'no clarification is sent');
+      assert.equal(f.pending()?.status, 'awaiting_confirmation');
+      assert.equal(f.pending()?.dateTime, f.pendingBefore.dateTime);
+    });
+  }
+  for (const [name, conflict] of Object.entries({ affirmed: { confirmation: 'affirmed' }, 'requested change': { requestsMutation: true } })) {
+    test(`${channel}: a question with ${name} is still clarified and books nothing`, async t => {
+      const f = await run(t, channel, { selection: true, followUp: 'duration', withheld: { language: 'en', ...WITHHELD.en, ...conflict } });
+      assert.equal(f.routing[0]?.lane, 'clarify');
+      assert.equal(f.attached()?.task, undefined);
+      assert.equal(f.pending()?.status, 'awaiting_confirmation');
+    });
+  }
+}
+
+test('wording that withholds a booking is never read as a request to book', () => {
+  for (const { question } of Object.values(WITHHELD)) assert.equal(isExplicitBusinessActionRequest(question), false, question);
+  for (const question of ['Bitte nicht buchen.', 'Bitte den Termin noch nicht buchen.', 'Bitte jetzt nicht stornieren.']) assert.equal(isExplicitBusinessActionRequest(question), false, question);
+  for (const question of ['Bitte buchen Sie das.', 'Bitte den Termin um 14 Uhr buchen.', 'Bitte noch nicht stornieren, sondern bitte verschieben.'])
+    assert.equal(isExplicitBusinessActionRequest(question), true, question);
+});

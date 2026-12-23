@@ -63,7 +63,6 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   const intents = new Set<RoutingIntent>([u.primaryIntent, ...u.secondaryIntents]);
   const hasInfo = [...intents].some(i => INFORMATION_INTENTS.has(i));
   const hasBooking = [...intents].some(i => BOOKING_INTENTS.has(i));
-  const hasMutation = [...intents].some(i => MUTATION_INTENTS.has(i));
 
   if (u.primaryIntent === 'clarification') {
     const clarify = decision('clarify', 'deny', true, [], 'model_clarification');
@@ -95,7 +94,11 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   }
   if (INFORMATION_INTENTS.has(u.primaryIntent)) {
     // An informational reading that also requests a mutation is contradictory.
-    if (u.requestsMutation || hasMutation || u.confirmation !== 'none') return decision('clarify', 'deny', true, [], 'information_with_action_conflict');
+    // Withholding consent ("don't book yet, how long is it?") requests nothing: the question is answered and the booking keeps waiting.
+    const withheld = u.confirmation === 'rejected';
+    const conflict = u.requestsMutation ? 'mutation_requested' : u.confirmation === 'affirmed' ? 'confirmation_affirmed'
+      : [...intents].some(i => MUTATION_INTENTS.has(i) && !(withheld && i === 'confirmation')) ? 'action_intent' : null;
+    if (conflict) return decision('clarify', 'deny', true, [], `information_with_action_conflict:${conflict}`);
     if (!u.asksInformation) return legacy('information_without_question');
     // The caller compares it with the exact question text and carries it only when it differs.
     return Object.freeze({ ...decision('knowledge', 'admit', true, ['knowledge'], active ? 'information_interruption_preserving_booking' : 'information'),
