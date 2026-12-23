@@ -166,6 +166,25 @@ for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) for (const
   });
 }
 
+// The live pilot defect: "Tuesday next week", asked midweek, was searched one week late. Every weekday, so the run day does not matter.
+const NEXT_WEEK_DAY: Record<string, (d: string) => string> = { en: d => `${d} next week`, sv: d => `${d} nästa vecka`, de: d => `${d} nächste Woche`,
+  es: d => `${d} de la próxima semana`, fa: d => `${d}ٔ هفتهٔ آینده`, ar: d => `${d} الأسبوع القادم` };
+for (const channel of ['telegram', 'whatsapp'] as const) for (const [language, l] of Object.entries(L)) {
+  test(`${channel}/${language}: a weekday next week is searched in the next calendar week`, async t => {
+    const today = new Date(`${new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' })}T12:00:00Z`);
+    for (let index = 0; index < 7; index++) {
+      const day = new Date(today.getTime() + (8 - (today.getUTCDay() || 7) + index) * 86_400_000), expected = day.toISOString().slice(0, 10);
+      const h = await harness(t, channel, language);
+      const asked = await h.say(l.ask(NEXT_WEEK_DAY[language](day.toLocaleDateString(language, { weekday: 'long', timeZone: 'UTC' }))), SELECTED(l));
+      assert.equal(asked.pending?.status, 'awaiting_time_selection', asked.reply);
+      const offered: string[] = asked.pending?.offeredSlots ?? [];
+      assert.ok(offered.length && offered.every(slot => slot.includes(expected)), `${expected}: ${JSON.stringify(offered)}`);
+      assert.equal(h.state.mutations, 0);
+      t.mock.restoreAll();
+    }
+  });
+}
+
 // Instagram has no owner rollout (closed at native intake), so its real adapter runs without an offered inventory; same shared engine.
 for (const [language, l] of Object.entries(L)) test(`instagram/${language}: natural yes keeps the selected slot`, async t => {
   const h = await harness(t, 'instagram', language);

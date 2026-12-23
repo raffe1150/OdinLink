@@ -1100,6 +1100,7 @@ console.log('Priority 1J non-Telegram channel-parity real-engine transcripts pas
 // Same-turn slot selection plus explicit booking authorization advances past
 // confirmation; the same selection without authorization still asks first.
 {
+  // A Sunday: Thursday "nästa vecka" is 20 August, in the calendar week that starts the next day.
   const now = { now: new Date('2026-08-16T12:00:00+02:00') };
   const availabilityText = 'Ja, det låter bra. Kan vi boka en tid redan nästa vecka? Jag har lite tid på torsdag eller fredag.';
 
@@ -1113,18 +1114,18 @@ console.log('Priority 1J non-Telegram channel-parity real-engine transcripts pas
     now,
   );
   assert.ok(offered.pending?.ownedOfferedSlots.some((slot: any) =>
-    slot.start.startsWith('2026-08-27T14:00:00')
+    slot.start.startsWith('2026-08-20T14:00:00')
   ));
 
   const authorized = await turn(
     authorizedSession,
     'telegram',
     authorizedSession,
-    'Torsdag den 27 augusti kl 14:00 passar mig bra. Kan du boka den tiden?',
+    'Torsdag den 20 augusti kl 14:00 passar mig bra. Kan du boka den tiden?',
     now,
   );
   assert.equal(authorized.pending?.status, 'awaiting_contact');
-  assert.equal(authorized.pending?.selectedDate, '2026-08-27');
+  assert.equal(authorized.pending?.selectedDate, '2026-08-20');
   assert.equal(localMinute(authorized.pending?.dateTime), 14 * 60);
   assert.doesNotMatch(authorized.replies.join(' '), /Ska jag boka den åt dig/iu);
   assert.match(authorized.replies.join(' '), /namn|mobilnummer|telefonnummer/iu);
@@ -1145,7 +1146,7 @@ console.log('Priority 1J non-Telegram channel-parity real-engine transcripts pas
     selectionOnlySession,
     'telegram',
     selectionOnlySession,
-    'Torsdag den 27 augusti kl 14:00 passar mig bra.',
+    'Torsdag den 20 augusti kl 14:00 passar mig bra.',
     now,
   );
   assert.equal(selectionOnly.pending?.status, 'awaiting_confirmation');

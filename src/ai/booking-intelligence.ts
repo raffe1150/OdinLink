@@ -396,14 +396,20 @@ export function parseNamedBookingDateRange(
   return valid(startDate) && valid(endDate) ? { startDate, endDate } : null;
 }
 
+/** "Next week" as a calendar week, written out. "Next Tuesday" is a different phrase and is not matched. The Persian joining vowel may be
+ * written as a hamza mark, a separate letter or not at all ("هفتهٔ آینده", "هفته ی آینده", "هفته آینده"). */
+const NEXT_WEEK = /\b(?:next\s+week|nästa\s+vecka|nächste[nr]?\s+woche|(?:la\s+)?pr[oó]xima\s+semana)\b|\bhafte(?:ye)?\s+ayande\b|هفت(?:ه\u0654?|\u06C0)\s*(?:ی\s+)?(?:آینده|بعد)|(?:الأسبوع|الاسبوع)\s+(?:القادم|المقبل)/iu;
+/** Monday of the calendar week after the one containing today. */
+const nextWeekMonday = (today: { iso: string; weekday: number }) => addIsoDays(today.iso, 8 - (today.weekday || 7));
+
 /** The next ISO calendar week in the business timezone, not the next seven days. */
 export function parseRelativeBookingWeekRange(text: string, timezone: string, now = new Date()): { startDate: string; endDate: string } | null {
   const raw = normalizeConversationText(text).toLowerCase();
-  if (!/\b(?:next\s+week|nästa\s+vecka|nächste[nr]?\s+woche|(?:la\s+)?pr[oó]xima\s+semana)\b|هفته[‌\s]+(?:آینده|بعد)|(?:الأسبوع|الاسبوع)\s+(?:القادم|المقبل)/iu.test(raw)) return null;
+  if (!NEXT_WEEK.test(raw)) return null;
   // A specific calendar date or weekday retains its existing interpretation.
   if (getBookingWeekdayReference(raw) || parseBookingDate(raw, timezone, now)) return null;
   const today = zonedDateParts(now, timezone);
-  const startDate = addIsoDays(today.iso, 8 - (today.weekday || 7));
+  const startDate = nextWeekMonday(today);
   return { startDate, endDate: addIsoDays(startDate, 6) };
 }
 
@@ -762,11 +768,13 @@ function extractBookingWeekday(text: string): number | undefined {
 
 export function getBookingWeekdayReference(text: string): {
   weekday: number;
-  qualifier: 'bare' | 'this' | 'next';
+  qualifier: 'bare' | 'this' | 'next' | 'next_week';
 } | undefined {
   const raw = normalizeConversationText(text).toLowerCase();
   const weekday = extractBookingWeekday(raw);
   if (weekday === undefined) return undefined;
+
+  if (NEXT_WEEK.test(raw)) return { weekday, qualifier: 'next_week' };
 
   if (
     /\b(?:next|nästa|nächste[rsnm]?|naechste[rsnm]?|próxim[oa]|proxim[oa]|ayande)\b/iu.test(raw) ||
@@ -908,6 +916,9 @@ function parseBookingDateCandidate(text: string, timezone: string, now = new Dat
   const weekdayReference = getBookingWeekdayReference(raw);
   if (!weekdayReference) return undefined;
   const requestedWeekday = weekdayReference.weekday;
+  // "Tuesday next week" names a day of the next calendar week, whatever day today is.
+  if (weekdayReference.qualifier === 'next_week')
+    return { kind: 'weekday', value: addIsoDays(nextWeekMonday(today), (requestedWeekday + 6) % 7), weekday: requestedWeekday, confidence: 'high' };
   let days = (requestedWeekday - today.weekday + 7) % 7;
   if (weekdayReference.qualifier === 'next') days = days === 0 ? 7 : days + 7;
   else if (days === 0) {
