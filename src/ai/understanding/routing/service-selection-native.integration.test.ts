@@ -34,6 +34,7 @@ const services = [
 const config = { ...incidentConfig, services };
 const recipient = '46700000001';
 const conversationId = '4a42ea3a-12f0-4145-822a-6a996cb80c45';
+const otherConversationId = '5b53fb4b-23f1-4256-933b-7b0a7dc91d56';
 const SV = 'Hej! Jag funderar på att boka en video för TikTok. Vad kostar det, hur lång tid behöver jag avsätta och finns det något jag behöver tänka på inför mitt första besök?';
 const requirements = [
   { kind: 'price', quote: 'Hej! Jag funderar på att boka en video för TikTok. Vad kostar det' },
@@ -44,7 +45,7 @@ type Selection = { status: string; refs: string[] };
 let serial = 9700;
 
 async function run(t: import('node:test').TestContext, channel: 'telegram' | 'whatsapp' | 'instagram' | 'messenger', options: { selection: boolean;
-  proposal?: (refs: string[]) => Selection; mention?: string; followUp?: 'duration' | 'price'; ambiguousHistory?: boolean }) {
+  proposal?: (refs: string[]) => Selection; mention?: string; followUp?: 'duration' | 'price'; ambiguousHistory?: boolean; shared?: boolean }) {
   const question = options.followUp === 'duration' ? 'And how long does that service take?'
     : options.followUp === 'price' ? 'And what does that service cost?' : SV;
   const language = options.followUp ? 'en' : 'sv';
@@ -62,6 +63,16 @@ async function run(t: import('node:test').TestContext, channel: 'telegram' | 'wh
       ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: `${scope.businessId}:${channel}:${conversationId}`,
     } : {}),
   };
+  // One configuration for both channels at once, as deployed: each channel's own durable conversation in every list.
+  if (options.shared) {
+    const list = (id: (c: string) => string) => ['telegram', 'whatsapp'].map(c => `${scope.businessId}:${c}:${id(c)}`).join(',');
+    const durable = list(c => c === channel ? conversationId : otherConversationId);
+    Object.assign(env, { ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: durable, ODINLINK_SEMANTIC_SERVICE_SELECTION_OWNER_CONVERSATION: durable,
+      ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: durable, ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: list(() => recipient),
+      ODINLINK_META_OWNER_CANARY_CONVERSATIONS: `${scope.businessId}:whatsapp:10001:${recipient}:${channel === 'whatsapp' ? conversationId : otherConversationId}`,
+      ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: 'true', ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(scope.businessId),
+      ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: String(scope.businessId) });
+  }
   for (const [key, value] of Object.entries(env)) {
     const prior = process.env[key];
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -235,9 +246,9 @@ for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) {
   });
 }
 
-for (const channel of ['telegram', 'whatsapp'] as const) {
-  test(`${channel}: Swedish TikTok incident binds through selection and is carried with its indexed spans (scripted routing)`, async t => {
-    const f = await run(t, channel, { selection: true });
+for (const channel of ['telegram', 'whatsapp'] as const) for (const shared of [false, true]) {
+  test(`${channel}: Swedish TikTok incident binds through selection and is carried with its indexed spans (${shared ? 'one configuration for both channels' : 'scripted routing'})`, async t => {
+    const f = await run(t, channel, { selection: true, shared });
     const body = f.bodies[0];
     assert.equal(body.text.format.name, 'odinlink_semantic_routing_v4_mixed_svcsel_v1');
     const wire = String(body.input);
@@ -264,7 +275,9 @@ for (const channel of ['telegram', 'whatsapp'] as const) {
     assert.equal(f.answerReservations(), 1);
     assert.equal(f.diagnostics.find(d => d.stage === 'admission')?.refusal, undefined);
   });
+}
 
+for (const channel of ['telegram', 'whatsapp'] as const) {
   test(`${channel}: flag off keeps the exact pre-change request and the lexical UNKNOWN_SERVICE outcome`, async t => {
     const f = await run(t, channel, { selection: false });
     assert.equal(f.bodies[0].text.format.name, 'odinlink_semantic_routing_v4_mixed');

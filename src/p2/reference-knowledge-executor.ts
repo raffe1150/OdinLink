@@ -1,3 +1,4 @@
+import { ownerConversationList } from '../ai/owner-conversation-list';
 import { cancellationPolicySourceId, type CancellationPolicySnapshot } from '../ai/configured-cancellation-evidence';
 import type { CatalogService } from '../experimental/grounded-draft/types';
 import { runGroundedDraft } from '../experimental/grounded-draft/pipeline';
@@ -50,9 +51,9 @@ export type ReferenceEngineConfig = Readonly<{ mode: ReferenceEngineMode; tenant
   /** ACTIVE with no tenant list and the explicit server-side tenant authority (ODINLINK_BRAIN_V2_TENANT_AUTHORITY=ai-money-entitlements):
    * a task's tenant is selected only if the live money authority covers it AND the task's message is canonical (selection below). */
   dynamic?: true;
-  adaptiveOwnerConversation?: string;
-  sharedBudgetOwnerConversation?: string;
-  waitingOwnerConversation?: string;
+  adaptiveOwnerConversations?: ReadonlySet<string>;
+  sharedBudgetOwnerConversations?: ReadonlySet<string>;
+  waitingOwnerConversations?: ReadonlySet<string>;
 }>;
 const OFF: ReferenceEngineConfig = Object.freeze({ mode: 'off', tenants: new Set<number>(), ownerConversations: new Set<string>() });
 /** Must equal BRAIN_V2_TENANT_AUTHORITY (src/ai/understanding/routing/runtime.ts); duplicated to keep this adapter's import surface. */
@@ -68,12 +69,12 @@ const DURABLE_OWNER_SCOPE = /^([1-9]\d{0,9}):(whatsapp|telegram|instagram|messen
 export function referenceEngineConfig(env: Readonly<Record<string, string | undefined>> = process.env): ReferenceEngineConfig {
   const mode = env.ODINLINK_KNOWLEDGE_REFERENCE_ENGINE;
   if (mode !== 'owner' && mode !== 'active') return OFF;
-  const adaptiveScope = env.ODINLINK_KNOWLEDGE_REFERENCE_ADAPTIVE_OWNER_CONVERSATION?.trim() ?? '';
-  const sharedScope = env.ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION?.trim() ?? '';
-  const waitingScope = env.ODINLINK_KNOWLEDGE_REFERENCE_WAITING_OWNER_CONVERSATION?.trim() ?? '';
-  const adaptive = { ...(DURABLE_OWNER_SCOPE.test(adaptiveScope) ? { adaptiveOwnerConversation: adaptiveScope } : {}),
-    ...(DURABLE_OWNER_SCOPE.test(sharedScope) ? { sharedBudgetOwnerConversation: sharedScope } : {}),
-    ...(DURABLE_OWNER_SCOPE.test(waitingScope) ? { waitingOwnerConversation: waitingScope } : {}) };
+  const adaptiveScopes = ownerConversationList(env.ODINLINK_KNOWLEDGE_REFERENCE_ADAPTIVE_OWNER_CONVERSATION);
+  const sharedScopes = ownerConversationList(env.ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION);
+  const waitingScopes = ownerConversationList(env.ODINLINK_KNOWLEDGE_REFERENCE_WAITING_OWNER_CONVERSATION);
+  const adaptive = { ...(adaptiveScopes.size ? { adaptiveOwnerConversations: adaptiveScopes } : {}),
+    ...(sharedScopes.size ? { sharedBudgetOwnerConversations: sharedScopes } : {}),
+    ...(waitingScopes.size ? { waitingOwnerConversations: waitingScopes } : {}) };
   const tenantText = (env.ODINLINK_KNOWLEDGE_REFERENCE_TENANTS ?? '').trim();
   const authority = env.ODINLINK_BRAIN_V2_TENANT_AUTHORITY;
   // Multi-tenant ACTIVE: no list at all, the explicit authority, and no owner allowlist. A list together with the authority is ambiguous
@@ -111,26 +112,26 @@ export function referenceEngineSelected(task: KnowledgeTask, config: ReferenceEn
 /** Timing opt-in only. Normal Reference selection and live financial authorization still run. */
 export function referenceAdaptiveExtractionSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
   const { businessId, channel, conversationId } = task.scope;
-  return config.adaptiveOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
+  return config.adaptiveOwnerConversations?.has(`${businessId}:${channel}:${conversationId}`) === true &&
     task.publicationV2 === true && task.expiresAt - task.acceptedAt === 75_000 &&
     canonicalMessageSpendActive(businessId, task.acceptedAt);
 }
 
-/** Phase 7A canary: the shared answer/verifier budget for ONE exact owner conversation
- * (ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION=<businessId>:<channel>:<durableConversationUuid>). Default OFF. */
+/** Phase 7A canary: the shared answer/verifier budget for the exact owner conversations
+ * (ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION=<businessId>:<channel>:<durableConversationUuid>[,…]). Default OFF. */
 export function referenceSharedBudgetSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
   const { businessId, channel, conversationId } = task.scope;
-  return config.sharedBudgetOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
+  return config.sharedBudgetOwnerConversations?.has(`${businessId}:${channel}:${conversationId}`) === true &&
     task.publicationV2 === true && (task.expiresAt - task.acceptedAt === 75_000 || correctnessTask(task)) &&
     canonicalMessageSpendActive(businessId, task.acceptedAt);
 }
 
-/** Phase 7A.1 canary: the acceptance-anchored waiting acknowledgement for ONE exact owner conversation
- * (ODINLINK_KNOWLEDGE_REFERENCE_WAITING_OWNER_CONVERSATION=<businessId>:<channel>:<durableConversationUuid>). Default OFF. Selects both
+/** Phase 7A.1 canary: the acceptance-anchored waiting acknowledgement for the exact owner conversations
+ * (ODINLINK_KNOWLEDGE_REFERENCE_WAITING_OWNER_CONVERSATION=<businessId>:<channel>:<durableConversationUuid>[,…]). Default OFF. Selects both
  * Reference progress reporting and the native runtime's anchored waiting handle; channel-independent. */
 export function referenceWaitingSelected(task: KnowledgeTask, config: ReferenceEngineConfig): boolean {
   const { businessId, channel, conversationId } = task.scope;
-  return config.waitingOwnerConversation === `${businessId}:${channel}:${conversationId}` &&
+  return config.waitingOwnerConversations?.has(`${businessId}:${channel}:${conversationId}`) === true &&
     task.publicationV2 === true && (task.expiresAt - task.acceptedAt === 75_000 || correctnessTask(task)) &&
     canonicalMessageSpendActive(businessId, task.acceptedAt);
 }

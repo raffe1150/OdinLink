@@ -1,3 +1,4 @@
+import { ownerConversationListed } from './owner-conversation-list';
 import type { KnowledgeTask } from '../p2/knowledge-lifecycle';
 import { isExplicitBusinessActionRequest, businessInformationTopics } from './business-information';
 import { hasConversationReference } from './conversation-intent-continuity';
@@ -16,7 +17,6 @@ export type ShadowObligation = Readonly<{ id: number; span: string } & (Configur
   { authority: 'documentary_candidate'; scope: 'unverified' } |
   { authority: 'unresolved'; reason: 'ambiguous' | 'missing_attribute' | 'unknown' })>;
 
-const ownerScope = /^[1-9]\d{0,9}:(?:whatsapp|telegram|instagram|messenger):[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 type ShadowTask = Pick<KnowledgeTask, 'scope' | 'input'>;
 const languages = new Set(['sv', 'en', 'de', 'es', 'fa', 'ar']);
 const maxInput = 240;
@@ -98,8 +98,7 @@ export type AuthorityShadowDiagnostic = ReturnType<typeof authorityShadowDiagnos
 
 export function observeAuthorityShadow(task: ShadowTask, businessId: number, services: unknown, wholeTurnVeto: boolean,
   scope: string | undefined, appointmentLookup: (text: string) => boolean, emit: (event: AuthorityShadowDiagnostic) => unknown): void {
-  if (!scope || !ownerScope.test(scope) ||
-      scope !== `${task.scope.businessId}:${task.scope.channel}:${task.scope.conversationId}`) return;
+  if (!ownerConversationListed(scope, task.scope)) return;
   setImmediate(() => runOptionalDiagnostic(() =>
     emit(authorityShadowDiagnostic(task, { businessId, services }, wholeTurnVeto, appointmentLookup))));
 }

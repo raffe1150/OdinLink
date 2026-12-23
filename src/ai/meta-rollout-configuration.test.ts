@@ -140,6 +140,24 @@ test('Phase 1 WhatsApp scope requires the same managed, routed, publication-v2 c
   ]) assert.equal(validateMetaRolloutConfiguration({ ...phase, ...mismatch }).valid, false, JSON.stringify(mismatch));
 });
 
+test('a shared Telegram and WhatsApp mixed list keeps every WhatsApp condition, whatever its position', () => {
+  const flags = { ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: 'true', ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true', ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE: 'true' };
+  const tg = `3:telegram:${TG.uuid}`, wa = `3:whatsapp:${WA.uuid}`;
+  const check = (mixed: string, env: Record<string, string | undefined> = {}) =>
+    validateMetaRolloutConfiguration({ ...valid, ...flags, ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: mixed, ...env });
+  for (const mixed of [`${tg},${wa}`, `${wa},${tg}`, `${tg}, ${wa}`]) assert.deepEqual(check(mixed).issues, [], mixed);
+  // WhatsApp in second place is checked too, and a refused conversation is blocked rather than downgraded.
+  for (const env of [...Object.keys(flags).map(key => ({ [key]: undefined })), { ODINLINK_META_OWNER_CANARY_CONVERSATIONS: canary(3, MS, 'messenger') }]) {
+    const r = check(`${tg},${wa}`, env);
+    assert.equal(r.valid, false, JSON.stringify(env));
+    assert.ok(r.issues.some(i => i.code === 'mixed_reference_not_permitted' && i.entry === 1), JSON.stringify(env));
+    assert.equal(r.blocks(ownerWa), true);
+  }
+  for (const damaged of [`${tg},${wa},`, `${wa},${wa}`, `${tg},${wa},*`, `${tg},3:whatsapp:bad`, `${tg},${wa},3:messenger:${MS.uuid}`])
+    assert.equal(check(damaged).valid, false, damaged);
+  assert.equal(check(`${tg},`).valid, true, 'a damaged Telegram-only list selects nobody and leaves Meta alone');
+});
+
 test('cross-tenant and cross-account mismatches are rejected without blocking the other tenant', () => {
   const crossTenant = { ...valid, ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `3:telegram:${TG.chat},4:whatsapp:${WA.recipient},3:messenger:${MS.recipient}` };
   const r = validateMetaRolloutConfiguration(crossTenant);

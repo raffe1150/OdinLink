@@ -1,5 +1,6 @@
 import type { RequirementSpan } from '../ai/mixed-requirement-partition';
 import { createHash } from 'node:crypto';
+import { ownerConversationListed } from '../ai/owner-conversation-list';
 import type { KnowledgeSource } from '../../knowledge';
 import { matchConfiguredServiceRequest } from '../ai/direct-service-planning';
 import { hasServiceName } from '../ai/source-aware-service-proposal';
@@ -12,11 +13,9 @@ import { configuredInputRevision, configuredResultProtocol, inventoryRevision, o
 import type { KnowledgeTask } from './knowledge-lifecycle';
 import type { ReferenceResult, SourceRecord } from '../experimental/knowledge-reference/types';
 
-const ownerScope = /^[1-9]\d{0,9}:(whatsapp|telegram|instagram|messenger):[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 export function mixedReferenceSelected(task: Pick<KnowledgeTask, 'scope' | 'publicationV2' | 'acceptedAt'>, scope: string | undefined) {
-  return !!scope && ownerScope.test(scope) && task.publicationV2 === true &&
-    canonicalMessageSpendActive(task.scope.businessId, task.acceptedAt) &&
-    scope === `${task.scope.businessId}:${task.scope.channel}:${task.scope.conversationId}`;
+  return task.publicationV2 === true && canonicalMessageSpendActive(task.scope.businessId, task.acceptedAt) &&
+    ownerConversationListed(scope, task.scope);
 }
 
 type Service = Readonly<{ id?: unknown; name: string; active?: boolean; businessId?: number; business_id?: number;

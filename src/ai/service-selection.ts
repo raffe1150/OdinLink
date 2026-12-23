@@ -15,6 +15,7 @@
  * words, and never authorizes publication: the independent verifier still checks the service against the original request.
  * No language-specific vocabulary, no translation tables, no fuzzy matching.
  */
+import { ownerConversationListed } from './owner-conversation-list';
 import { createHash } from 'node:crypto';
 import { configuredServiceEvidence } from './configured-service-evidence';
 import { hasServiceName } from './source-aware-service-proposal';
@@ -43,14 +44,12 @@ export type ServiceInventoryWire = Readonly<{ complete: boolean; services: reado
 
 const ID = /^[A-Za-z0-9:_-]{1,160}$/u;
 
-/** Default-off owner canary: exactly one `<businessId>:<channel>:<durable conversation UUID>` (the same durable identity the Reference
- * Engine allowlists use, never a provider recipient id). Anything else, a list or a malformed value, selects nothing. */
+/** Default-off owner canary: an exact owner-conversation list of durable conversation UUIDs (the same durable identity the Reference
+ * Engine allowlists use, never a provider recipient id). A damaged list selects nothing. */
 export const SERVICE_SELECTION_OWNER_ENV = 'ODINLINK_SEMANTIC_SERVICE_SELECTION_OWNER_CONVERSATION' as const;
 export function serviceSelectionOwnerScoped(scope: Readonly<{ businessId: number; channel: string; conversationId: string }>,
   env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  const value = String(env[SERVICE_SELECTION_OWNER_ENV] || '').trim();
-  return /^[1-9]\d{0,9}:(telegram|whatsapp|messenger|instagram):[A-Za-z0-9-]{1,128}$/u.test(value) &&
-    value === `${scope.businessId}:${scope.channel}:${scope.conversationId}`;
+  return ownerConversationListed(env[SERVICE_SELECTION_OWNER_ENV], scope);
 }
 const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const clean = (value: string) => value.normalize('NFC').replace(/[\u0000-\u001F\u007F]/gu, ' ').replace(/\s+/gu, ' ').trim();

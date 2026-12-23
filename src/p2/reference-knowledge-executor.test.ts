@@ -873,7 +873,7 @@ test('7A shared budget is default OFF and selected only for the exact owner conv
     assert.equal(referenceSharedBudgetSelected({ ...t, publicationV2: false } as KnowledgeTask, on), false);
     assert.equal(referenceSharedBudgetSelected({ ...t, expiresAt: 60_000 }, on), false);
     assert.equal(referenceEngineConfig({ ...base, ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'off', ODINLINK_KNOWLEDGE_REFERENCE_SHARED_BUDGET_OWNER_CONVERSATION: scope })
-      .sharedBudgetOwnerConversation, undefined, 'never without the engine');
+      .sharedBudgetOwnerConversations, undefined, 'never without the engine');
   } finally { configureCanonicalMessageSpend(previous); }
 });
 

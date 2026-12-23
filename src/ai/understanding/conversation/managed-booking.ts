@@ -8,6 +8,7 @@
  */
 import { compactToneInstruction } from '../../tone-controls';
 import { readableBookingDate, readableBookingSlots } from '../../booking-date-presentation';
+import { ownerConversationListed } from '../../owner-conversation-list';
 import { runMetaCanaryPaidStage, metaOwnerCanarySpendActive } from '../../owner-canary-spend';
 import { runAccountedSolStage, solMaximumNanoUsd, type MoneyCard, type SettledStageUsage, type SolMoneyAuthority, type SolStageIdentity,
   type SolTransport } from '../accounted-sol-stage';
@@ -26,19 +27,11 @@ export const bookingReplyMaximumNanoUsd = (bodyBytes: number) => solMaximumNanoU
 export const MANAGED_BOOKING_REPLY_MS = 7_500;
 export const BOOKING_REPLY_PILOT_ENV = 'ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION';
 
-export const BOOKING_REPLY_PILOT_MAX_CONVERSATIONS = 4;
-const PILOT_ENTRY = /^[1-9]\d{0,9}:(telegram|whatsapp|messenger|instagram):[A-Za-z0-9-]{1,128}$/u;
-
-/**
- * One to four comma-separated `<business>:<channel>:<durable conversation id>` entries, matched exactly. One malformed, blank, wildcard,
- * duplicate or surplus entry selects nobody, never the valid remainder; there is no tenant-wide mode. Listing a conversation grants
- * nothing by itself: the owner-canary and channel gates still apply, and every channel draws on the same lifetime database cap.
- */
+/** Exact owner-conversation list (owner-conversation-list.ts). The owner-canary and channel gates still apply, and every channel draws
+ * on the same lifetime database cap. */
 export function bookingReplyPilotSelected(scope: Readonly<{ businessId: number; channel: string; conversationId: string }>,
   env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  const entries = String(env[BOOKING_REPLY_PILOT_ENV] || '').split(',').map(entry => entry.trim());
-  return entries.length <= BOOKING_REPLY_PILOT_MAX_CONVERSATIONS && new Set(entries).size === entries.length &&
-    entries.every(entry => PILOT_ENTRY.test(entry)) && entries.includes(`${scope.businessId}:${scope.channel}:${scope.conversationId}`);
+  return ownerConversationListed(env[BOOKING_REPLY_PILOT_ENV], scope, 'opaque');
 }
 
 const LANGUAGES: Record<string, string> = { en: 'English', sv: 'Swedish', de: 'German', es: 'Spanish', fa: 'Persian', ar: 'Arabic' };

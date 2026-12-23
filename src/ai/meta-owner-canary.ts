@@ -1,3 +1,4 @@
+import { ownerConversationList } from './owner-conversation-list';
 import { canonicalInboundSpendKey } from './knowledge-model-policy';
 import type { NativeKnowledgeBindings } from '../p2/native-knowledge-binding';
 import { validNativeRecipient } from '../p2/native-knowledge-binding';
@@ -162,22 +163,26 @@ export function validateMetaRolloutConfiguration(env: Readonly<Record<string, st
   // Every activated Meta conversation needs verified routing, Reference selection and managed-only protection together.
   const canaryFor = (businessId: number, channel: string, match: (c: MetaOwnerConversation) => boolean) =>
     canaries.filter(c => c.businessId === businessId && c.channel === channel && match(c));
-  const mixed = String(env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION ?? '');
-  const mixedChannel = mixed.trim().split(':')[1];
-  if (mixed && META_CHANNELS.has(mixedChannel)) {
-    const target = REFERENCE_ENTRY.exec(mixed);
+  // The mixed list is judged per entry, and every Meta entry needs the whole list to be well formed: a Meta conversation in a damaged or
+  // unpermitted list is refused, never silently downgraded. A list naming only Telegram is left to its own parser.
+  const mixedRaw = env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION;
+  const mixedList = ownerConversationList(mixedRaw);
+  listEntries(mixedRaw).forEach((entry, index) => {
+    const mixedChannel = entry.split(':')[1]?.trim();
+    if (!META_CHANNELS.has(mixedChannel)) return;
+    const target = REFERENCE_ENTRY.exec(entry);
     const tenant = Number(target?.[1]);
     const uuid = target?.[3];
     const owners = canaryFor(tenant, mixedChannel, owner => owner.conversationId === uuid);
-    const permitted = mixedChannel === 'whatsapp' && target && owners.length === 1 &&
+    const permitted = mixedChannel === 'whatsapp' && target && mixedList.has(entry) && owners.length === 1 &&
       env.ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1 === 'true' &&
       env.ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2 === 'true' && env.ODINLINK_KNOWLEDGE_SEMANTIC_CARRIAGE === 'true' &&
-      referenceSeen.has(mixed) && routingSeen.has(`${tenant}:${mixedChannel}:${owners[0].recipient}`);
+      referenceSeen.has(entry) && routingSeen.has(`${tenant}:${mixedChannel}:${owners[0].recipient}`);
     if (!permitted) {
-      issues.push({ code: 'mixed_reference_not_permitted', list: 'mixed', channel: mixedChannel });
-      lenient(mixed.trim(), 'reference');
+      issues.push({ code: 'mixed_reference_not_permitted', list: 'mixed', entry: index, channel: mixedChannel });
+      lenient(entry, 'reference');
     }
-  }
+  });
 
   routing.forEach((item, index) => {
     const owners = canaryFor(item.businessId, item.channel, c => c.recipient === item.recipient);

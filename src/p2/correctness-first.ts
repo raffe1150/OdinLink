@@ -1,3 +1,4 @@
+import { ownerConversationList } from '../ai/owner-conversation-list';
 /** Phase 7B. The native intake owns this unique publication-v2 duration.
  * Only admission reads flags. Recovery uses the database's original timestamps. */
 const routingMs = 18_000, answerMs = 30_000, handoffMs = 3_000, verifierMs = 30_000, groundingMs = 6_000;
@@ -8,11 +9,10 @@ export const CORRECTNESS_FIRST = Object.freeze({
   windowMs: computeMs + finalizationMs + deliveryMs, dispatchFloorMs: 25_000, settlementMarginMs: 500,
 });
 
-export function correctnessOwner(env: NodeJS.ProcessEnv): string | undefined {
-  const owner = env.ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_OWNER_CONVERSATION;
-  return env.ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_EXECUTION_MS === '120000' && owner &&
-    /^[1-9]\d{0,9}:(telegram|whatsapp|instagram|messenger):[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(owner)
-    ? owner : undefined;
+/** The exact owner conversations admitted with the 120 s window. Empty unless the window itself is configured. */
+export function correctnessOwners(env: NodeJS.ProcessEnv): ReadonlySet<string> {
+  return env.ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_EXECUTION_MS === '120000'
+    ? ownerConversationList(env.ODINLINK_KNOWLEDGE_CORRECTNESS_FIRST_OWNER_CONVERSATION) : new Set();
 }
 
 export function correctnessTask(t: { acceptedAt: number; expiresAt: number; publicationV2?: boolean }): boolean {

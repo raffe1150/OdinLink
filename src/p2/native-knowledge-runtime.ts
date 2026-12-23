@@ -1,4 +1,4 @@
-import { CORRECTNESS_FIRST, correctnessOwner } from './correctness-first';
+import { CORRECTNESS_FIRST, correctnessOwners } from './correctness-first';
 import { configuredResultProtocol, envelopeDigest, readStoredKnowledgeResult } from './configured-result-envelope';
 import { knowledgeCycleTimeoutMs, knowledgeDatabaseRead, knowledgeOperation, knowledgeOperationSignal } from './knowledge-operation';
 import { durableTiming, emitDurableTiming, timeDurableWork } from './durable-knowledge-trace';
@@ -30,7 +30,7 @@ export type NativeAsyncControls = Readonly<{admission:boolean;processing:boolean
   extended?:Readonly<{executionMs:number;tenants:ReadonlySet<number>}>;
   /** The configured extended window value itself (ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_EXECUTION_MS), independent of the tenant list, so a
    * dynamically authorized AI Brain V2 tenant can be admitted with it without a per-tenant edit. Absent = not configured. */
-  extendedExecutionMs?:number;correctnessOwner?:string}>;
+  extendedExecutionMs?:number;correctnessOwners?:ReadonlySet<string>}>;
 export function nativeAsyncControls(env:NodeJS.ProcessEnv=process.env):NativeAsyncControls {
   const ms=env.ODINLINK_ASYNC_KNOWLEDGE_EXECUTION_MS;
   if(ms!==undefined && !['20000','30000','35000','40000'].includes(ms))throw new Error('knowledge_invalid_execution_limit');
@@ -42,8 +42,8 @@ export function nativeAsyncControls(env:NodeJS.ProcessEnv=process.env):NativeAsy
   const admissionChannels = channelText ? channelText.split(',').map(value => value.trim()) : ['telegram'];
   if (admissionChannels.some(value => !['telegram', 'whatsapp', 'messenger', 'instagram'].includes(value))) throw new Error('knowledge_invalid_admission_channels');
   const tenants=new Set((env.ODINLINK_ASYNC_KNOWLEDGE_EXTENDED_TENANTS||'').split(',').map(s=>s.trim()).filter(s=>/^[1-9]\d{0,9}$/u.test(s)).map(Number));
-  const owner = correctnessOwner(env);
-  return Object.freeze({...(owner ? { correctnessOwner: owner } : {}), admission:env.ODINLINK_ASYNC_KNOWLEDGE_ADMISSION==='true',processing:env.ODINLINK_ASYNC_KNOWLEDGE_PROCESSING==='true',
+  const owners = correctnessOwners(env);
+  return Object.freeze({...(owners.size ? { correctnessOwners: owners } : {}), admission:env.ODINLINK_ASYNC_KNOWLEDGE_ADMISSION==='true',processing:env.ODINLINK_ASYNC_KNOWLEDGE_PROCESSING==='true',
     delivery:env.ODINLINK_ASYNC_KNOWLEDGE_DELIVERY==='true',executionMs:ms?Number(ms):20000,
     ...(admissionTenants ? {admissionTenants:new Set(admissionTenants.map(Number))} : {}),
     admissionChannels:Object.freeze(new Set(admissionChannels as KnowledgeScope['channel'][])),
@@ -63,7 +63,7 @@ function intakeExecutionMs(controls:NativeAsyncControls,businessId:number,brainV
 }
 /** Longest window for new admissions. Recovery must also accommodate older policies. */
 export function nativeMaxExecutionMs(controls:NativeAsyncControls):number {
-  return Math.max(controls.correctnessOwner ? CORRECTNESS_FIRST.windowMs : 0,controls.executionMs,controls.extended?.executionMs??0,controls.extendedExecutionMs??0);
+  return Math.max(controls.correctnessOwners ? CORRECTNESS_FIRST.windowMs : 0,controls.executionMs,controls.extended?.executionMs??0,controls.extendedExecutionMs??0);
 }
 type BoundDispatch = NonNullable<Awaited<ReturnType<NativeKnowledgeBindings['resolve']>>>;
 /** The exact credential, connection and signed recipient binding a send was authorized under. */
@@ -274,7 +274,7 @@ export class NativeKnowledgeRuntime {
     if (expectedConversationId !== undefined && maxModels === undefined) return null;
     // Only the authenticated, signed durable scope can select the new window. Never change the tenant-wide extension.
     const selected = maxModels !== undefined &&
-      controls.correctnessOwner === [scope.businessId, scope.channel, scope.conversationId].join(':');
+      controls.correctnessOwners?.has([scope.businessId, scope.channel, scope.conversationId].join(':')) === true;
     const accepted=await this.repository.intake(scope,ingress.eventId,ingress.order,'begin',owner,context.slice(0,4000),undefined,
       selected ? CORRECTNESS_FIRST.windowMs : intakeExecutionMs(controls,scope.businessId,maxModels!==undefined&&this.brainV2Tenant(scope.businessId)),maxModels);
     const admissionFor = (row: typeof accepted): NativeKnowledgeAdmission => {

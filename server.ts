@@ -3,6 +3,7 @@ import { isStandaloneServiceCatalogQuestion, standaloneCatalogGap } from './src/
 import { authorizeMetaOwner, metaOwnerBindingMatches, metaOwnerSpendEvidence, metaRolloutConfiguration, runMetaOwnerDurable } from './src/ai/meta-owner-canary';
 import { durablePublicationAdmissible } from './src/p2/durable-publication-scope';
 import { mixedReferenceSelected } from './src/p2/mixed-reference-authority';
+import { ownerConversationListed } from './src/ai/owner-conversation-list';
 import { readServiceRemovals, reconcileServiceSettings, ServiceSettingsError, type EditableService } from './src/business/stable-service-settings';
 import { evidenceIntegrityEnabled, isSourceExhaustiveProtocol, SOURCE_EXHAUSTIVE_V2_PROTOCOL } from './src/ai/source-exhaustive-coverage';
 import { classifyKnowledgeFallback, contextualKnowledgeFallback, previousAssistantReply } from './src/ai/knowledge-fallback';
@@ -6399,13 +6400,13 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     groundedOwnerSelected({ scope: admitted.scope, acceptedAt: identity.acceptedAt, publicationV2: true }));
   // The wire version is independently pinned to the same authenticated durable conversation.
   const indexed = mixedRequirements && routing.mode === 'owner' && admitted?.intakeOwner &&
-    identity?.eventId === event.eventId && process.env.ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION ===
-      `${businessId}:${channel}:${admitted.scope.conversationId}`;
+    identity?.eventId === event.eventId && ownerConversationListed(process.env.ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION,
+      { businessId, channel, conversationId: admitted.scope.conversationId });
   // The independent timing opt-in uses the durable UUID, never the channel recipient.
   const mixedTiming = mixedRequirements && routing.mode === 'owner' && intake && admitted?.intakeOwner &&
     identity?.eventId === event.eventId && (identity.expiresAt - identity.acceptedAt === 75_000 || correctnessTask(identity)) &&
-    process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION ===
-      `${businessId}:${channel}:${admitted.scope.conversationId}` ? {
+    ownerConversationListed(process.env.ODINLINK_SEMANTIC_ROUTING_ADAPTIVE_OWNER_CONVERSATION,
+      { businessId, channel, conversationId: admitted.scope.conversationId }) ? {
     acceptedAt: identity.acceptedAt, computeDeadlineAt: knowledgeExecutionDeadline(identity), reference: REFERENCE_ADMISSION,
     current: async () => {
       const status = await intake.runtime.intakeStatus(admitted);
@@ -6413,7 +6414,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
         intake.runtime.admissionEnabledFor(businessId, channel) && Date.now() < identity.expiresAt;
     },
   } : undefined;
-  // Closed-set service selection v1 (default off): one exact owner conversation (durable UUID), owner routing-v4 with carriage, the
+  // Closed-set service selection v1 (default off): exact owner conversations (durable UUID), owner routing-v4 with carriage, the
   // admitted durable intake of exactly this event and tenant. Channel-independent: every native adapter reaches this same path.
   const serviceInventory: ServiceInventory | undefined = routing.mode === 'owner' && routingContractVersion() === 'routing-v4' &&
     configuredSemanticCarriageEnabled() && identity && admitted?.intakeOwner && identity.eventId === event.eventId &&
@@ -6490,7 +6491,7 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
     singleReadOwnership:task=>referenceSharedBudgetSelected(task,referenceEngineConfig()),
     // Phase 7A.1 canary (default OFF): acceptance-anchored waiting for the exact owner conversation only.
     waitingSelected:task=>referenceWaitingSelected(task,referenceEngineConfig()),
-    waitingConfigured:()=>referenceEngineConfig().waitingOwnerConversation!==undefined,
+    waitingConfigured:()=>referenceEngineConfig().waitingOwnerConversations!==undefined,
     // Phase 7C: one JSON line per content-free event (an inspected object can wrap across log lines).
     diagnostic:event=>console.log('[AsyncKnowledge]',JSON.stringify(event)),
     execute:async(task,context,current)=>{
