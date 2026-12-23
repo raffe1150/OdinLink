@@ -6322,7 +6322,7 @@ async function runManagedGeneralConversation(sessionId: string, options: any, se
 type BookingReplyMeasurement = { dispatched: boolean; usage?: BookingReplyReceipt; latencyMs?: number };
 /**
  * Owner-only booking-reply pilot: at most one accounted low-cost call per message, after its settled routing row, capped at USD 0.50 for the
- * whole pilot by the database. Selected only for the one conversation named in ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION inside the
+ * whole pilot by the database. Selected only for the (at most four) conversations named in ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION inside the
  * owner canary. Null keeps the existing path (inside the canary: refused before dispatch). Any failure leaves the verified fallback.
  */
 function managedBookingPresentationGenerate(sessionId: string, channel: string, measured: BookingReplyMeasurement):

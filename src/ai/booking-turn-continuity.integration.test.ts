@@ -50,13 +50,13 @@ const L: Record<string, Lang> = {
 };
 let serial = 0;
 
-async function harness(t: TestContext, channel: Channel, language: string, options: { managed?: boolean; pilot?: string; services?: any[]; hours?: [string, string] } = {}) {
+async function harness(t: TestContext, channel: Channel, language: string, options: { managed?: boolean; pilot?: string; pilotList?: string; services?: any[]; hours?: [string, string] } = {}) {
   const businessId = incidentConfig.id, original = { ...incidentConfig };
   Object.assign(incidentConfig, { language, services: options.services ?? SERVICES, defaultBookingService: undefined,
     workingHours: Object.fromEntries(DAYS.map(d => [d, [{ start: options.hours?.[0] ?? '09:00', end: options.hours?.[1] ?? '17:00' }]])) });
   const env: Record<string, string | undefined> = {
     ODINLINK_SEMANTIC_SERVICE_SELECTION_OWNER_CONVERSATION: `${businessId}:${channel}:${CONVERSATION}`,
-    ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION: options.managed ? `${businessId}:${channel}:${options.pilot ?? CONVERSATION}` : undefined,
+    ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION: options.pilotList ?? (options.managed ? `${businessId}:${channel}:${options.pilot ?? CONVERSATION}` : undefined),
     ODINLINK_META_OWNER_CANARY_CONVERSATIONS: channel === 'telegram' || channel === 'instagram' ? undefined
       : `${businessId}:${channel}:${ACCOUNT[channel]}:${RECIPIENT}:${CONVERSATION}` };
   const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -356,7 +356,7 @@ test('another conversation is never in the pilot, and a truncated reply records 
   const r = await other.say(l.ask(weekday('fa')), SELECTED(l));
   assert.deepEqual([r.presentation.source, r.money, other.state.pilot], ['deterministic', [], []]);
   t.mock.restoreAll();
-  for (const value of ['', '*', 'true', '3', '3:telegram', '3:telegram:a,3:telegram:b', '4:telegram:a', '3:whatsapp:a'])
+  for (const value of ['', '*', 'true', '3', '3:telegram', '3:telegram:b,3:telegram:c', '4:telegram:a', '3:whatsapp:a'])
     assert.equal(bookingReplyPilotSelected({ businessId: 3, channel: 'telegram', conversationId: 'a' }, { ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION: value }), false, value);
 
   const cut = await harness(t, 'telegram', 'fa', { managed: true });
@@ -364,6 +364,45 @@ test('another conversation is never in the pilot, and a truncated reply records 
   const c = await cut.say(l.ask(weekday('fa')), SELECTED(l));
   assert.deepEqual([c.presentation.source, c.presentation.fallbackReason, c.money], ['deterministic', 'managed_stage_provider_incomplete', ['reserve', 'dispatch', 'settle']]);
   assert.ok(cut.state.pilot[0].costUsd > 0 && c.reply);
+});
+
+const pilotListFor = (conversation = CONVERSATION) => (['telegram', 'whatsapp', 'instagram', 'messenger'] as const)
+  .map(channel => `${incidentConfig.id}:${channel}:${conversation}`).join(',');
+
+test('the pilot list matches exactly, takes at most four entries and one bad entry selects nobody', () => {
+  const selected = (value: string, scope = { businessId: 3, channel: 'telegram', conversationId: 'a' }) =>
+    bookingReplyPilotSelected(scope, { ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION: value });
+  const four = '3:telegram:a,3:whatsapp:b, 3:instagram:c ,3:messenger:d';
+  assert.equal(selected('3:telegram:a'), true); assert.equal(selected(' 3:telegram:a '), true);
+  for (const [channel, conversationId] of [['telegram', 'a'], ['whatsapp', 'b'], ['instagram', 'c'], ['messenger', 'd']])
+    assert.equal(selected(four, { businessId: 3, channel, conversationId }), true, channel);
+  // A business, channel or conversation from one entry never combines with another entry.
+  for (const scope of [{ businessId: 4, channel: 'telegram', conversationId: 'a' }, { businessId: 3, channel: 'whatsapp', conversationId: 'a' },
+    { businessId: 3, channel: 'telegram', conversationId: 'b' }, { businessId: 3, channel: 'telegram', conversationId: 'A' },
+    { businessId: 3, channel: 'telegram', conversationId: 'a,3:whatsapp:b' }]) assert.equal(selected(four, scope), false, JSON.stringify(scope));
+  for (const bad of [`${four},3:telegram:e`, '3:telegram:a,', ',3:telegram:a', '3:telegram:a,,3:whatsapp:b', '3:telegram:a,3:telegram:a', '3:telegram:a,*',
+    '3:telegram:a,3:*:b', '3:telegram:a,3:whatsapp:*', '3:telegram:a,*:whatsapp:b', '3:telegram:a,3:web:b', '3:telegram:a,03:whatsapp:b',
+    '3:telegram:a,3:whatsapp', '3:telegram:a;3:whatsapp:b', '3:telegram:a 3:whatsapp:b', '3:telegram:a,3:WhatsApp:b', '3:telegram:a,3:whatsapp:b:c'])
+    assert.equal(selected(bad), false, bad);
+});
+
+for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) test(`${channel}: one shared list selects this conversation with a single paid call`, async t => {
+  const l = L.fa, ask = l.ask(weekday('fa'));
+  const listed = await harness(t, channel, 'fa', { pilotList: pilotListFor() });
+  assert.deepEqual((await listed.say(ask, SELECTED(l))).money, ['reserve', 'dispatch', 'settle']);
+  t.mock.restoreAll();
+  for (const pilotList of [pilotListFor('00000000-0000-4000-8000-000000000000'), `${pilotListFor()},${incidentConfig.id}:telegram:extra`]) {
+    const refused = await harness(t, channel, 'fa', { pilotList });
+    const r = await refused.say(ask, SELECTED(l));
+    assert.deepEqual([r.presentation.source, r.money, refused.state.unmanaged], ['deterministic', [], 0], pilotList);
+    t.mock.restoreAll();
+  }
+});
+
+test('instagram: being listed does not open the pilot while the channel has no owner rollout', async t => {
+  const h = await harness(t, 'instagram', 'fa', { pilotList: pilotListFor() }), l = L.fa;
+  const r = await h.say(l.ask(weekday('fa')).replace(l.service, 'Video Consultation'), { intent: 'new_booking', mention: 'Video Consultation' });
+  assert.ok(r.reply); assert.deepEqual([r.money, h.state.pilot], [[], []]);
 });
 
 test('the request carries only what the wording needs, and an unfittable list is never paid for', () => {
