@@ -576,7 +576,8 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
       durationMinutes: service.durationMinutes, duration_minutes: service.duration_minutes, duration: service.duration,
     }));
     const sealedCatalogOnly = task.input.semantic && !task.input.semantic.otherNeeds;
-    const bound = sealedCatalogOnly ? reader.configuredRequest?.(task, raw) : undefined;
+    const resolved = task.input.semantic ? reader.configuredRequest?.(task, raw) : undefined;
+    const bound = sealedCatalogOnly ? resolved : undefined;
     const pins = records.map(record => ({ id: record.id, revision: record.revision! }));
     const documentPins = pins.filter(pin => pin.id !== BUSINESS_PROMPT_PIN_ID);
     const provider = moneyBoundProvider({ task, owner, transport: deps.transport, reserveModelAttempt: context.reserveModelAttempt,
@@ -586,7 +587,8 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
     if (reporting) void context.checkpoint('extraction').catch(() => undefined);
     let revision = '';
     const result = await runGroundedDraft({ businessId: task.scope.businessId, question: task.input.question, language,
-      history: task.input.history, sources: records, ...(bound ? { serviceHint: bound.serviceName } : {}), ...(cancellationPolicy ? { cancellationPolicy } : {}), catalog: { businessId: task.scope.businessId, services } }, {
+      history: task.input.history, sources: records, ...(bound ? { serviceHint: bound.serviceName } : {}),
+      ...(resolved?.booking ? { activeBookingService: resolved.serviceName } : {}), ...(cancellationPolicy ? { cancellationPolicy } : {}), catalog: { businessId: task.scope.businessId, services } }, {
       catalogOnly: records.length === 0,
       ...(sealedCatalogOnly ? { configuredFactScope: (_pack, row) =>
         bound && !bound.otherNeeds && row.serviceId === bound.serviceId && row.serviceName === bound.serviceName.trim() &&
@@ -701,7 +703,8 @@ export async function executeReferenceKnowledgeTask(task: KnowledgeTask, context
       let candidate:VerifiedKnowledge|null=null;
       let projectedRevision='';
       const result=await runGroundedDraft({businessId:task.scope.businessId,question:task.input.question,language,
-        history:task.input.history.map(h=>({role:h.role,content:h.content})),sources:[],catalog:{businessId:task.scope.businessId,services:projected},serviceHint:bound.serviceName},{
+        history:task.input.history.map(h=>({role:h.role,content:h.content})),sources:[],catalog:{businessId:task.scope.businessId,services:projected},serviceHint:bound.serviceName,
+        ...(bound.booking?{activeBookingService:bound.serviceName}:{})},{
         catalogOnly:true,repair:false,
         configuredFactScope: (_pack, row) => row.serviceId === bound.serviceId && row.serviceName === bound.serviceName.trim() &&
           bound.attributes.includes(row.attribute) ? task.input.question : null,

@@ -52,7 +52,9 @@ export type BoundConfiguredRequest = Readonly<{ serviceId: string; serviceName: 
   /** Sealed, re-validated customer premise (grounded-reasoning-v1). Customer context only, never a business fact. */
   premise?: PremiseProposal; requirements?: readonly RequirementSpan[];
   /** Present only when the identity came from closed-set selection (the verifier is told to confirm it independently). */
-  selection?: typeof SERVICE_SELECTION_VERSION }>;
+  selection?: typeof SERVICE_SELECTION_VERSION;
+  /** The service of the customer's booking in progress (sealed host state): it resolves "this session", never a business fact. */
+  booking?: true }>;
 /** A premise is carried only for the configured duration of a service named in the latest message (the customer's own current words). */
 function premiseBindable(proposal: PremiseProposal | undefined, attributes: readonly ConfiguredAttribute[], anchorSource: 'question' | 'history',
   question: string, serviceName: string): { ok: true; premise: PremiseProposal } | { ok: false; reason: PremiseRefusal | 'NOT_APPLICABLE' } {
@@ -118,7 +120,8 @@ function sealOf(key: string, identity: SemanticTurnIdentity, input: Input, c: Om
     ...(c.premise ? ['premise-v1', c.premise.quote, c.premise.role, c.premise.amount, c.premise.unit, c.premise.comparison, c.premise.certainty] : []),
     ...(c.requirements ? ['mixed-requirements-v1', ...c.requirements.flatMap(span => [span.kind, span.start, span.end])] : []),
     // closed-set-v1: appended only when selection is carried, so every existing seal is unchanged.
-    ...(c.selection ? ['service-selection-v1', c.selection.v, c.selection.inventory] : [])]);
+    ...(c.selection ? ['service-selection-v1', c.selection.v, c.selection.inventory] : []),
+    ...(c.selection?.booking ? ['active-booking-v1'] : [])]);
   return createHmac('sha256', createHmac('sha256', key).update('odinlink-configured-semantic-key-v1').digest()).update(material).digest('hex');
 }
 
@@ -130,7 +133,9 @@ function selectedAnchorWords(input: Input, source: 'question' | 'history'): stri
 const wordsInclude = (words: string | null, anchor: string) => !!words && quoteIncluded(normalizeForQuote(words), normalizeForQuote(anchor));
 /** Shared by binding and execution revalidation: deterministic checks a model-selected identity must still pass. */
 function selectedIdentityHolds(input: Input, businessId: number, services: unknown, inventory: ServiceInventory, serviceId: string,
-  anchor: string, source: 'question' | 'history'): 'ok' | 'ANCHOR' | 'CONTRARY' | 'INCOMPLETE' {
+  anchor: string, source: 'question' | 'history', booking = false): 'ok' | 'ANCHOR' | 'CONTRARY' | 'INCOMPLETE' {
+  // The booking itself names its service, so earlier turns need not: only an exact contrary mention in the latest message overrides it.
+  if (booking && source === 'history') return contraryServiceNamed(businessId, services, input.question, serviceId) ? 'CONTRARY' : 'ok';
   const words = selectedAnchorWords(input, source);
   if (!words || !anchor.trim() || anchor.length > 128 || !wordsInclude(words, anchor)) return 'ANCHOR';
   // A model choice never overrides an exact contrary mention in the latest message (or in the anchored earlier turn).
@@ -142,7 +147,7 @@ function selectedIdentityHolds(input: Input, businessId: number, services: unkno
 }
 function bindSelectedService(input: Input, proposal: InformationProposal & { serviceSelection: ServiceSelectionProposal }, offered: ServiceInventory,
   businessId: number, services: unknown, rows: readonly Service[], catalogRevision: string, attributes: readonly ConfiguredAttribute[],
-  requirements: readonly RequirementSpan[] | undefined, premises: boolean | undefined):
+  requirements: readonly RequirementSpan[] | undefined, premises: boolean | undefined, bookingServiceId?: string):
   { ok: true; contract: Omit<ConfiguredSemanticContract, 'seal'>; premise?: 'bound' | PremiseRefusal | 'NOT_APPLICABLE' } | { ok: false; reason: BindRefusal } {
   // The inventory Sol saw must be exactly the current one (tenant, revision, offered ids and labels).
   const inventory = buildServiceInventory(businessId, services, input.question);
@@ -155,17 +160,21 @@ function bindSelectedService(input: Input, proposal: InformationProposal & { ser
   const bound = rows.filter(s => s.id === resolved.entry.serviceId);
   if (bound.length !== 1 || typeof bound[0].id !== 'string' || !ID.test(bound[0].id)) return { ok: false, reason: 'NO_STABLE_ID' };
   const mention = proposal.serviceMention.trim();
-  const source = wordsInclude(input.question, mention) ? 'question' as const : wordsInclude(selectedAnchorWords(input, 'history'), mention) ? 'history' as const : null;
+  const booking = !!bookingServiceId && bound[0].id === bookingServiceId;
+  const source = wordsInclude(input.question, mention) ? 'question' as const
+    : booking || wordsInclude(selectedAnchorWords(input, 'history'), mention) ? 'history' as const : null;
+  const anchor = booking && source === 'history' ? String(bound[0].name) : mention;
   if (!source) return { ok: false, reason: 'ANCHOR_NOT_CUSTOMER_WORDS' };
-  const held = selectedIdentityHolds(input, businessId, services, inventory, bound[0].id, mention, source);
+  const held = selectedIdentityHolds(input, businessId, services, inventory, bound[0].id, anchor, source, booking);
   if (held !== 'ok') return { ok: false, reason: held === 'CONTRARY' ? 'AMBIGUOUS_SERVICE' : held === 'INCOMPLETE' ? 'INVENTORY_INCOMPLETE'
     : 'ANCHOR_NOT_CUSTOMER_WORDS' };
   const premise = premises ? premiseBindable(proposal.premise, attributes, source, input.question, String(bound[0].name)) : undefined;
-  return { ok: true, contract: Object.freeze({ v: CONFIGURED_SEMANTIC_VERSION, serviceId: bound[0].id, anchor: mention, anchorSource: source,
+  return { ok: true, contract: Object.freeze({ v: CONFIGURED_SEMANTIC_VERSION, serviceId: bound[0].id, anchor, anchorSource: source,
     attributes: Object.freeze([...attributes]), otherNeeds: proposal.otherNeeds === true, catalogRevision,
     ...(requirements ? { requirements } : {}),
     ...(premise?.ok ? { premise: Object.freeze({ ...premise.premise }) } : {}),
-    selection: Object.freeze({ v: CONFIGURED_SEMANTIC_SELECTION_VERSION, inventory: inventory.hash }) }),
+    selection: Object.freeze({ v: CONFIGURED_SEMANTIC_SELECTION_VERSION, inventory: inventory.hash,
+      ...(booking ? { booking: true as const } : {}) }) }),
     ...(premise ? { premise: premise.ok ? 'bound' as const : (premise as { reason: PremiseRefusal | 'NOT_APPLICABLE' }).reason } : {}) };
 }
 
@@ -173,7 +182,9 @@ function bindSelectedService(input: Input, proposal: InformationProposal & { ser
 export function bindConfiguredSemantic(input: Input, proposal: InformationProposal | null | undefined, businessId: number,
   services: unknown, options: Readonly<{ premises?: boolean;
     /** Closed-set selection v1: the inventory offered to Sol for this turn. Absent → exactly the lexical binding below. */
-    selection?: ServiceInventory }> = {}):
+    selection?: ServiceInventory;
+    /** The service of the customer's booking in progress, read from the owned booking state of this turn. */
+    bookingServiceId?: string }> = {}):
   { ok: true; contract: Omit<ConfiguredSemanticContract, 'seal'>; premise?: 'bound' | PremiseRefusal | 'NOT_APPLICABLE' } | { ok: false; reason: BindRefusal } {
   if (!proposal) return { ok: false, reason: 'NO_PROPOSAL' };
   if (operationalOrCancellation(input.question)) return { ok: false, reason: 'OPERATIONAL' };
@@ -189,7 +200,7 @@ export function bindConfiguredSemantic(input: Input, proposal: InformationPropos
   if (!evidence) return { ok: false, reason: 'NO_CATALOG' };
   if (options.selection && proposal.serviceSelection) return bindSelectedService(input,
     proposal as InformationProposal & { serviceSelection: ServiceSelectionProposal }, options.selection, businessId, services, rows,
-    evidence.version, attributes, requirements, options.premises);
+    evidence.version, attributes, requirements, options.premises, options.bookingServiceId);
   for (const source of ['question', 'history'] as const) {
     if (requirements && source === 'history' && rows.some(service =>
       serviceLabels(service).some(label => hasServiceName(input.question, label)))) break;
@@ -270,7 +281,8 @@ function validateSelectedContract(identity: SemanticTurnIdentity, input: Input, 
   const inventory = buildServiceInventory(identity.businessId, services, input.question);
   if (!inventory || inventory.hash !== contract.selection!.inventory) return { ok: false, reason: 'STALE_CATALOG' };
   if (!inventory.entries.some(entry => entry.serviceId === contract.serviceId)) return { ok: false, reason: 'SERVICE_GONE' };
-  if (selectedIdentityHolds(input, identity.businessId, services, inventory, contract.serviceId, contract.anchor, contract.anchorSource) !== 'ok')
+  if (selectedIdentityHolds(input, identity.businessId, services, inventory, contract.serviceId, contract.anchor, contract.anchorSource,
+    contract.selection!.booking === true) !== 'ok')
     return { ok: false, reason: 'ANCHOR' };
   if (contract.requirements && !requirementSpansMatch(input.question, contract.requirements, contract.attributes))
     return { ok: false, reason: 'REQUIREMENTS' };
@@ -279,5 +291,6 @@ function validateSelectedContract(identity: SemanticTurnIdentity, input: Input, 
     return { ok: false, reason: 'PREMISE' };
   return { ok: true, request: Object.freeze({ serviceId: contract.serviceId, serviceName: String(row[0].name),
     attributes: contract.attributes, otherNeeds: contract.otherNeeds, selection: SERVICE_SELECTION_VERSION,
+    ...(contract.selection!.booking ? { booking: true as const } : {}),
     ...(contract.requirements ? { requirements: contract.requirements } : {}), ...(contract.premise ? { premise: contract.premise } : {}) }) };
 }

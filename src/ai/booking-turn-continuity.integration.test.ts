@@ -9,6 +9,8 @@ import test, { type TestContext } from 'node:test';
 import { incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend } from '../../tests/helpers/p0-incident-knowledge';
 import { configureCanonicalMessageSpend } from './knowledge-model-policy';
 import { BOOKING_REPLY_MONEY, bookingReplyBody, bookingReplyPilotSelected, createManagedBookingReplyGenerator } from './understanding/conversation/managed-booking';
+import { validateConfiguredSemantic } from './configured-service-semantics';
+import { configureDurablePublicationScope } from '../p2/durable-publication-scope';
 import { readableBookingDate } from './booking-date-presentation';
 import { createAccountedRoutingClassifier } from './understanding/routing/money';
 import { readSemanticRoutingConfig, SemanticRoutingRuntime } from './understanding/routing/runtime';
@@ -32,7 +34,9 @@ const DATE = target.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' }
 const weekday = (language: string) => target.toLocaleDateString(language, { weekday: 'long', timeZone: 'Europe/Stockholm' });
 const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 
-type Reading = { intent: string; mention?: string; selection?: { status: string; pick: string[] }; affirmed?: boolean; affirmative?: boolean; secondary?: string[] };
+type Reading = { intent: string; mention?: string; selection?: { status: string; pick: string[] }; affirmed?: boolean; affirmative?: boolean; secondary?: string[];
+  /** A question about the booking in progress: which offered service the scripted model picks. */
+  duration?: { mention: string; pick: 'booking' | 'unknown' | string } };
 type Lang = { service: string; ask: (d: string) => string; pick: string; accept: string; again: (d: string) => string };
 const L: Record<string, Lang> = {
   en: { service: 'video advice session', ask: d => `I would like to book a video advice session on ${d} after 15:00`, pick: '15:30 works for me',
@@ -50,7 +54,15 @@ const L: Record<string, Lang> = {
 };
 let serial = 0;
 
-async function harness(t: TestContext, channel: Channel, language: string, options: { managed?: boolean; pilot?: string; pilotList?: string; services?: any[]; hours?: [string, string] } = {}) {
+/** Like the live model: without host state about the booking, "this session" is an unknown service. */
+const selectionFor = (wire: any, pick: string) => {
+  const ref = pick === 'booking' ? wire.bookingServiceRef : wire.services?.find((s: any) => s.labels[0] === pick)?.ref;
+  return ref ? { status: 'selected', refs: [ref] } : { status: 'unknown', refs: [] };
+};
+
+async function harness(t: TestContext, channel: Channel, language: string, options: { managed?: boolean; pilot?: string; pilotList?: string; services?: any[]; hours?: [string, string];
+  /** The owner settings that are live today: questions are answered by the grounded engine and never start a booking step. */
+  grounded?: boolean } = {}) {
   const businessId = incidentConfig.id, original = { ...incidentConfig };
   Object.assign(incidentConfig, { language, services: options.services ?? SERVICES, defaultBookingService: undefined,
     workingHours: Object.fromEntries(DAYS.map(d => [d, [{ start: options.hours?.[0] ?? '09:00', end: options.hours?.[1] ?? '17:00' }]])) });
@@ -58,16 +70,25 @@ async function harness(t: TestContext, channel: Channel, language: string, optio
     ODINLINK_SEMANTIC_SERVICE_SELECTION_OWNER_CONVERSATION: `${businessId}:${channel}:${CONVERSATION}`,
     ODINLINK_BOOKING_REPLY_PILOT_OWNER_CONVERSATION: options.pilotList ?? (options.managed ? `${businessId}:${channel}:${options.pilot ?? CONVERSATION}` : undefined),
     ODINLINK_META_OWNER_CANARY_CONVERSATIONS: channel === 'telegram' || channel === 'instagram' ? undefined
-      : `${businessId}:${channel}:${ACCOUNT[channel]}:${RECIPIENT}:${CONVERSATION}` };
+      : `${businessId}:${channel}:${ACCOUNT[channel]}:${RECIPIENT}:${CONVERSATION}`,
+    ...(options.grounded ? { ODINLINK_KNOWLEDGE_MIXED_REFERENCE_OWNER_CONVERSATION: `${businessId}:${channel}:${CONVERSATION}`,
+      ODINLINK_GROUNDED_DRAFT_MIXED: '1', ODINLINK_ASYNC_KNOWLEDGE_PUBLICATION_V2: 'true',
+      ODINLINK_KNOWLEDGE_INVENTORY_I1_OWNER_CONVERSATION: `${businessId}:${channel}:${CONVERSATION}`,
+      ODINLINK_KNOWLEDGE_INVENTORY_I2_OWNER_CONVERSATION: `${businessId}:${channel}:${CONVERSATION}`,
+      ...(channel === 'whatsapp' ? { ODINLINK_KNOWLEDGE_MIXED_REFERENCE_META_PHASE1: 'true', ODINLINK_SEMANTIC_ROUTING_MODE: 'owner',
+        ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: String(businessId), ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `${businessId}:${channel}:${RECIPIENT}`,
+        ODINLINK_KNOWLEDGE_REFERENCE_ENGINE: 'owner', ODINLINK_KNOWLEDGE_REFERENCE_TENANTS: String(businessId),
+        ODINLINK_KNOWLEDGE_REFERENCE_OWNER_CONVERSATIONS: `${businessId}:${channel}:${CONVERSATION}` } : {}) } : {}) };
   const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   const apply = (values: Record<string, string | undefined>) => { for (const [k, v] of Object.entries(values)) if (v === undefined) delete process.env[k]; else process.env[k] = v; };
   apply(env);
   configureCanonicalMessageSpend({ legacyTenant: null, allTenantsFromMs: 1 });
+  if (options.grounded) configureDurablePublicationScope({ attestation: 'tenant-general-v1', entitled: id => id === businessId });
   boundary.reset();
-  t.after(() => { boundary.reset(); configureCanonicalMessageSpend(null); apply(prior); Object.assign(incidentConfig, original); });
+  t.after(() => { boundary.reset(); configureCanonicalMessageSpend(null); if (options.grounded) configureDurablePublicationScope(); apply(prior); Object.assign(incidentConfig, original); });
 
   const state = { reading: { intent: 'general_conversation' } as Reading, sends: [] as string[], presentations: [] as any[], observations: [] as any[],
-    routingCalls: 0, money: [] as string[], pilot: [] as any[], incomplete: false, bodies: [] as any[], unmanaged: 0, mutations: 0, denyConversation: false,
+    routingCalls: 0, money: [] as string[], pilot: [] as any[], incomplete: false, bodies: [] as any[], routingInputs: [] as any[], routingInstructions: '', attached: [] as any[], unmanaged: 0, mutations: 0, denyConversation: false,
     reply: undefined as undefined | ((facts: any) => string) };
   t.mock.method(globalThis, 'fetch', async (input: any, init: any) => {
     if (/sendMessage|\/messages/u.test(String(input))) { const text = interceptedIncidentSend(input, init); if (text) state.sends.push(text); }
@@ -87,6 +108,7 @@ async function harness(t: TestContext, channel: Channel, language: string, optio
     },
     intakeStatus: async () => ({ state: 'ROUTING', owner: 'offline-owner' }), finishIntake: async () => ({ state: 'TERMINAL', reason: 'FOREGROUND_HANDLED' }),
     history: async (_: unknown, history: unknown) => history,
+    attach: async (admission: any, input: any) => { state.attached.push({ admission, input }); },
   };
   const authority = (ledger: (c: string) => void) => () => ({ id: 'offline-owner', approvalReference: 'test', providerProjectId: 'proj_test',
     maximumRequestNanoUsd: 100_000_000, maximumTurnNanoUsd: 900_000_000, transition: async (command: string, payload: any) => {
@@ -104,14 +126,16 @@ async function harness(t: TestContext, channel: Channel, language: string, optio
       observe: (event: any) => state.observations.push(event),
       classifier: createAccountedRoutingClassifier({ authority: authority(() => {}) as any, transport: async (body: any) => {
         state.routingCalls++;
-        const { message, services } = JSON.parse(body.input), r = state.reading;
+        const wire = JSON.parse(body.input), mixed = String(body.text.format.name).includes('mixed') ? { requirements: [] } : {}, { message, services } = wire, r = state.reading;
+        state.routingInputs.push(wire); state.routingInstructions = String(body.instructions);
         const refs = (r.selection?.pick ?? []).map(name => services?.find((s: any) => s.labels[0] === name)?.ref).filter(Boolean);
         return answer({ primaryIntent: r.intent, secondaryIntents: r.secondary ?? [], confidence: 0.97, requestsMutation: r.intent === 'new_booking' || r.intent === 'confirmation',
-          asksInformation: false, confirmation: r.affirmed ? 'affirmed' : 'none', continuesActiveBooking: r.intent === 'booking_continuation', language, resolvedQuestion: message,
+          asksInformation: !!r.duration, confirmation: r.duration ? 'rejected' : r.affirmed ? 'affirmed' : 'none', continuesActiveBooking: r.intent === 'booking_continuation', language, resolvedQuestion: message,
           referencesResolved: false, languageSwitch: false, clarificationCandidates: [], mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' },
           bookingRequest: { serviceMention: r.mention ?? '', affirmative: r.affirmative ?? r.intent === 'new_booking' }, evidence: [r.intent, ...r.secondary ?? []].map(intent => ({ quote: message, intent })),
           // Exactly what a booking turn carries: no attribute, no informational service mention.
-          informationRequest: { serviceMention: '', attributes: [], otherNeeds: false, premise: null,
+          informationRequest: r.duration ? { serviceMention: r.duration.mention, attributes: ['duration'], otherNeeds: false, premise: null, ...mixed,
+            serviceSelection: selectionFor(wire, r.duration.pick) } : { serviceMention: '', attributes: [], otherNeeds: false, premise: null, ...mixed,
             ...(services ? { serviceSelection: r.selection ? { status: r.selection.status, refs } : { status: 'none', refs: [] } } : {}) } });
       } } as any),
     }),
@@ -226,6 +250,81 @@ for (const channel of ['telegram', 'whatsapp'] as const) for (const [language, l
 }
 
 // Instagram has no owner rollout (closed at native intake), so its real adapter runs without an offered inventory; same shared engine.
+// The live pilot conversation of 2026-12-23, message by message: ask for times, name the service, pick a time, then withhold the booking and
+// ask how long "this session" takes. The service was named two customer turns earlier, so only the booking itself says which one is meant.
+const HOLD: Record<string, { pick: string; question: string; mention: string; bare: string; other: string; unlisted: string }> = {
+  en: { pick: '15:30 works for me', question: "Don't book it yet, first tell me how long this session takes?", mention: 'this session',
+    bare: "Don't book it yet, how long does it take?", other: "Don't book it yet, how long does video for tiktok take?", unlisted: "Don't book it yet, how long does a massage take?" },
+  sv: { pick: '15:30 passar mig', question: 'Boka inte än, säg först hur lång tid mötet tar?', mention: 'mötet',
+    bare: 'Boka inte än, hur lång tid tar det?', other: 'Boka inte än, hur lång tid tar video for tiktok?', unlisted: 'Boka inte än, hur lång tid tar en massage?' },
+  de: { pick: '15:30 passt mir', question: 'Bitte noch nicht buchen, wie lange dauert diese Sitzung?', mention: 'diese Sitzung',
+    bare: 'Bitte noch nicht buchen, wie lange dauert es?', other: 'Bitte noch nicht buchen, wie lange dauert video for tiktok?', unlisted: 'Bitte noch nicht buchen, wie lange dauert eine Massage?' },
+  es: { pick: 'A las 15:30 me va bien', question: 'No lo reserves todavía, primero dime cuánto dura esta sesión.', mention: 'esta sesión',
+    bare: 'No lo reserves todavía, ¿cuánto dura?', other: 'No lo reserves todavía, ¿cuánto dura video for tiktok?', unlisted: 'No lo reserves todavía, ¿cuánto dura un masaje?' },
+  fa: { pick: 'ساعت 15:30 خوبه', question: 'فعلاً رزرو نکن، اول بگو این جلسه چقدر طول می‌کشه؟', mention: 'این جلسه',
+    bare: 'فعلاً رزرو نکن، چقدر طول می‌کشه؟', other: 'فعلاً رزرو نکن، video for tiktok چقدر طول می‌کشه؟', unlisted: 'فعلاً رزرو نکن، ماساژ چقدر طول می‌کشه؟' },
+  ar: { pick: 'الساعة 15:30 تناسبني', question: 'لا تحجز الآن، أخبرني أولاً كم تستغرق هذه الجلسة؟', mention: 'هذه الجلسة',
+    bare: 'لا تحجز الآن، كم تستغرق؟', other: 'لا تحجز الآن، كم يستغرق video for tiktok؟', unlisted: 'لا تحجز الآن، كم يستغرق المساج؟' },
+};
+const HELD = { intent: 'knowledge_interruption', secondary: ['confirmation'] };
+async function heldBooking(t: TestContext, channel: Channel, language: string) {
+  const h = await harness(t, channel, language, { grounded: true }), [ask, answer] = SERVICE_ANSWER[language], l = L[language];
+  await h.say(ask(weekday(language)), { intent: 'availability' });
+  assert.equal(h.state.routingInputs.at(-1).bookingServiceRef, undefined, 'no service is known yet');
+  await h.say(answer(l.service), { intent: 'booking_continuation', mention: l.service, selection: { status: 'selected', pick: ['Video Consultation'] } });
+  const picked = await h.say(HOLD[language].pick, { intent: 'booking_continuation' });
+  assert.equal(picked.pending?.status, 'awaiting_confirmation', picked.reply);
+  assert.equal(localStart(picked.pending?.dateTime), `${DATE} 15:30`);
+  const ask2 = async (text: string, duration: NonNullable<Reading['duration']>) => {
+    h.state.attached.length = 0;
+    const r = await h.say(text, { ...HELD, duration });
+    assert.equal(r.pending?.status, 'awaiting_confirmation', r.reply);
+    assert.equal(r.pending?.dateTime, picked.pending?.dateTime, 'the chosen time is kept');
+    assert.equal(h.state.mutations + h.state.unmanaged, 0);
+    return { ...r, lane: h.state.observations[0]?.lane, semantic: h.state.attached[0]?.input.semantic, attached: h.state.attached.length };
+  };
+  return { h, ask: ask2 };
+}
+const checkContract = (h: any, services: any[] = SERVICES) => {
+  const { admission, input } = h.state.attached[0];
+  return validateConfiguredSemantic(process.env.P2_CONVERSATION_KEY_SECRET!, { businessId: admission.scope.businessId, channel: admission.scope.channel,
+    account: admission.scope.providerAccount, conversationId: admission.scope.conversationId, eventId: admission.eventId }, input, input.semantic, services);
+};
+for (const channel of ['telegram', 'whatsapp'] as const) for (const language of Object.keys(L)) {
+  const q = HOLD[language];
+  test(`${channel}/${language}: "how long is this session?" means the booking in progress, whole conversation`, async t => {
+    const { h, ask } = await heldBooking(t, channel, language);
+    const r = await ask(q.question, { mention: q.mention, pick: 'booking' });
+    const wire = h.state.routingInputs.at(-1);
+    assert.equal(wire.services.find((s: any) => s.ref === wire.bookingServiceRef)?.labels[0], 'Video Consultation');
+    assert.ok(!JSON.stringify(wire).includes('svc-consultation'), 'stable ids never reach the provider');
+    assert.match(h.state.routingInstructions, /bookingServiceRef/u);
+    assert.equal(r.lane, 'knowledge');
+    assert.equal(r.reply, '', 'no "which service?" question');
+    assert.equal(r.semantic?.serviceId, 'svc-consultation');
+    const checked = checkContract(h);
+    assert.ok(checked.ok && checked.request.booking === true, JSON.stringify(checked));
+    assert.equal(checkContract(h, SERVICES.map(s => s.id === 'svc-consultation' ? { ...s, durationMinutes: 45 } : s)).ok, false, 'a changed duration is never answered from this contract');
+    const { selection, ...rest } = h.state.attached[0].input.semantic;
+    h.state.attached[0].input = { ...h.state.attached[0].input, semantic: { ...rest, selection: { v: selection.v, inventory: selection.inventory } } };
+    assert.equal(checkContract(h).ok, false, 'the booking mark is sealed');
+  });
+  test(`${channel}/${language}: no reference word, another service, or an unlisted one`, async t => {
+    const { h, ask } = await heldBooking(t, channel, language);
+    // The model may quote the service wording from an older turn: the booking, not the transcript, proves the identity.
+    const bare = await ask(q.bare, { mention: L[language].service, pick: 'booking' });
+    assert.equal(bare.semantic?.serviceId, 'svc-consultation');
+    assert.ok(checkContract(h).ok);
+    const other = await ask(q.other, { mention: 'video for tiktok', pick: 'video for tiktok' });
+    assert.equal(other.semantic?.serviceId, 'svc-tiktok');
+    assert.equal(other.semantic?.selection?.booking, undefined);
+    const wrong = await ask(q.other, { mention: 'video for tiktok', pick: 'booking' });
+    assert.equal(wrong.semantic, undefined, 'the booking never overrides a service the customer names');
+    const unlisted = await ask(q.unlisted, { mention: 'massage', pick: 'unknown' });
+    assert.equal(unlisted.semantic, undefined, 'an unlisted service is never answered as the booked one');
+  });
+}
+
 for (const [language, l] of Object.entries(L)) test(`instagram/${language}: natural yes keeps the selected slot`, async t => {
   const h = await harness(t, 'instagram', language);
   const asked = await h.say(l.ask(weekday(language)).replace(l.service, 'Video Consultation'), { intent: 'new_booking', mention: 'Video Consultation' });

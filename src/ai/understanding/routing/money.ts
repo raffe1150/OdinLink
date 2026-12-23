@@ -9,7 +9,7 @@ import { runAccountedSolStage, solCostNanoUsd, solMaximumNanoUsd, solReservation
 import { questionSegments } from '../../mixed-requirement-partition';
 import { INDEXED_REQUIREMENT_INSTRUCTION, MIXED_REQUIREMENT_ROUTING_INSTRUCTION, ROUTING_V3_INSTRUCTION, ROUTING_V4_INSTRUCTION, ROUTING_UNDERSTANDING_VERSION_V3, ROUTING_UNDERSTANDING_VERSION_V4, routingContractVersion,
   routingWireSchema, type RoutingContractVersion } from './contract';
-import { SERVICE_SELECTION_INSTRUCTION } from '../../service-selection';
+import { BOOKING_SERVICE_INSTRUCTION, SERVICE_SELECTION_INSTRUCTION } from '../../service-selection';
 import { ROUTING_SYSTEM_INSTRUCTION, RoutingBudgetRefused, type AccountedRoutingClassifier, type RoutingClassifierInput, type RoutingDispatchIdentity, type RoutingSchemaVariant } from './runtime';
 
 /** Owner decision (Sol-first, Architecture A): semantic understanding runs on gpt-6.1-sol with EXPLICIT low reasoning effort. */
@@ -40,11 +40,12 @@ export function routingRequestBody(input: RoutingClassifierInput, version: Routi
   const offered = v4 && serviceInventory?.services.length ? serviceInventory : undefined;
   const refs = offered?.services.map(service => service.ref);
   const extra = [indexed ? INDEXED_REQUIREMENT_INSTRUCTION : mixed ? MIXED_REQUIREMENT_ROUTING_INSTRUCTION : '',
-    offered ? SERVICE_SELECTION_INSTRUCTION : ''].filter(Boolean).join('\n');
+    offered ? SERVICE_SELECTION_INSTRUCTION : '', offered?.bookingServiceRef ? BOOKING_SERVICE_INSTRUCTION : ''].filter(Boolean).join('\n');
   const name = (indexed ? 'odinlink_semantic_routing_v4_mixed_indexed_v1' : mixed ? 'odinlink_semantic_routing_v4_mixed'
     : v4 ? 'odinlink_semantic_routing_v4' : v3 ? 'odinlink_semantic_routing_v3' : 'odinlink_semantic_routing_v2') + (offered ? '_svcsel_v1' : '');
   const base = indexed ? { ...wireInput, segments: questionSegments(input.message).map(({ text }, i) => [i, text]) } : wireInput;
-  const payload = offered ? { ...base, services: offered.services, servicesComplete: offered.complete } : base;
+  const payload = offered ? { ...base, services: offered.services, servicesComplete: offered.complete,
+    ...(offered.bookingServiceRef ? { bookingServiceRef: offered.bookingServiceRef } : {}) } : base;
   // Model, reasoning effort, output limit and money stage are unchanged; routing-v3 only adds one schema field and its instruction;
   // routing-v4 adds the nested premise proposal and its instruction. v2 and v3 bodies are byte-identical to before.
   return { model: ROUTING_MODEL.model, instructions: v4 ? ROUTING_SYSTEM_INSTRUCTION + '\n' + ROUTING_V3_INSTRUCTION + '\n' + ROUTING_V4_INSTRUCTION + (extra ? '\n' + extra : '')

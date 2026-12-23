@@ -157,7 +157,8 @@ export function captureInput(input: KnowledgeInput): KnowledgeInput {
       ...(input.semantic.premise ? { premise: { quote: input.semantic.premise.quote, role: input.semantic.premise.role, amount: input.semantic.premise.amount,
         unit: input.semantic.premise.unit, comparison: input.semantic.premise.comparison, certainty: input.semantic.premise.certainty } } : {}),
       // Closed-set service selection v1 (optional; covered by the seal, so it must be carried exactly).
-      ...(input.semantic.selection ? { selection: { v: input.semantic.selection.v, inventory: input.semantic.selection.inventory } } : {}) } } : {}) });
+      ...(input.semantic.selection ? { selection: { v: input.semantic.selection.v, inventory: input.semantic.selection.inventory,
+        ...(input.semantic.selection.booking ? { booking: true as const } : {}) } } : {}) } } : {}) });
 }
 export function captureVerified(result: VerifiedKnowledge): VerifiedKnowledge {
   if (result.protocol === 'safe-unavailable-v1') {

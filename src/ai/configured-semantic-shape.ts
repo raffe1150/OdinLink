@@ -17,9 +17,11 @@ export type ConfiguredSemanticContract = Readonly<{
   selection?: ConfiguredSemanticSelection;
 }>;
 export const CONFIGURED_SEMANTIC_SELECTION_VERSION = 'closed-set-v1' as const;
-export type ConfiguredSemanticSelection = Readonly<{ v: typeof CONFIGURED_SEMANTIC_SELECTION_VERSION; inventory: string }>;
+/** `booking` (optional): the selected service is the one in the customer's booking in progress when the turn was accepted (host state). */
+export type ConfiguredSemanticSelection = Readonly<{ v: typeof CONFIGURED_SEMANTIC_SELECTION_VERSION; inventory: string; booking?: true }>;
 const selectionShapeValid = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value) &&
-  Object.keys(value).sort().join() === 'inventory,v' && (value as ConfiguredSemanticSelection).v === CONFIGURED_SEMANTIC_SELECTION_VERSION &&
+  Object.keys(value).sort().join() === (Object.hasOwn(value, 'booking') ? 'booking,inventory,v' : 'inventory,v') &&
+  (!Object.hasOwn(value, 'booking') || (value as ConfiguredSemanticSelection).booking === true) && (value as ConfiguredSemanticSelection).v === CONFIGURED_SEMANTIC_SELECTION_VERSION &&
   typeof (value as ConfiguredSemanticSelection).inventory === 'string' && /^[a-f0-9]{64}$/u.test((value as ConfiguredSemanticSelection).inventory);
 const KEYS = ['anchor', 'anchorSource', 'attributes', 'catalogRevision', 'otherNeeds', 'seal', 'serviceId', 'v'];
 /** Mirrors the durable allowlist bound (octet_length of the semantic object). */

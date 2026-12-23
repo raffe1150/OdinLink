@@ -27,6 +27,8 @@ export type GroundedInput = Readonly<{
   cancellationPolicy?: Readonly<{ businessId: number; statements: readonly string[] }>;
   /** Optional routing hint (never evidence; the customer's own words prevail). */
   serviceHint?: string;
+  /** Service of the customer's booking in progress (host state). Resolves "this session"; never evidence for an answer. */
+  activeBookingService?: string;
   protectedTerms?: readonly string[];
 }>;
 
@@ -48,6 +50,8 @@ export type AuthorityPack = Readonly<{
   /** Numbers the customer supplied in this or earlier customer turns. */
   customerNumbers: ReadonlySet<number>;
   serviceHint?: string;
+  /** Service of the customer's booking in progress (host state). Resolves "this session"; never evidence for an answer. */
+  activeBookingService?: string;
 }>;
 
 // ---------------------------------------------------------------- compose (call 1)

@@ -123,6 +123,8 @@ export type RoutingTurn = Readonly<{
   message: string; mixedRequirements?: true | 'indexed-v1'; mixedOwnerScope?: 'selected' | 'inactive'; context: RoutingContext; legacy: LegacySignals; conversation?: RoutingConversation;
   /** Host-only closed-set service inventory (owner scope only, routing-v4). Only its wire projection reaches the provider. */
   serviceInventory?: ServiceInventory;
+  /** Stable catalog id of the service in the customer's booking in progress (host state; reaches the model only as an offered reference). */
+  bookingServiceId?: string;
 }>;
 export type RoutingObservation = Readonly<{ mode: SemanticRoutingMode; outcome: string; lane: RouteDecision['lane']; reason: string;
   legacyKnowledge: boolean; semanticKnowledge: RouteDecision['knowledge']; agreement: boolean; latencyMs: number;
@@ -263,7 +265,7 @@ export class SemanticRoutingRuntime {
         awaitingConfirmation: turn.context.activeBooking.awaitingConfirmation } : null),
       conversationLanguage: c?.conversationLanguage ?? null, pendingClarification: c?.pendingClarification ?? null,
       ...(turn.mixedRequirements ? { mixedRequirements: turn.mixedRequirements } : {}),
-      ...(this.offersServices(turn) ? { serviceInventory: serviceInventoryWire(turn.serviceInventory!) } : {}) });
+      ...(this.offersServices(turn) ? { serviceInventory: serviceInventoryWire(turn.serviceInventory!, turn.bookingServiceId) } : {}) });
     const serviceRefs = input.serviceInventory ? input.serviceInventory.services.map(service => service.ref) : undefined;
     if (!turn.spendKey || !/^[a-f0-9]{64}$/u.test(turn.spendKey)) return { kind: 'unavailable', reason: 'not_accounted' };
     const requestKey = turn.spendKey;

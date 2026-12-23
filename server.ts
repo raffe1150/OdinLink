@@ -6423,11 +6423,16 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     serviceSelectionOwnerScoped({ businessId, channel, conversationId: admitted.scope.conversationId })
     ? buildServiceInventory(businessId, config?.services, text.trim()) ?? undefined : undefined;
   const conversation = semanticRoutingConversation(appointmentOwner, pending, history ?? foreground, identity?.sequence);
+  // A new booking in progress already has an authoritative service: "this session" means that one, not a guess from the transcript.
+  const bookingServiceId = serviceInventory && conversation.booking && pending?.service &&
+    !['cancellation', 'reschedule'].includes(String(conversation.booking.operation))
+    ? findCatalogServiceByIdentity(config, pending.service, pending.serviceId)?.id || undefined : undefined;
   const routed = await routing.route({ businessId, channel, conversationId: String(event.recipient), turnKey: `native:${event.eventId}`, ...(spendKey ? { spendKey } : {}),
     diagnosticTurnId: admitted?.result.acceptance?.identity.turnId,
     mixedOwnerScope: mixedRequirements ? 'selected' : 'inactive',
     ...(mixedTiming ? { mixedTiming } : {}),
     ...(serviceInventory ? { serviceInventory } : {}),
+    ...(bookingServiceId ? { bookingServiceId } : {}),
     message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: indexed ? 'indexed-v1' : true } : {}),
     context: { activeBooking: conversation.booking },
     conversation,
@@ -6440,6 +6445,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
   if (applied) bindNativeRoutingHistory(sessionId, historyScope);
   return { text: routedText, decision: applied, currentLanguage: routed?.currentLanguage, sessionId, businessId, config,
     history, historyUnavailable, ...(applied ? { historyScope } : {}), ...(serviceInventory ? { serviceInventory } : {}),
+    ...(bookingServiceId ? { bookingServiceId } : {}),
     ...(spendKey ? { spendKey } : {}),
     routingUnavailable: routing.mode !== 'shadow' && routed?.outcome === 'unavailable',
     ...(routing.mode !== 'shadow' && routed?.outcome === 'unavailable' && routed.failure ? { routingFailure: routed.failure } : {}),
@@ -6755,6 +6761,8 @@ function directConfiguredMixedPlan(question:string,businessConfig:any,referenceR
 type SemanticRouteState = { text: string; decision: RouteDecision | null; native?: boolean;
   /** Closed-set selection v1: the exact inventory offered to Sol for this turn (host-only; binding re-proves it). */
   serviceInventory?: ServiceInventory;
+  /** Stable id of the service in the customer's booking in progress when this turn was routed. */
+  bookingServiceId?: string;
   currentLanguage?: string;
   unifiedGrounded?: boolean;
   history?: KnowledgeInput['history'];
@@ -6872,14 +6880,15 @@ function configuredSemanticForAttachment(admission: NativeKnowledgeAdmission, in
   const route = semanticRouteScope.getStore();
   const selection = route?.serviceInventory && route.text === normalizeConversationText(input.question) ? route.serviceInventory : undefined;
   const bound = bindConfiguredSemantic(input, proposal, admission.scope.businessId, businessConfig?.services,
-    { premises: groundedReasoningEnabled(), ...(selection ? { selection } : {}) });
+    { premises: groundedReasoningEnabled(), ...(selection ? { selection } : {}),
+      ...(selection && route?.bookingServiceId ? { bookingServiceId: route.bookingServiceId } : {}) });
   runOptionalDiagnostic(() => console.info('[ConfiguredSemantic]', JSON.stringify({ stage: 'bind', businessId: admission.scope.businessId,
     channel: admission.scope.channel, turnId,
     decodedRequirementCount: 'requirements' in proposal ? proposal.requirements?.length ?? 0 : 0,
     boundRequirementCount: bound.ok ? bound.contract.requirements?.length ?? 0 : 0, outcome: bound.ok ? 'bound' : (bound as { reason: string }).reason,
     ...(selection ? { selection: bound.ok && bound.contract.selection ? 'closed-set-v1'
       : (proposal as { serviceSelection?: { status: string } }).serviceSelection?.status ?? 'absent',
-      offered: selection.entries.length, complete: selection.complete } : {}),
+      offered: selection.entries.length, complete: selection.complete, activeBooking: !!route?.bookingServiceId } : {}),
     ...(bound.ok ? { attributes: bound.contract.attributes,
       otherNeeds: bound.contract.otherNeeds, anchorSource: bound.contract.anchorSource, ...(bound.premise ? { premise: bound.premise } : {}) } : {}) })));
   if (!bound.ok || Number(getBusinessIdFromConfig(businessConfig)) !== admission.scope.businessId) return undefined;

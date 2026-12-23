@@ -1,4 +1,6 @@
 /** Reference adapter — offline integration tests (SYNTHETIC scripted model outputs; no provider, no database, no money). */
+import { bindConfiguredSemantic, sealConfiguredSemantic, validateConfiguredSemantic } from '../ai/configured-service-semantics';
+import { buildServiceInventory } from '../ai/service-selection';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { APIConnectionTimeoutError } from 'openai';
@@ -1142,6 +1144,55 @@ test('7D a late start is refused before any attempt or hold when the pool cannot
   assert.deepEqual(late.result, { admitted: true, result: null });
   assert.deepEqual(late.dispatches, []);
   assert.ok(!late.money.some(e => e === 'attempt' || e.startsWith('reserve')));
+});
+
+// "How long is this session?" while a booking waits: the sealed booking service reaches the composer and the independent auditor alike, and
+// the duration still comes only from the configured catalog row. A service chosen without a booking leaves both requests unchanged.
+for (const [language, question, reply] of [
+  ['en', 'How long does this session take?', 'Video Consultation takes 60 minutes.'],
+  ['sv', 'Hur lång tid tar mötet?', 'Video Consultation tar 60 minuter.'],
+  ['de', 'Wie lange dauert diese Sitzung?', 'Video Consultation dauert 60 Minuten.'],
+  ['es', '¿Cuánto dura esta sesión?', 'Video Consultation dura 60 minutos.'],
+  ['fa', 'این جلسه چقدر طول می‌کشه؟', 'مدت زمان Video Consultation ۶۰ دقیقه است.'],
+  ['ar', 'كم تستغرق هذه الجلسة؟', 'مدة Video Consultation هي ٦٠ دقيقة.'],
+] as const) test(`unified ${language}: the booking in progress tells composer and auditor which service "this session" is`, async () => {
+  const businessId = 91, key = 'synthetic-only-booking-key';
+  const services = [
+    { id: 'consultation', name: 'Video Consultation', active: true, durationMinutes: 60, businessId },
+    { id: 'reel', name: 'Reel Edit', active: true, durationMinutes: 15, businessId },
+  ];
+  for (const booked of [true, false]) {
+    const h = harness({ answer: COMPLETE, verifier: approve(true) });
+    const input = { question, language, history: [] }, base = task(input, { businessId });
+    const inventory = buildServiceInventory(businessId, services, question)!;
+    const identity = { businessId, channel: base.scope.channel, account: base.scope.providerAccount, conversationId: base.scope.conversationId, eventId: base.eventId };
+    const bound = bindConfiguredSemantic(base.input, { serviceMention: question.slice(0, 12), attributes: ['duration'], otherNeeds: false,
+      serviceSelection: { status: 'selected', refs: ['S1'] } }, businessId, services, { selection: inventory, ...(booked ? { bookingServiceId: 'consultation' } : {}) });
+    assert.ok(bound.ok, JSON.stringify(bound));
+    const semantic = sealConfiguredSemantic(key, identity, base.input, bound.contract), requests: string[] = [];
+    const result = await executeReferenceKnowledgeTask({ ...base, input: { ...base.input, semantic }, publicationV2: true }, h.ctx() as any, async () => true, {
+      ...h.deps, owner: () => ({ ...h.deps.owner(businessId)!, businessIds: [businessId] }), groundedUnified: () => true, configuredPolicyAuthority: () => true,
+      mixedAuthority: { generation: async () => 1, services: async () => services, excluded: () => false, configuredPolicy: () => false, documents: async () => [],
+        configuredRequest: (candidate, catalog) => {
+          const checked = validateConfiguredSemantic(key, identity, candidate.input, candidate.input.semantic, catalog);
+          return checked.ok ? checked.request : null;
+        } },
+      transport: async raw => {
+        const body = raw as { input: string; text: { format: { name: string } } }, compose = body.text.format.name.includes('compose');
+        requests.push(body.input);
+        const payload = compose ? { reply: `${reply} ⟦N1|S1⟧`, needs: [{ id: 'N1', status: 'answered' }], calculations: [] }
+          : { needs: [{ id: 'A1', label: 'duration', material: ['S1'], availability: 'available', coveredBy: [1], verdict: 'complete', missing: [], dependsOn: [] }],
+            sentenceVerdicts: 'O', calculationVerdicts: '', problems: [], misleadingAsWhole: false, reviewedSentences: 1, reviewedNeeds: 1 };
+        return { status: 200, json: { id: `resp_${requests.length}`, status: 'completed', model: 'gpt-6.1-sol',
+          output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
+          usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 }, output_tokens_details: { reasoning_tokens: 0 } } } };
+      },
+    });
+    assert.equal(requests.length, 2);
+    for (const request of requests) assert.equal(/booking in progress.*"Video Consultation"/u.test(request), booked);
+    assert.ok(result.admitted && result.result);
+    assert.match(result.result.text, /60|۶۰|٦٠/u);
+  }
 });
 
 test('unified production executor verifies another tenant corpus, preserves documentary conditions and rejects invalid arithmetic independently', async () => {

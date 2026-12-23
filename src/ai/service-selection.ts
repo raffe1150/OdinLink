@@ -40,7 +40,9 @@ export type ServiceInventory = Readonly<{ v: typeof SERVICE_SELECTION_VERSION; b
   complete: boolean; entries: readonly ServiceInventoryEntry[]; hash: string }>;
 /** Exactly what the routing model receives: references, labels and short descriptions. No ids, prices or durations. */
 export type ServiceInventoryWire = Readonly<{ complete: boolean; services: readonly Readonly<{ ref: string; labels: readonly string[];
-  description?: string }>[] }>;
+  description?: string }>[];
+  /** The offered reference of the service in the customer's own booking in progress (host state, never model text). */
+  bookingServiceRef?: string }>;
 
 const ID = /^[A-Za-z0-9:_-]{1,160}$/u;
 
@@ -104,8 +106,9 @@ export function buildServiceInventory(businessId: number, services: unknown, mes
     hash: sha([SERVICE_SELECTION_VERSION, businessId, evidence.version, complete,
       frozen.map(e => [e.ref, e.serviceId, e.labels, e.description ?? ''])]) });
 }
-export function serviceInventoryWire(inventory: ServiceInventory): ServiceInventoryWire {
-  return Object.freeze({ complete: inventory.complete, services: Object.freeze(inventory.entries.map(({ ref, labels, description }) =>
+export function serviceInventoryWire(inventory: ServiceInventory, bookingServiceId?: string): ServiceInventoryWire {
+  const booking = bookingServiceId ? inventory.entries.find(entry => entry.serviceId === bookingServiceId) : undefined;
+  return Object.freeze({ ...(booking ? { bookingServiceRef: booking.ref } : {}), complete: inventory.complete, services: Object.freeze(inventory.entries.map(({ ref, labels, description }) =>
     Object.freeze({ ref, labels, ...(description ? { description } : {}) }))) });
 }
 
@@ -231,6 +234,17 @@ export const SERVICE_SELECTION_INSTRUCTION = [
   'the customer did not write.',
   'Fill serviceSelection on booking and availability turns too, for the service named in bookingRequest.serviceMention, even though attributes is',
   'then empty and informationRequest.serviceMention is an empty string.',
+].join('\n');
+
+/** Appended only when the customer has a booking in progress whose service is offered. The host supplies the identity; the model decides
+ * only whether the question is about that booking. */
+export const BOOKING_SERVICE_INSTRUCTION = [
+  'bookingServiceRef is authoritative host state: the listed service of the customer\'s own booking in progress. When an information question',
+  'is about that booking, session or appointment, or asks about duration or price without naming or describing any service, the service meant is',
+  'bookingServiceRef: status selected with exactly that ref, even when history does not name it. serviceMention is then the exact words of the',
+  'latest message that refer to it or, when there are none, the exact words of the latest message that ask the question; never an empty string.',
+  'A service the customer names or describes themselves always wins: select that one, or use unknown when it is not listed. A question about',
+  'services in general is none. bookingServiceRef never means that the customer confirms, requests or changes the booking.',
 ].join('\n');
 
 /** Appended to the mixed-reference verifier instructions when the configured identity came from closed-set selection. */

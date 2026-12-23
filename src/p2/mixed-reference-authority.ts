@@ -29,7 +29,7 @@ export type MixedAuthorityReader = Readonly<{
   configuredPolicy(question: string): boolean;
   requirePartition?: boolean;
   /** Host-validated configured-service semantic contract of this task (seal + this exact catalog snapshot), or null. */
-  configuredRequest?(task: KnowledgeTask, catalog: unknown): Readonly<{ serviceId: string; serviceName: string;
+  configuredRequest?(task: KnowledgeTask, catalog: unknown): Readonly<{ serviceId: string; serviceName: string; booking?: true;
     attributes: readonly ('price' | 'duration')[]; otherNeeds: boolean; requirements?: readonly RequirementSpan[] }> | null;
 }>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');

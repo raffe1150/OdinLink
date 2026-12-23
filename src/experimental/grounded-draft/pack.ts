@@ -54,6 +54,7 @@ export function buildPack(input: GroundedInput, catalogOnly = false): { pack?: A
     policyByRef: new Map(input.cancellationPolicy?.statements.map((statement, i) => [`P${i + 1}`, statement])),
     priceLikePassages: priceLike, serviceNames: [...new Set(active.map(s => s.name.trim()).filter(Boolean))],
     customerNumbers, ...(input.serviceHint ? { serviceHint: input.serviceHint } : {}),
+    ...(input.activeBookingService ? { activeBookingService: input.activeBookingService } : {}),
   }) };
 }
 

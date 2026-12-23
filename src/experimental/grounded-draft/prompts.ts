@@ -61,12 +61,16 @@ const dataBlock = (pack: AuthorityPack) => [
   'Business document passages:', renderSources(pack),
 ].join('\n');
 
+/** Host state, given to the composer and the auditor alike so both resolve "this session" the same way. Absent → prompts unchanged. */
+const activeBooking = (pack: AuthorityPack) => pack.activeBookingService ? [`Customer's booking in progress (host state; resolves references such as "this session" only, never evidence for a fact, and a service the customer names themselves prevails): ${JSON.stringify(pack.activeBookingService)}`] : [];
+
 export function composeInput(pack: AuthorityPack): string {
   return [
     dataBlock(pack),
     `Response language: ${pack.language} (${LANGUAGE_NAMES[pack.language]})`,
     `Conversation history (oldest first, context only): ${history(pack)}`,
     ...(pack.serviceHint ? [`Routing hint (not evidence; the customer's own words prevail): the customer may mean the service ${JSON.stringify(pack.serviceHint)}`] : []),
+    ...activeBooking(pack),
     `Customer's latest message: ${JSON.stringify(pack.question)}`,
   ].join('\n\n');
 }
@@ -81,6 +85,7 @@ export function auditInput(pack: AuthorityPack, sentences: readonly Sentence[], 
     dataBlock(pack),
     `Response language: ${pack.language} (${LANGUAGE_NAMES[pack.language]})`,
     `Conversation history (oldest first, context only): ${history(pack)}`,
+    ...activeBooking(pack),
     `Customer's latest message: ${JSON.stringify(pack.question)}`,
     'Reply sentences to audit (the customer reads exactly these texts, in this order):',
     sentences.map(x => `${x.index}. ${JSON.stringify(x.text)}${x.social ? ' (social)' : ` refs: ${x.refs.join(', ') || 'none'}`}`).join('\n'),
