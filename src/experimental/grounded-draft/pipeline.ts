@@ -44,6 +44,9 @@ export type GroundedOptions = Readonly<{
   /** Authenticated request inventory, when supplied. Missing audit rows can
    * only be disclosed as unverified. */
   requiredAuditNeeds?: readonly string[];
+  /** Rows of the service the host resolved for this request. When the auditor calls the whole reply misleading, only these facts may still be
+   * stated, in the host's own words, and every other need is disclosed as unverified. Absent: nothing is published. */
+  configuredWhenMisleading?: (row: ConfiguredRow) => boolean;
   /** Optional host publication witness: can refuse, never modify, the audited reply. */
   reviewPublication?: (pack: AuthorityPack, audit: AuditWire, decision: Decision) => boolean;
 }>;
@@ -53,6 +56,25 @@ type Attempt = Readonly<{ decision?: Decision; audit?: AuditWire; codes: Decisio
 
 const rank = (a: Attempt) => !a.decision ? 0 : ({ complete: 6, complete_relative_to_sources: 5, clarify: 4, not_in_sources: 4, partial: 2, fallback: 0 } as const)[a.decision.outcome] * 100 +
   a.decision.needs.filter(n => n.resolution === 'published').length;
+
+/** What survives a reply the auditor calls misleading as a whole: complete answers that rest on single configured rows the host allows. None of
+ * the rejected wording is kept (the host renders each fact), and all other needs become unverified. A doubt about the service keeps nothing. */
+function configuredFactsOnly(sentences: readonly Sentence[], verified: ReadonlySet<number>, audit: AuditWire, pack: AuthorityPack,
+  allowed: (row: ConfiguredRow) => boolean): Readonly<{ sentences: readonly Sentence[]; verified: ReadonlySet<number>; audit: AuditWire }> | null {
+  if (audit.problems.some(problem => problem.type === 'wrong_service')) return null;
+  const facts = new Map<number, string>();
+  for (const sentence of sentences) {
+    const row = !sentence.social && sentence.refs.length === 1 ? pack.configuredByRef.get(sentence.refs[0]) : undefined;
+    if (row && allowed(row) && verified.has(sentence.index) && audit.sentenceVerdicts[sentence.index - 1] === 'O')
+      facts.set(sentence.index, configuredFactText(row, pack.language));
+  }
+  const kept = new Set(audit.needs.filter(need => need.availability === 'available' && need.verdict === 'complete' && need.coveredBy.length > 0 &&
+    need.coveredBy.every(index => facts.has(index) && need.material.includes(sentences[index - 1].refs[0]))).map(need => need.id));
+  if (!kept.size) return null;
+  return { verified: new Set(facts.keys()), sentences: sentences.map(sentence => ({ ...sentence, text: facts.get(sentence.index) ?? sentence.text })),
+    audit: { ...audit, misleadingAsWhole: false, needs: audit.needs.map(need => kept.has(need.id) ? need :
+      { ...need, availability: 'partial' as const, verdict: 'not_addressed' as const, material: [], coveredBy: [], missing: [], dependsOn: [] }) } };
+}
 
 export async function runGroundedDraft(input: GroundedInput, options: GroundedOptions): Promise<GroundedResult> {
   const stages: StageTrace[] = [];
@@ -218,6 +240,17 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     for (const [index, refs] of projectedFacts) {
       if (!audit.needs.some(need => need.availability === 'available' && need.verdict === 'complete' &&
         need.coveredBy.includes(index) && refs.every(ref => need.material.includes(ref)))) verified.delete(index);
+    }
+    if (audit.misleadingAsWhole) {
+      diagnostics.push({ stage: 'audit', code: 'MISLEADING_REVIEW', sentences: audit.sentenceVerdicts, calculations: audit.calculationVerdicts,
+        problems: audit.problems.map(({ sentence, type }) => ({ sentence, type })),
+        needs: audit.needs.map(({ id, availability, verdict }) => ({ id, availability, verdict })) });
+      const facts = options.configuredWhenMisleading && configuredFactsOnly(sentences, verified, audit, pack, options.configuredWhenMisleading);
+      if (facts) {
+        const decision = decide(facts.sentences, facts.verified, facts.audit, [], pack);
+        if (decision.text !== null) return { decision, audit: facts.audit, codes: ['MISLEADING_AS_WHOLE'], ...base, sentences: facts.sentences,
+          calculations: [], problems: audit.problems, missing: [] };
+      }
     }
     const decision = decide(sentences, verified, audit, [...wire.calculations], pack);
     const codes: DecisionCode[] = decision.misleading ? ['MISLEADING_AS_WHOLE'] : decision.outcome === 'fallback' ? ['NOTHING_VERIFIED'] : [];

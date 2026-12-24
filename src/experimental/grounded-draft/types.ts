@@ -126,6 +126,10 @@ export type Diagnostic =
   | Readonly<{ stage: StageRole; code: 'failed' | 'truncated' | 'NO_SENTENCES' }>
   | Readonly<{ stage: 'gate'; sentence: number; code: GateCode; numberOrigin?: 'latest_message' | 'unmatched' | 'malformed' }>
   | Readonly<{ stage: 'coverage' | 'consistency'; code: 'AUDIT_COVERAGE_INCOMPLETE' | 'AUDIT_INCONSISTENT'; detail: string }>
+  /** Why the auditor called the whole reply misleading: fixed codes and positions only. */
+  | Readonly<{ stage: 'audit'; code: 'MISLEADING_REVIEW'; sentences: string; calculations: string;
+    problems: readonly Readonly<{ sentence: number; type: typeof PROBLEM_TYPES[number] }>[];
+    needs: readonly Readonly<{ id: string; availability: AuditNeed['availability']; verdict: AuditNeed['verdict'] }>[] }>
   | Readonly<{ stage: 'input' | 'decision' | 'publication'; code: DecisionCode }>;
 export type GroundedResult = Readonly<{
   outcome: Outcome;

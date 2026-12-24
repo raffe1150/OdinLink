@@ -1270,6 +1270,14 @@ test('unified production executor verifies another tenant corpus, preserves docu
 
 // A price question combined with a document question and one only the approved business information answers: all three parts come from one
 // pack in every language and channel, and a part the auditor leaves out or pins to the wrong fact is never published as answered.
+// The auditor calls the reply misleading as a whole: its wording is dropped. Only an approved price of the service in question remains, in the
+// host's words, unless the auditor doubts that price or that service.
+const MISLEADING = {
+  misleading: { sentenceVerdicts: 'OOO', problems: [] },
+  misleading_document: { sentenceVerdicts: 'OXO', problems: [{ sentence: 2, type: 'scope', note: 'private auditor note' }] },
+  misleading_price: { sentenceVerdicts: 'XOO', problems: [{ sentence: 1, type: 'number', note: 'private auditor note' }] },
+  misleading_service: { sentenceVerdicts: 'OXO', problems: [{ sentence: 2, type: 'wrong_service', note: 'private auditor note' }] },
+} as const;
 const COMBINED = [
   ['en', ['What does Video Consultation cost,', 'can a digital call replace a visit,', 'and what do you need for a free sample?'],
     ['Video Consultation costs 300 SEK.', 'A digital call does not automatically replace a visit.', 'For a free sample, send your brand name.']],
@@ -1305,13 +1313,13 @@ for (const [language, spans, lines] of COMBINED) for (const channel of ['telegra
     assert.ok(bound.ok, JSON.stringify(bound));
     assert.equal(bound.contract.requirements?.length, 3);
     const semantic = sealConfiguredSemantic(key, identity, base.input, bound.contract);
-    const run = async (audit: 'full' | 'omits_last' | 'omits_last_adds_other' | 'wrong_service' | 'prompt_changed') => {
-      const h = harness({ answer: COMPLETE, verifier: approve(true) }), requests: { input: string; instructions: string }[] = [];
+    const run = async (audit: 'full' | 'omits_last' | 'omits_last_adds_other' | 'wrong_service' | 'prompt_changed' | keyof typeof MISLEADING) => {
+      const h = harness({ answer: COMPLETE, verifier: approve(true) }), requests: { input: string; instructions: string }[] = [], events: Record<string, unknown>[] = [];
       let promptRevision = revision;
       const result = await executeReferenceKnowledgeTask({ ...base, input: { ...base.input, semantic }, publicationV2: true }, h.ctx() as any, async () => true, {
         ...h.deps, listSources: async () => [document], owner: () => ({ ...h.deps.owner(businessId)!, businessIds: [businessId] }),
         configuredPolicyAuthority: () => true, inventoryKey: key, inventoryVersion: () => 'i2' as const, groundedDraft: () => true, groundedUnified: () => true,
-        groundedBusinessPrompt: async () => ({ content: prompt, revision: promptRevision }),
+        groundedBusinessPrompt: async () => ({ content: prompt, revision: promptRevision }), diagnostic: event => { events.push(event); },
         mixedAuthority: { requirePartition: true, generation: async () => 1, services: async () => services, excluded: () => false, configuredPolicy: () => false,
           documents: async () => [document], configuredRequest: (candidate, catalog) => {
             const checked = validateConfiguredSemantic(key, identity, candidate.input, candidate.input.semantic, catalog);
@@ -1328,14 +1336,15 @@ for (const [language, spans, lines] of COMBINED) for (const channel of ['telegra
           if (!compose && audit === 'prompt_changed') promptRevision = 'b'.repeat(64);
           const payload = compose ? { reply: `${lines[0]} ⟦N1|S1⟧ ${lines[1]} ⟦N2|E1⟧ ${known ? `${lines[2]} ⟦N3|E2⟧` : 'NO INFORMATION ⟦N3|⟧'}`,
             needs: [1, 2, 3].map(n => ({ id: 'N' + n, status: n < 3 || known ? 'answered' : 'absent' })), calculations: [] }
-            : { needs, sentenceVerdicts: 'OOO', calculationVerdicts: '', problems: [], misleadingAsWhole: false, reviewedSentences: 3, reviewedNeeds: needs.length };
+            : { needs, sentenceVerdicts: 'OOO', calculationVerdicts: '', problems: [], misleadingAsWhole: false, reviewedSentences: 3, reviewedNeeds: needs.length,
+              ...(audit in MISLEADING ? { ...MISLEADING[audit as keyof typeof MISLEADING], misleadingAsWhole: true } : {}) };
           return { status: 200, json: { id: `resp_${requests.length}`, status: 'completed', model: 'gpt-6.1-sol',
             output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
             usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 }, output_tokens_details: { reasoning_tokens: 0 } } } };
         },
       });
       assert.ok(result.admitted);
-      return { requests, result: result.result };
+      return { requests, events, result: result.result };
     };
     const full = await run('full');
     assert.equal(full.requests.length, 2, 'one composer and one independent auditor call, as before');
@@ -1353,4 +1362,18 @@ for (const [language, spans, lines] of COMBINED) for (const channel of ['telegra
     }
     assert.equal((await run('wrong_service')).result, null, 'a price part pinned to another service is refused');
     assert.equal((await run('prompt_changed')).result, null, 'changed business information is never published');
+    assert.doesNotMatch(full.requests[1].instructions.split('host-validated request parts')[1], /misleadingAsWhole/u,
+      'an imperfect partition is no reason to reject the whole reply');
+    for (const kind of ['misleading', 'misleading_document'] as const) {
+      const { result, events } = await run(kind);
+      assert.equal((result as any)?.protocol, 'evidence-first-partial-v1', kind);
+      assert.match(result!.text, /Video Consultation/u);
+      assert.match(result!.text, /300|۳۰۰|٣٠٠/u);
+      for (const line of [lines[1], lines[2]]) assert.ok(!result!.text.includes(line), 'no other rejected sentence is published');
+      assert.ok(result!.text.split('\n\n').length > 1, 'the rest is disclosed as unverified: ' + result!.text);
+      const logged = JSON.stringify(events.find(event => event.stage === 'grounded_unified' && event.phase === 'result'));
+      assert.match(logged, /MISLEADING_REVIEW/u);
+      for (const hidden of ['private auditor note', question, ...lines]) assert.ok(!logged.includes(hidden), 'content-free diagnostics');
+    }
+    for (const kind of ['misleading_price', 'misleading_service'] as const) assert.equal((await run(kind)).result, null, kind);
   });
