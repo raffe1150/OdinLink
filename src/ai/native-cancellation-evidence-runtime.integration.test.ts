@@ -634,3 +634,21 @@ test('write simulated receipts only when explicitly requested',{timeout:5000},()
  if(process.env.ODINLINK_NATIVE_CANCELLATION_WIRING_RECEIPT)writeFileSync(process.env.ODINLINK_NATIVE_CANCELLATION_WIRING_RECEIPT,
   JSON.stringify({providerCalls:0,realCustomerMessages:0,bookingWrites:0,records},null,2)+'\n',{flag:'wx'});
 });
+
+// The same everyday question, in the languages whose wording used to miss this route and leave through the older answer path.
+for(const [language,question] of [['fa','تا کی می‌توانم نوبتم را لغو کنم؟'],['fa','تا کی میتونم وقتم رو کنسل کنم؟'],['ar','متى يمكنني إلغاء الموعد؟'],['ar','حتى متى يمكنني إلغاء موعدي؟'],['de','Bis wann darf ich absagen?'],
+ ['en','Until when can I cancel my appointment?'],['sv','Till när kan jag avboka min tid?'],['es','¿Hasta cuándo puedo cancelar mi cita?']] as const)for(const channel of incidentChannels)
+test(`asking until when one may cancel is answered from verified evidence/${language}/${channel}: ${question}`,{timeout:5000},async t=>{
+ quiet(t);b.reset();const original={...incidentConfig},spec=specs.find(s=>s[0]===language)!,f=setup(spec,'valid',77),sent:string[]=[];
+ try{
+  t.mock.method(globalThis,'fetch',async(url,options)=>{if(/openai|gemini|supabase/iu.test(String(url)))throw Error('OFFLINE_EXTERNAL_PROVIDER_OR_DATABASE_FORBIDDEN');
+   sent.push(interceptedIncidentSend(url,options));return new Response(JSON.stringify({ok:true,result:{message_id:1},messages:[{id:'offline'}],message_id:'offline'}));});
+  Object.assign(incidentConfig,audited.business,{id:77,businessRecordId:77,business_id:77,businessId:77,language,cancellationSettingsEvidence:f.config.cancellationSettingsEvidence,
+   allowCancellation:true,cancellationDeadlineMinutes:1440,cancellationFeeEnabled:false,cancellationFeeAmount:0,cancellationFeeCurrency:'SEK'});
+  useLocalRetrieval(f,(await localDocumentCorpus()).service);
+  b.configure(f.dependencies);await incidentInbound(b,channel,question);
+  assert.equal(sent.length,1,JSON.stringify(sent));assert.deepEqual(f.stages,['extraction','verification'],`The evidence-first route produced the answer: ${sent[0]}`);
+  for(const text of [spec[2],spec[3]])assert.ok(sent[0].includes(text),sent[0]);
+  assert.equal(f.stats().actions,0,'Asking about the rule never touches an appointment');assert.equal(f.stats().legacyReads,0);
+ }finally{Object.assign(incidentConfig,original);b.reset();}
+});

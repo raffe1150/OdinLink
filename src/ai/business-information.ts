@@ -1,5 +1,5 @@
 import { withoutNegatedBookingClauses } from './booking-interruption';
-import {hasVisitInformationContext,isPassiveCancellationPolicyQuestion} from './information-request-contract';
+import {hasVisitInformationContext,isCancellationLimitQuestion,isPassiveCancellationPolicyQuestion} from './information-request-contract';
 import { hasCancellationInformationTopic, cancellationInformationSubject } from './cancellation-information';
 
 /** Read-only topic recognition. It does not choose services or authorize bookings. */
@@ -119,7 +119,7 @@ export function isBusinessInformationQuestion(text: string): boolean {
   if (schedulingInput && permissionQuestion && !isExplicitBusinessActionRequest(text)) return true;
   if (/[?؟]|هل/u.test(text) && withoutArabicBookingConfirmationDocument(text) !== text &&
       !isExplicitBusinessActionRequest(text) && !hasArabicAppointmentOperation(text)) return true;
-  if (isPassiveCancellationPolicyQuestion(text) && !isExplicitBusinessActionRequest(text)) return true;
+  if ((isPassiveCancellationPolicyQuestion(text) || isCancellationLimitQuestion(text)) && !isExplicitBusinessActionRequest(text)) return true;
   const requestedTopics = businessInformationTopics(text);
   // A service named "Online Appointment" does not turn an explicit request
   // for available times into a question about digital service delivery.

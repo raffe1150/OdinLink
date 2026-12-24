@@ -45,6 +45,19 @@ export function isPassiveCancellationPolicyQuestion(text: string): boolean {
   ].some(pattern => pattern.test(text));
 }
 
+/** "Until when can I cancel my appointment?" asks for the rule. It names a time as unknown and speaks of the customer's own (or anyone's)
+ * ability; it never tells the business to act. A turn that also asks the business to cancel keeps its appointment operation. Speech-act
+ * recognition only: no deadline, permission or booking identity is inferred. */
+export function isCancellationLimitQuestion(text: string): boolean {
+  const value = text.normalize('NFKC').replace(/[\u064b-\u065f]/gu, '').replace(/\u200c/gu, ' ');
+  if (/(?:لغو|کنسل)(?:\s*(?:ش|شو|شون|شان))?\s*(?:(?:را|رو)\s+)?(?:کن(?:ید|ین|ی)?|بفرمایید)(?![\p{L}])|(?<![\p{L}])[أا]لغ(?:ه|ها|يه|يها|وا|وه|وها)?(?![\p{L}])|\bstornier(?:e|en\s+sie)\s+(?:ihn|sie|das|den|meinen)\b|\bsag(?:e|en\s+sie)?\b[^.!?\n]{0,40}\bab\b/iu.test(value)) return false;
+  return [
+    /(?<![\p{L}])(?:تا\s+(?:کی|چه\s+(?:زمان|ساعت|وقت|موقع|روز)ی?|چند\s+(?:دقیقه|ساعت|روز))|چه\s+(?:زمان|وقت|موقع|ساعت)ی?)(?![\p{L}])[^.!?؟\n]{0,40}(?<![\p{L}])(?:می\s?(?:توانم|تونم|توان|شود|شه)|میشه|(?:وقت|فرصت|مهلت)\s+(?:دارم|داریم|هست))(?![\p{L}])[^.!?؟\n]{0,40}(?:لغو|کنسل)(?:ش)?\s*(?:کنم|کنیم|کرد|کردن)?(?![\p{L}])/u,
+    /(?<![\p{L}])(?:متى|كم\s+(?:دقيقة|ساعة|يوم))(?![\p{L}])[^.!?؟\n]{0,40}(?:يمكنني|يمكن|[أا]ستطيع|[أا]قدر|ب[إا]مكاني|يحق\s+لي|يسمح)(?![\p{L}])[^.!?؟\n]{0,30}(?:إلغاء|الغاء|الإلغاء|الالغاء)/u,
+    /\b(?:wann|wie\s+(?:lange|spät|kurzfristig))\b[^.!?\n]{0,30}\b(?:kann|darf|könnte|dürfte)\s+(?:ich|man)\b[^.!?\n]{0,50}\b(?:absagen|stornieren)\b/iu,
+  ].some(pattern => pattern.test(value));
+}
+
 /** "How many minutes / how early before my appointment should I arrive (be
  * there)?" asks for a documented arrival recommendation, not for a time to book.
  * Speech-act recognition only: no quantity, rule or booking identity is inferred,
