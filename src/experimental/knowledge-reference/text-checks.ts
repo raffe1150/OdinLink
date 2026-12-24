@@ -128,10 +128,13 @@ export function groundedNumbers(text: string, language?: Language, sourceSide = 
 export const ALL_LANGUAGES: readonly Language[] = ['sv', 'en', 'de', 'es', 'fa', 'ar'];
 
 // ---------- language / script ----------
+// A word that is ordinary in two languages is listed for both; listed for one only, a correct sentence of the other counts as foreign
+// ("du" and "in" in German, "den", "de", "en" and "se" in Swedish).
 const STOPWORDS: Readonly<Record<'sv' | 'en' | 'de' | 'es', ReadonlySet<string>>> = {
-  sv: new Set(['och', 'att', 'det', 'är', 'du', 'på', 'för', 'med', 'inte', 'till', 'som', 'av', 'kan', 'din', 'ditt', 'ska', 'vid', 'från', 'bör', 'eller', 'finns', 'har', 'innan']),
-  en: new Set(['the', 'and', 'to', 'is', 'you', 'of', 'for', 'at', 'not', 'can', 'in', 'on', 'your', 'are', 'it', 'with', 'from', 'should', 'or', 'there', 'before']),
-  de: new Set(['und', 'der', 'die', 'das', 'ist', 'sie', 'nicht', 'zu', 'mit', 'den', 'ein', 'eine', 'für', 'auf', 'im', 'ihr', 'ihre', 'es', 'vor', 'oder', 'dem', 'sollten']),
+  sv: new Set(['och', 'att', 'det', 'är', 'du', 'på', 'för', 'med', 'inte', 'till', 'som', 'av', 'kan', 'din', 'ditt', 'ska', 'vid', 'från', 'bör', 'eller', 'finns', 'har', 'innan',
+    'den', 'dem', 'de', 'en', 'se', 'del', 'in']),
+  en: new Set(['the', 'and', 'to', 'is', 'you', 'of', 'for', 'at', 'not', 'can', 'in', 'on', 'your', 'are', 'it', 'with', 'from', 'should', 'or', 'there', 'before', 'no']),
+  de: new Set(['und', 'der', 'die', 'das', 'ist', 'sie', 'nicht', 'zu', 'mit', 'den', 'ein', 'eine', 'für', 'auf', 'im', 'ihr', 'ihre', 'es', 'vor', 'oder', 'dem', 'sollten', 'du', 'in']),
   es: new Set(['el', 'la', 'de', 'que', 'y', 'en', 'los', 'las', 'es', 'no', 'para', 'con', 'por', 'un', 'una', 'su', 'se', 'del', 'al', 'o', 'antes', 'hay', 'puede']),
 };
 const PERSIAN_ONLY = /[پچژگیک]/gu; // U+067E U+0686 U+0698 U+06AF U+06CC U+06A9

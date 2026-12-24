@@ -126,3 +126,24 @@ test('a cited source never excuses text in another language or script', () => {
     ['لطفاً برای اولین مراجعه حدود ده دقیقه زودتر برسید و تأییدیه رزرو را همراه داشته باشید.', 'ar'], ['The entrance is in the courtyard and you should follow the signs.', 'es'],
     ['يقع مدخل المرآب في Stjärngatan 14.', 'sv']] as [string, any][]) assert.ok(!languagePlausible(text, l, source), text);
 });
+
+test('words shared by two languages never make a correct sentence foreign; a sentence really written in another language still is', () => {
+  for (const [language, sentence] of [
+    ['de', 'Falls du später kommst, solltest du uns umgehend kontaktieren.'],
+    ['de', 'Kontaktiere uns bitte so schnell wie möglich, sobald du weißt, dass du später kommst.'],
+    ['de', 'Kinder warten bitte in Begleitung Erwachsener in unserem Wartebereich.'],
+    ['sv', 'Ta den blå skylten och följ den.'],
+    ['sv', 'Den nya bedömningen görs när den behövs.'],
+    ['sv', 'Vänta gärna i en soffa nära en av våra skyltar.'],
+    ['sv', 'De se över bokningen, sedan hör de av sig.'],
+    ['en', 'No refunds, no exceptions, no walk-in visits today.'],
+  ] as const) assert.equal(languagePlausible(sentence, language), true, sentence);
+  const written = {
+    sv: ['Du kan komma till studion och vänta där.', 'Du ska kontakta studion om du är sen.', 'Barn får inte vänta utan en vuxen i receptionen, och det gäller alla.'],
+    en: ['You can wait in the reception with your child.', 'Contact the studio if you are late for your visit.', 'There is no free parking at the studio.'],
+    de: ['Sie können das Studio nicht ohne Termin besuchen.', 'Der Eingang ist im Innenhof und nicht an der Straße.', 'Du kannst in der Rezeption warten, bis du an der Reihe bist.'],
+    es: ['El estudio no se encuentra en la calle principal.', 'Los niños no pueden esperar solos en la recepción.', 'La entrada está en el patio interior del edificio.'],
+  } as const;
+  for (const [actual, sentences] of Object.entries(written)) for (const sentence of sentences) for (const language of ['sv', 'en', 'de', 'es'] as const)
+    assert.equal(languagePlausible(sentence, language), language === actual, `${actual} sentence in a ${language} answer: ${sentence}`);
+});

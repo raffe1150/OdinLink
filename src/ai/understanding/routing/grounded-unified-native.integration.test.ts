@@ -43,7 +43,7 @@ type Example = {
   language: Language; question: string; reply: string; needs: AuditNeed[]; assigned?: Language;
   configuredService?: string; expected?: string[]; forbiddenReply?: string[];
   documents?: string; prompt?: string; lookup?: boolean; calendarFailure?: boolean; auditText?: string; rejectedPolicy?: boolean; usageLimited?: boolean;
-  calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
+  calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean; sentenceCount?: number;
   parts?: { kind: string; firstSegment: number; lastSegment: number }[];
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
@@ -207,6 +207,14 @@ const combined = (service: string, price: number, minutes: number, currency: str
   needs: [answer(1, 'pris', ['S1']), answer(2, 'tid', ['S2']), answer(3, 'digitalt samtal', ['E1']), answer(4, 'gratis prov', ['E2'])],
 });
 
+// The live German turn of 2026-12-24: the lateness rule addresses the customer as "du" in both of its sentences.
+const lateArrival: Example = {
+  language: 'de', question: 'Was passiert, wenn ich 20 Minuten zu spät komme?',
+  documents: 'Vid mer än 15 minuters försening görs en ny bedömning. Kontakta studion så snart som möjligt via ordinarie kontaktväg.',
+  reply: 'Bei mehr als 15 Minuten Verspätung wird der Termin neu beurteilt. ⟦N1|E1⟧ Falls du später kommst, solltest du uns umgehend kontaktieren. ⟦N1|E2⟧',
+  needs: [{ ...answer(1, 'Folgen einer Verspätung', ['E1', 'E2']), coveredBy: [1, 2] }], sentenceCount: 2,
+};
+
 function routing(example: Example) {
   const hasBooking = !!(example.bookingOnly || example.bookingSpan);
   const primaryIntent = example.lookup ? 'booking_lookup' : example.bookingOnly ? 'new_booking' : example.bookingSpan ? 'mixed' : 'business_information';
@@ -331,7 +339,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as never);
 
-  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments,
+  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments, lateArrival,
     channel === 'telegram' ? combined('Video Consultation', 300, 60, 'SEK') : combined('Workshop Tune', 1250.5, 45, 'EUR')]) {
     const priorTimingPolicy = process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY;
     const priorTimingTenants = process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS;
@@ -451,8 +459,8 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
           const calculations = example.calculations ?? [];
           const payload = compose
             ? { reply: example.reply, calculations, needs: example.needs.map((n, i) => ({ id: 'N' + (i + 1), status: n.availability === 'absent' ? 'absent' : 'answered' })) }
-            : { needs: example.needs, reviewedNeeds: example.needs.length, reviewedSentences: example.needs.length + Number(!!example.bookingSpan),
-                sentenceVerdicts: example.rejectedPolicy ? 'XO' : example.rejectedCalculation ? 'OX' : 'O'.repeat(example.needs.length) + (example.bookingSpan ? 'S' : ''),
+            : { needs: example.needs, reviewedNeeds: example.needs.length, reviewedSentences: (example.sentenceCount ?? example.needs.length) + Number(!!example.bookingSpan),
+                sentenceVerdicts: example.rejectedPolicy ? 'XO' : example.rejectedCalculation ? 'OX' : 'O'.repeat(example.sentenceCount ?? example.needs.length) + (example.bookingSpan ? 'S' : ''),
                 calculationVerdicts: example.rejectedCalculation ? 'X' : 'O'.repeat(calculations.length),
                 problems: example.rejectedPolicy ? [{ sentence: 1, type: 'contradicted', note: 'Reversed supervision rule' }] : example.rejectedCalculation ? [{ sentence: 2, type: 'calculation', note: 'Wrong balance' }] : [], misleadingAsWhole: false };
           return { status: 200, json: { id: `resp_${stages.length}`, status: 'completed', model: 'gpt-6.1-sol',
