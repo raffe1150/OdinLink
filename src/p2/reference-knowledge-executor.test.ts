@@ -1267,3 +1267,90 @@ test('unified production executor verifies another tenant corpus, preserves docu
     assert.deepEqual(await resultFor(foreign), { dispatch: [], result: null });
   }
 });
+
+// A price question combined with a document question and one only the approved business information answers: all three parts come from one
+// pack in every language and channel, and a part the auditor leaves out or pins to the wrong fact is never published as answered.
+const COMBINED = [
+  ['en', ['What does Video Consultation cost,', 'can a digital call replace a visit,', 'and what do you need for a free sample?'],
+    ['Video Consultation costs 300 SEK.', 'A digital call does not automatically replace a visit.', 'For a free sample, send your brand name.']],
+  ['sv', ['Vad kostar Video Consultation,', 'kan ett digitalt samtal ersätta ett besök,', 'och vad behöver ni för ett gratis prov?'],
+    ['Video Consultation kostar 300 SEK.', 'Ett digitalt samtal ersätter inte automatiskt ett besök.', 'För ett gratis prov skickar du ditt varumärkesnamn.']],
+  ['de', ['Was kostet Video Consultation,', 'kann ein digitales Gespräch einen Besuch ersetzen,', 'und was brauchen Sie für ein kostenloses Muster?'],
+    ['Video Consultation kostet 300 SEK.', 'Ein digitales Gespräch ersetzt einen Besuch nicht automatisch.', 'Für ein kostenloses Muster senden Sie Ihren Markennamen.']],
+  ['es', ['¿Cuánto cuesta Video Consultation,', 'puede una llamada digital sustituir una visita,', 'y qué necesitan para una muestra gratis?'],
+    ['Video Consultation cuesta 300 SEK.', 'Una llamada digital no sustituye automáticamente una visita.', 'Para una muestra gratis, envíe el nombre de su marca.']],
+  ['fa', ['هزینه Video Consultation چقدر است،', 'آیا تماس دیجیتال جای مراجعه حضوری را می‌گیرد،', 'و برای نمونه رایگان چه لازم دارید؟'],
+    ['هزینه Video Consultation ۳۰۰ SEK است.', 'تماس دیجیتال به‌طور خودکار جای مراجعه حضوری را نمی‌گیرد.', 'برای نمونه رایگان نام برند خود را بفرستید.']],
+  ['ar', ['كم سعر Video Consultation،', 'هل تغني المكالمة الرقمية عن الزيارة،', 'وماذا تحتاجون لعينة مجانية؟'],
+    ['سعر Video Consultation هو ٣٠٠ SEK.', 'المكالمة الرقمية لا تغني تلقائيًا عن الزيارة.', 'للحصول على عينة مجانية أرسل اسم علامتك التجارية.']],
+] as const;
+for (const [language, spans, lines] of COMBINED) for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const)
+  test(`combined ${language} ${channel}: price, document and business information are answered from one pack`, async () => {
+    const businessId = 91, key = 'synthetic-only-combined-key', question = spans.join(' ');
+    const services = [
+      { id: 'consultation', name: 'Video Consultation', active: true, price: 300, currency: 'SEK', durationMinutes: 60, businessId },
+      { id: 'reel', name: 'Reel Edit', active: true, price: 900, currency: 'SEK', durationMinutes: 15, businessId },
+    ];
+    const document = { ...SOURCES[0], id: 'guide', businessId, type: 'text' as const, title: 'Guide',
+      content: 'Digitala samtal ersätter inte automatiskt ett fysiskt besök.' };
+    const prompt = 'For a free sample the client supplies their brand name.', revision = 'a'.repeat(64);
+    const base = task({ question, language, history: [] }, { businessId, channel });
+    const identity = { businessId, channel, account: base.scope.providerAccount, conversationId: base.scope.conversationId, eventId: base.eventId };
+    let at = 0;
+    const requirements = spans.map((span, i) => {
+      const start = question.indexOf(span, at); at = start + span.length;
+      return { kind: i ? 'documentary' as const : 'price' as const, start, end: at };
+    });
+    const bound = bindConfiguredSemantic(base.input, { serviceMention: 'Video Consultation', attributes: ['price'], otherNeeds: true, requirements }, businessId, services);
+    assert.ok(bound.ok, JSON.stringify(bound));
+    assert.equal(bound.contract.requirements?.length, 3);
+    const semantic = sealConfiguredSemantic(key, identity, base.input, bound.contract);
+    const run = async (audit: 'full' | 'omits_last' | 'omits_last_adds_other' | 'wrong_service' | 'prompt_changed') => {
+      const h = harness({ answer: COMPLETE, verifier: approve(true) }), requests: { input: string; instructions: string }[] = [];
+      let promptRevision = revision;
+      const result = await executeReferenceKnowledgeTask({ ...base, input: { ...base.input, semantic }, publicationV2: true }, h.ctx() as any, async () => true, {
+        ...h.deps, listSources: async () => [document], owner: () => ({ ...h.deps.owner(businessId)!, businessIds: [businessId] }),
+        configuredPolicyAuthority: () => true, inventoryKey: key, inventoryVersion: () => 'i2' as const, groundedDraft: () => true, groundedUnified: () => true,
+        groundedBusinessPrompt: async () => ({ content: prompt, revision: promptRevision }),
+        mixedAuthority: { requirePartition: true, generation: async () => 1, services: async () => services, excluded: () => false, configuredPolicy: () => false,
+          documents: async () => [document], configuredRequest: (candidate, catalog) => {
+            const checked = validateConfiguredSemantic(key, identity, candidate.input, candidate.input.semantic, catalog);
+            return checked.ok ? checked.request : null;
+          } },
+        transport: async raw => {
+          const body = raw as { input: string; instructions: string; text: { format: { name: string } } }, compose = body.text.format.name.includes('compose');
+          requests.push(body);
+          const known = body.input.includes(prompt);
+          const need = (id: string, sentence: number, ref: string) => ({ id, label: 'part', material: ref ? [ref] : [], availability: ref ? 'available' : 'absent',
+            coveredBy: [sentence], verdict: ref ? 'complete' : 'absent_disclosed', missing: [], dependsOn: [] });
+          const needs = [need('A1', 1, audit === 'wrong_service' ? 'S3' : 'S1'), need('A2', 2, 'E1'),
+            ...(audit === 'omits_last' ? [] : [need(audit === 'omits_last_adds_other' ? 'A4' : 'A3', 3, known ? 'E2' : '')])];
+          if (!compose && audit === 'prompt_changed') promptRevision = 'b'.repeat(64);
+          const payload = compose ? { reply: `${lines[0]} ⟦N1|S1⟧ ${lines[1]} ⟦N2|E1⟧ ${known ? `${lines[2]} ⟦N3|E2⟧` : 'NO INFORMATION ⟦N3|⟧'}`,
+            needs: [1, 2, 3].map(n => ({ id: 'N' + n, status: n < 3 || known ? 'answered' : 'absent' })), calculations: [] }
+            : { needs, sentenceVerdicts: 'OOO', calculationVerdicts: '', problems: [], misleadingAsWhole: false, reviewedSentences: 3, reviewedNeeds: needs.length };
+          return { status: 200, json: { id: `resp_${requests.length}`, status: 'completed', model: 'gpt-6.1-sol',
+            output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
+            usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 }, output_tokens_details: { reasoning_tokens: 0 } } } };
+        },
+      });
+      assert.ok(result.admitted);
+      return { requests, result: result.result };
+    };
+    const full = await run('full');
+    assert.equal(full.requests.length, 2, 'one composer and one independent auditor call, as before');
+    for (const request of full.requests) {
+      assert.ok(request.input.includes(prompt), 'approved business information reaches both calls');
+      for (const span of spans) assert.ok(request.input.split('Host-validated')[1]?.includes(JSON.stringify(span).slice(1, -1)), span);
+    }
+    for (const line of lines) assert.ok(full.result?.text.includes(line), line + ' <- ' + full.result?.text);
+    assert.equal((full.result as any).protocol, 'evidence-first-v2');
+    assert.ok((full.result as any).sources.some((pin: { id: string; revision: string }) => pin.id === 'business-prompt:v1' && pin.revision === revision));
+    for (const omitted of ['omits_last', 'omits_last_adds_other'] as const) {
+      const partial = (await run(omitted)).result as any;
+      assert.equal(partial?.protocol, 'evidence-first-partial-v1', omitted);
+      assert.ok(partial.text.includes(lines[0]) && partial.text.includes(lines[1]));
+    }
+    assert.equal((await run('wrong_service')).result, null, 'a price part pinned to another service is refused');
+    assert.equal((await run('prompt_changed')).result, null, 'changed business information is never published');
+  });

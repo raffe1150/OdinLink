@@ -44,6 +44,7 @@ type Example = {
   configuredService?: string; expected?: string[]; forbiddenReply?: string[];
   documents?: string; prompt?: string; lookup?: boolean; calendarFailure?: boolean; auditText?: string; rejectedPolicy?: boolean; usageLimited?: boolean;
   calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean;
+  parts?: { kind: string; firstSegment: number; lastSegment: number }[];
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
 const examples: Example[] = [
@@ -194,6 +195,18 @@ const namesFromDocuments: Example[] = [
     expected: ['لا يوفر AdMotion Studio مواقف مجانية.'], forbiddenReply: ['Garagets infart'] },
 ];
 
+// The live Swedish turn of 2026-12-24: configured facts, a document rule and business information in one message, with routed request parts.
+const combined = (service: string, price: number, minutes: number, currency: string): Example => ({
+  language: 'sv', configuredService: service,
+  question: `Vad kostar ${service} och hur lång tid tar den? Kan ett digitalt samtal ersätta ett besök, och vad behöver ni för ett gratis prov?`,
+  documents: 'Digitala samtal ersätter inte automatiskt ett fysiskt besök.',
+  prompt: 'For a free sample the client supplies their brand name.',
+  parts: [{ kind: 'price', firstSegment: 0, lastSegment: 3 }, { kind: 'duration', firstSegment: 4, lastSegment: 9 },
+    { kind: 'documentary', firstSegment: 10, lastSegment: 16 }, { kind: 'documentary', firstSegment: 17, lastSegment: 24 }],
+  reply: `${service} kostar ${price} ${currency}. ⟦N1|S1⟧ ${service} tar ${minutes} minuter. ⟦N2|S2⟧ Ett digitalt samtal ersätter inte automatiskt ett besök. ⟦N3|E1⟧ För ett gratis prov behöver vi ditt varumärkesnamn. ⟦N4|E2⟧`,
+  needs: [answer(1, 'pris', ['S1']), answer(2, 'tid', ['S2']), answer(3, 'digitalt samtal', ['E1']), answer(4, 'gratis prov', ['E2'])],
+});
+
 function routing(example: Example) {
   const hasBooking = !!(example.bookingOnly || example.bookingSpan);
   const primaryIntent = example.lookup ? 'booking_lookup' : example.bookingOnly ? 'new_booking' : example.bookingSpan ? 'mixed' : 'business_information';
@@ -207,7 +220,7 @@ function routing(example: Example) {
     clarificationCandidates: [],
     evidence: [...(example.lookup ? [{ quote: example.question, intent: 'booking_lookup' }] : !example.bookingOnly ? [{ quote: example.infoSpan ?? example.question, intent: 'business_information' }] : []),
       ...(hasBooking ? [{ quote: example.bookingSpan ?? example.question, intent: 'new_booking' }] : [])],
-    informationRequest: { serviceMention: example.configuredService ?? '', attributes: example.configuredService ? ['price', 'duration'] : [], otherNeeds: false, premise: null, requirements: [] },
+    informationRequest: { serviceMention: example.configuredService ?? '', attributes: example.configuredService ? ['price', 'duration'] : [], otherNeeds: !!example.parts, premise: null, requirements: example.parts ?? [] },
   };
 }
 
@@ -237,7 +250,8 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
   }
   configureCanonicalMessageSpend({ legacyTenant: null, allTenantsFromMs: 1 });
   configureDurablePublicationScope({ attestation: 'tenant-general-v1', entitled: id => id === scope.businessId });
-  t.after(() => { boundary.reset(); configureCanonicalMessageSpend(null); configureDurablePublicationScope(); });
+  t.after(() => { boundary.reset(); configureCanonicalMessageSpend(null); configureDurablePublicationScope();
+    delete process.env.ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION; });
 
   const fakeDb = new FakeKnowledgeDatabase();
   const repository = new FakeKnowledgeLifecycle(fakeDb, Date.now, async () => true);
@@ -317,13 +331,16 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as never);
 
-  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments]) {
+  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments,
+    channel === 'telegram' ? combined('Video Consultation', 300, 60, 'SEK') : combined('Workshop Tune', 1250.5, 45, 'EUR')]) {
     const priorTimingPolicy = process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY;
     const priorTimingTenants = process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS;
     if (example.usageLimited) {
       process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY = 'accuracy-first-v1';
       process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS = String(scope.businessId);
     }
+    if (example.parts) process.env.ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION = ownerScope;
+    else delete process.env.ODINLINK_SEMANTIC_ROUTING_INDEXED_V1_OWNER_CONVERSATION;
     attached = undefined;
     const before = sends.length;
     const readsBefore = lookupReads;
@@ -368,6 +385,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     if (example.question.includes('that service')) assert.ok(task.input.history.some(turn => turn.content.includes('Video Consultation')));
 
     if (example.configuredService) assert.ok(task.input.semantic?.seal, 'production intake seals configured attributes');
+    if (example.parts) assert.equal(task.input.semantic?.requirements?.length, example.parts.length, 'production intake carries the request parts');
     const stages: string[] = [];
     const engineResults: unknown[] = [];
     let published = '';
@@ -385,6 +403,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     const runner = new KnowledgeRunner(repository, async (claimed, context) => {
       const result = await executeReferenceKnowledgeTask(claimed, context, async () => true, {
         listSources: forbidden, configuredPolicyAuthority: () => true, groundedUnified: () => true,
+        ...(example.parts ? { inventoryKey: process.env.P2_CONVERSATION_KEY_SECRET!, inventoryVersion: () => 'i2' as const, groundedDraft: () => true } : {}),
         ...(example.prompt ? { groundedBusinessPrompt: async () => ({
           content: example.prompt!, revision: businessPromptRevision(example.prompt!),
         }) } : {}),

@@ -205,8 +205,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     }
     const required = options.requiredAuditNeeds;
     const audited = checked.value;
-    const missingNeeds = required && audited.needs.every(need => required.includes(need.id))
-      ? required.filter(id => !audited.needs.some(need => need.id === id)) : [];
+    const missingNeeds = (required ?? []).filter(id => !audited.needs.some(need => need.id === id));
     const audit: AuditWire = missingNeeds.length ? { ...audited,
       needs: [...audited.needs, ...missingNeeds.map(id => ({
         id, label: COPY[pack.language].rest, availability: 'partial' as const, verdict: 'not_addressed' as const,
