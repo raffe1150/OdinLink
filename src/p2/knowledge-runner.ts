@@ -266,7 +266,10 @@ export interface GuardedKnowledgeTransport {
   authorize: KnowledgeAuthority;
   resolve(task: KnowledgeTask): Promise<TrustedDeliveryTarget | null>;
   eligible(task: KnowledgeTask, target: TrustedDeliveryTarget): Promise<boolean>;
-  send(target: TrustedDeliveryTarget, text: string, signal: AbortSignal, token?: DeliveryToken): Promise<DeliveryOutcome>;
+  send(target: TrustedDeliveryTarget, text: string, signal: AbortSignal, token?: DeliveryToken, beginDispatch?: () => boolean): Promise<DeliveryOutcome>;
+  /** Declares that send calls beginDispatch synchronously, immediately before its one provider request, and makes no request when it
+   * returns false. Only then can an interrupted send be told apart: never requested (retryable) or possibly accepted (never re-sent). */
+  readonly reportsDispatch?: true;
   /** Declares that send itself calls authorize(task, 'send') after re-reading
    * its target and before any provider request, and that a denial or an
    * authority exception returns DEFINITIVELY_UNSENT, retryable exactly when the
@@ -368,21 +371,30 @@ export async function deliverKnowledge(repository: KnowledgeLifecycleRepository,
     await settle({kind:'DEFINITIVELY_UNSENT',retryable:false});return null;
   }
   let entered=false;
+  // Without the transport's declaration, entering it may already have reached the provider.
+  let dispatched=false;let closed=false;
+  const beginDispatch=()=>{if(closed)return false;dispatched=true;return true;};
+  const interrupted=()=>signal.aborted || Date.now()>=deadlineAt;
+  // Running out of time before the provider request says nothing against the stored answer. A retry repeats every check.
+  const neverRequested:DeliveryOutcome={kind:'DEFINITIVELY_UNSENT',retryable:true};
   try {
-    if(signal.aborted || Date.now()>=deadlineAt || !await step(()=>transport.eligible(task,target)))
+    if(interrupted())return settle(neverRequested);
+    if(!await step(()=>transport.eligible(task,target)))
       return settle({kind:'DEFINITIVELY_UNSENT',retryable:false});
     // A dispatch-authorizing transport performs this exact check closer to the
     // provider request, with the same DEFINITIVELY_UNSENT outcomes.
     if (transport.authorizesDispatch !== true && !await authorized(task))
       return settle({kind:'DEFINITIVELY_UNSENT',retryable:canWithdraw()});
-    if (signal.aborted || Date.now()>=deadlineAt) return settle({kind:'DEFINITIVELY_UNSENT',retryable:false});
+    if (interrupted()) return settle(neverRequested);
     event('send_claimed');entered=true;
-    const outcome=await knowledgeOperation(sendSignal=>transport.send(target!,delivery!.text,sendSignal,token),{signal,deadlineAt,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.deliveryMs,factualResult:true});
+    const outcome=await knowledgeOperation(sendSignal=>transport.send(target!,delivery!.text,sendSignal,token,beginDispatch),{signal,deadlineAt,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.deliveryMs,factualResult:true});
     event('transport_result',outcome.kind);return settle(outcome);
   } catch(error){
-    // Timeouts/exceptions after transport entry can follow remote acceptance.
-    // No retry is authorized, including when settlement itself is unavailable.
-    await settle(entered?{kind:'AMBIGUOUS'}:{kind:'DEFINITIVELY_UNSENT',retryable:false});
+    // Timeouts/exceptions after the provider request can follow remote acceptance.
+    // No retry is authorized then, including when settlement itself is unavailable.
+    // Closing first keeps a send that is still running from starting its request later.
+    closed=true;
+    await settle(entered && (dispatched || transport.reportsDispatch!==true)?{kind:'AMBIGUOUS'}:neverRequested);
     throw error;
   }
 }

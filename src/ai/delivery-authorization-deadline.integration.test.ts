@@ -73,22 +73,26 @@ function harness() {
   let duringExecution: (() => void) | null = null;
   // Hooks run right after the delivery lease is granted: after the claim's authorization, before the send's own.
   let afterClaim: (() => void | Promise<void>) | null = null;
+  // One stalled operation that uses up the whole delivery budget: the nth database read after the delivery claim, or the POST itself.
+  let stallAt = 0, duringPost = 0, claimed = false;
+  const stall = () => { if (latent && claimed && stallAt && --stallAt === 0) offset += KNOWLEDGE_OPERATION_LIMITS.deliveryMs; };
   const db = {
     rpc: async (name: string, args: Record<string, unknown>) => {
       cost(DB_MS);
       const result = await pg.db.rpc(name, args);
+      if (args?.p_command === 'claim_delivery' && result.data) claimed = true;
       if (args?.p_command === 'claim_delivery' && result.data && afterClaim) { const run = afterClaim; afterClaim = null; await run(); }
       return result;
     },
     from: (table: string) => {
       const query: any = pg.db.from(table);
       const then = query.then;
-      query.then = (resolve: any, reject: any) => { cost(DB_MS); return then(resolve, reject); };
+      query.then = (resolve: any, reject: any) => { cost(DB_MS); stall(); return then(resolve, reject); };
       return query;
     },
   };
   const resolver = async (id: number, channel: string) => {
-    cost(DB_MS);
+    cost(DB_MS); stall();
     const current = id === 3 ? connections.get(channel as Native) ?? null : null;
     return current ? structuredClone(current) : null;
   };
@@ -106,6 +110,7 @@ function harness() {
         url.hostname === 'graph.instagram.com' ? 'instagram' : 'messenger';
       const token = url.hostname === 'api.telegram.org' ? url.pathname.split('/')[1].slice(3) : auth.replace('Bearer ', '');
       posts.push({ channel, token, recipient, text: String(body.text?.body ?? body.text ?? body.message?.text) });
+      if (duringPost) { offset += duringPost; duringPost = 0; throw new DOMException('synthetic timeout after the request was written', 'AbortError'); }
       if (ambiguousPost) throw new TypeError('synthetic connection reset after the request was written');
       if (channel === 'telegram') return json({ ok: true, result: { message_id: posts.length, chat: { id: Number(recipient) } } });
       return channel === 'whatsapp' ? json({ messages: [{ id: 'wamid.synthetic' + posts.length }], contacts: [{ wa_id: recipient }] })
@@ -184,7 +189,7 @@ function harness() {
     return { task: finalized!, delivery, recipient };
   };
   const deliver = async (queued: Awaited<ReturnType<typeof queue>>, mode: 'corrected' | 'legacy' = 'corrected') => {
-    passes = 0; latent = true; ops.db = 0; ops.graph = 0;
+    passes = 0; claimed = false; latent = true; ops.db = 0; ops.graph = 0;
     const started = Date.now();
     const parts = mode === 'legacy' ? legacy : runtime;
     try {
@@ -205,6 +210,7 @@ function harness() {
     setOutage: (left: number, kind: 'network' | 'status' = 'network') => { outage = { left, kind }; },
     onExecute: (hook: () => void) => { duringExecution = hook; }, outbox, backoffElapsed,
     onClaim: (hook: () => void | Promise<void>) => { afterClaim = hook; },
+    stallAtRead: (nth: number) => { stallAt = nth; }, delayDuringPost: (ms: number) => { duringPost = ms; },
     setAmbiguousPost: (value: boolean) => { ambiguousPost = value; } };
 }
 
@@ -362,5 +368,48 @@ for (const channel of CHANNELS) {
     assert.equal((await h.deliver(queued)).out?.outcome.kind, 'API_ACCEPTED');
     assert.equal((await h.deliver(queued)).out, null);
     assert.deepEqual(h.posts.map(post => post.text), [ANSWER]);
+  });
+}
+
+// Live Telegram incident 2026-12-24: slow final checks used up the delivery budget before any provider request. The complete answer was
+// recorded as possibly delivered, so it was never sent although most of the turn's own time was left.
+for (const channel of CHANNELS) {
+  const retriedOnce = async (h: ReturnType<typeof harness>, queued: Awaited<ReturnType<ReturnType<typeof harness>['queue']>>, stage: string) => {
+    assert.equal(h.posts.length, 0, stage + ': the budget ended before any provider request');
+    assert.equal(h.outbox(queued.delivery.id).knowledge_state, 'FAILED', stage + ': definitively unsent, so still deliverable');
+    h.backoffElapsed(queued.delivery.id);
+    assert.equal((await h.deliver(queued)).out?.outcome.kind, 'API_ACCEPTED', stage);
+    assert.equal((await h.deliver(queued)).out, null, stage);
+    assert.deepEqual(h.posts.map(post => [post.channel, post.recipient, post.text]), [[channel, queued.recipient, ANSWER]], stage);
+    h.posts.length = 0;
+  };
+  test(`${channel}: a budget that ends at any check between the claim and the provider request sends nothing and the same answer goes out once on retry`, async t => {
+    const h = harness();
+    t.after(() => h.runtime.stop());
+    let nth = 1;
+    for (; nth < 60; nth++) {
+      const queued = await h.queue(channel);
+      h.stallAtRead(nth);
+      const result = await h.deliver(queued);
+      // The first read that comes after the request: everything before it has been stalled once.
+      if (h.posts.length) { h.stallAtRead(0); assert.equal(h.posts.length, 1); assert.equal(result.out?.outcome.kind, 'API_ACCEPTED'); break; }
+      await retriedOnce(h, queued, `final check ${nth}`);
+      assert.equal(h.executions(), nth, 'a retry never asks the model again');
+    }
+    assert.ok(nth > 5 && nth < 60, `every final check was stalled once (${nth - 1})`);
+    t.diagnostic(`${channel}: ${nth - 1} final checks`);
+  });
+
+  test(`${channel}: a budget that ends while the provider request is in flight is never re-sent`, async t => {
+    const h = harness();
+    t.after(() => h.runtime.stop());
+    const queued = await h.queue(channel);
+    h.delayDuringPost(KNOWLEDGE_OPERATION_LIMITS.deliveryMs);
+    await h.deliver(queued);
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.outbox(queued.delivery.id).knowledge_state, 'UNCERTAIN');
+    h.backoffElapsed(queued.delivery.id);
+    for (let attempt = 0; attempt < 2; attempt++) await h.deliver(queued);
+    assert.equal(h.posts.length, 1, 'no duplicate for the customer');
   });
 }

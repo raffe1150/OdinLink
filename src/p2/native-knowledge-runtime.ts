@@ -168,11 +168,11 @@ export class NativeKnowledgeRuntime {
       {businessId:target.businessId!,channel:target.channel,providerAccount:target.providerAccount,conversationId:target.conversationId}:null;
     const matches=(task:KnowledgeTask,target:TrustedDeliveryTarget)=>target.businessId===task.scope.businessId && target.conversationId===task.scope.conversationId &&
       target.taskId===task.id && target.channel===task.scope.channel && target.providerAccount===task.scope.providerAccount;
-    this.transport={authorize:authority,authorizesDispatch:true,
+    this.transport={authorize:authority,authorizesDispatch:true,reportsDispatch:true,
       resolve:async task=>{const r=await this.bindings.resolve(task.scope);return r?{recipient:r.binding.recipient,channel:task.scope.channel,providerAccount:task.scope.providerAccount,
         businessId:task.scope.businessId,conversationId:task.scope.conversationId,taskId:task.id}:null;},
       eligible:async(task,target)=>matches(task,target) && (await this.bindings.resolve(task.scope))?.binding.recipient===target.recipient,
-      send:async(target,text,signal,token)=>{
+      send:async(target,text,signal,token,beginDispatch=()=>true)=>{
         const noSend={kind:'DEFINITIVELY_UNSENT' as const,retryable:false};const scope=targetScope(target);
         if(!scope || signal.aborted || !options.controls().delivery || this.stopped)return noSend;
         const task=await this.repository.get(scope,target.taskId!);if(!task || !matches(task,target) || task.result?.text!==text)return noSend;
@@ -218,7 +218,7 @@ export class NativeKnowledgeRuntime {
           if (!canDispatch()) return false;
           this.event({stage:'native_send_attempt',turnId:task.turnId,channel:task.scope.channel});
           emitDurableTiming(timing, 'channel_dispatch');
-          return canDispatch();
+          return canDispatch() && beginDispatch();
         });
         emitDurableTiming(timing, 'channel_return', { outcome: outcome.kind, durationMs: Date.now() - started });
         this.event({stage:`native_${outcome.kind.toLowerCase()}`,turnId:task.turnId,channel:task.scope.channel});

@@ -278,3 +278,20 @@ test('7A.1 recovery: a progress checkpoint never authorizes repeated paid model 
     }
   }
 });
+for (const declares of [true, false]) for (const begun of [true, false]) test(`a send interrupted ${begun ? 'after' : 'before'} its provider request (${declares ? 'declared' : 'undeclared'} transport)`, async () => {
+  const f = fixture('telegram'); const a = await f.repo.accept(f.scope, 'event', input);
+  const d = (await new KnowledgeRunner(f.repo, execute, 'worker').run(f.scope, a.task!.id))!;
+  const stop = new AbortController(); let release!: () => void; let late: boolean | undefined; let finished!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; }); const done = new Promise<void>(resolve => { finished = resolve; });
+  const t: GuardedKnowledgeTransport = { ...transport(async (_target, _text, _signal, _token, begin) => {
+    if (begun) assert.equal(begin!(), true);
+    stop.abort(); await gate; if (!begun) late = begin!(); finished(); return { kind: 'AMBIGUOUS' };
+  }), ...(declares ? { reportsDispatch: true as const } : {}) };
+  await assert.rejects(deliverKnowledge(f.repo, t, f.scope, a.task!.id, d.id, 'sender', undefined, stop.signal), /knowledge_operation_stopped/);
+  release(); await done;
+  assert.equal(f.db.rows.deliveries.get(d.id)!.state, declares && !begun ? 'FAILED' : 'UNCERTAIN');
+  if (!begun) assert.equal(late, false, 'a send that is still running can no longer start its request');
+  let sends = 0;
+  await deliverKnowledge(f.repo, transport(async () => { sends++; return { kind: 'API_ACCEPTED', providerMessageId: 'id' }; }), f.scope, a.task!.id, d.id, 'sender');
+  assert.equal(sends, declares && !begun ? 1 : 0);
+});

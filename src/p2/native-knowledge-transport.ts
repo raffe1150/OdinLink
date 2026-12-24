@@ -321,11 +321,13 @@ export async function sendNativeKnowledge(c:ResolvedChannelConnection,recipient:
     body={messaging_product:'whatsapp',recipient_type:'individual',to:recipient,type:'text',text:{preview_url:false,body:text}};}
   else {url=`https://${c.provider==='instagram'?'graph.instagram.com':'graph.facebook.com'}/${VERSION}/${c.provider==='instagram'?'me':c.providerAccountId}/messages`;
     body={recipient:{id:recipient},...(c.provider==='messenger'?{messaging_type:'RESPONSE'}:{}),message:{text}};}
+  let requested=false;
   try{
     return await knowledgeOperation(async boundedSignal=>{
     if (boundedSignal.aborted || !canDispatch()) return unsent();
+    requested=true;
     const response=await fetcher(url,{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(body),signal:boundedSignal});
     return classifyNativeSendResponse(c.provider,recipient,response,await response.json().catch(()=>null));
     },{signal,timeoutMs:KNOWLEDGE_OPERATION_LIMITS.sendMs,factualResult:true});
-  }catch{return ambiguous();}
+  }catch{return requested?ambiguous():unsent(true);}
 }
