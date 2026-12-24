@@ -135,6 +135,32 @@ function spatialConnectives(text: string): string {
   });
 }
 
+const TRAVEL = /(?<![\p{L}\p{N}])(?:پیاده|با (?:ماشین|خودرو|اتوبوس|دوچرخه)|رانندگی|فاصله|راه|السير|سير|سيرا|المشي|مشي|مشيا|بالسيارة|بالحافلة|a pie|andando|caminando|en (?:coche|auto|autobús|bicicleta)|zu fuß|fußweg|gehweg|mit dem (?:auto|bus|fahrrad))(?![\p{L}\p{N}])/u;
+const NOT_TRAVEL = /نوبت|رزرو|قرار|تأخیر|تاخیر|دیر|مهلت|هزینه|جریمه|قبل|پیش از|پس از|موعد|حجز|تأخير|تاخير|تأخر|مهلة|رسوم|غرامة|\b(?:citas?|reservas?|retras\w*|tarde|plazo|tarifa\w*|multa|antes|después|termin\w*|buchung\w*|verspät\w*|frist\w*|gebühr\w*|vor|nach)\b/u;
+const PLACE_FA_AR = '(?:در |درب )?(?:(?:ال)?(?:استودیو|استوديو|ستوديو)|سالن|کلینیک|مطب|مغازه|فروشگاه|رستوران|دفتر|ساختمان|پارکینگ|ورودی|خروجی|پذیرش|ایستگاه|محل|ما|المدخل|مدخل|العيادة|الصالون|المتجر|المطعم|المكتب|المبنى|الموقف|المحطة|الاستقبال|(?!max|min)[a-zåäöüé]{3,}(?! [0-9]+ (?:دقیقه|ساعت|روز|دقيقة|دقائق|ساعة|ساعات|يوم|أيام)))(?![\\p{L}\\p{N}])';
+const PLACE_ES = '(?:(?:el|la|nuestro|nuestra) )?(?:estudio|entrada|salida|recepción|clínica|salón|tienda|restaurante|oficina|edificio|local|aparcamiento|estación|puerta)(?![\\p{L}\\p{N}])';
+const PLACE_DE = '(?:zum|zur|zu (?:unserem|unserer|dem|der)) (?:studio|eingang|ausgang|empfang|rezeption|praxis|klinik|salon|geschäft|laden|restaurant|büro|gebäude|parkplatz|parkhaus|bahnhof|haltestelle)(?![\\p{L}\\p{N}])';
+const DESTINATIONS: ReadonlyArray<readonly [RegExp, string]> = [
+  [new RegExp(`(?<![\\p{L}\\p{N}])تا(?= ${PLACE_FA_AR})`, 'gu'), 'به'],
+  [new RegExp(`(?<![\\p{L}\\p{N}])حتى(?= ${PLACE_FA_AR})`, 'gu'), 'نحو'],
+  [new RegExp(`(?<![\\p{L}\\p{N}])hasta(?= ${PLACE_ES})`, 'gu'), 'hacia'],
+  [new RegExp(`(?<![\\p{L}\\p{N}])bis(?= ${PLACE_DE})`, 'gu'), 'hin'],
+];
+const ARABIC_DISTANCE = /(?<![\p{L}\p{N}])على بعد(?= (?:(?:حوالي|حوالى|نحو|قرابة|تقريبا) )?[0-9]+ (?:دقيقة|دقائق|ساعة|ساعات)(?![\p{L}\p{N}]))/gu;
+
+/** How long it takes to reach a named place is a distance, not a limit. "To the studio" (تا, حتى, hasta, bis zu) and the Arabic
+ * "at a distance of" (على بعد) share their words with "up to" and "after". Only a connective that leads to a place is read as a
+ * direction, only in a clause about travel, and never beside an appointment, lateness, deadline or fee. A connective that leads
+ * to a quantity ("up to 5 minutes") stays a limit. Only the parser's copy changes. */
+function travelDistance(text: string): string {
+  return text.replace(/[^.!?؟؛;\n]+/gu, clause => {
+    if (clause.length > 500 || cancellationClaim.test(clause) || NOT_TRAVEL.test(clause)) return clause;
+    const located = clause.replace(ARABIC_DISTANCE, 'على مسافة');
+    if (located === clause && !TRAVEL.test(clause)) return clause;
+    return DESTINATIONS.reduce((current, [connective, direction]) => current.replace(connective, direction), located);
+  });
+}
+
 /** In a descriptive numeric condition, negating an automatic event does not
  * negate the comparison. Consume only closed indicative verb/adverb forms in
  * the parser's copy; leave other negators, quantities and published text intact.
@@ -162,7 +188,7 @@ function parse(input: string, diagnoseBound = false): { constraints: Constraint[
   }
   // German source attribution ("according to the test terms") is not an
   // after-event anchor. Quantified temporal uses of nach remain untouched.
-  const text = spatialConnectives(quotedTemporalNumbers(writtenQuantities(canonical(input)))).replace(/\bnach\s+(?:(?:den|dem|diesen|unseren|fiktiven|vorliegenden|genannten)\s+){0,3}(?:testbedingungen|angaben|informationen|dokumenten|dokument)\b/gu, 'laut Quelle');
+  const text = travelDistance(spatialConnectives(quotedTemporalNumbers(writtenQuantities(canonical(input))))).replace(/\bnach\s+(?:(?:den|dem|diesen|unseren|fiktiven|vorliegenden|genannten)\s+){0,3}(?:testbedingungen|angaben|informationen|dokumenten|dokument)\b/gu, 'laut Quelle');
   const constraints: Constraint[] = [];
   const quantities = [...text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}])([0-9]+(?:[.,][0-9]+)?)\\s+(${Object.keys(units).join('|')})(?![\\p{L}\\p{N}])`, 'gu'))];
   for (const quantity of quantities) {
