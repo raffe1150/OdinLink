@@ -433,6 +433,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     const runner = new KnowledgeRunner(repository, async (claimed, context) => {
       const result = await executeReferenceKnowledgeTask(claimed, context, async () => true, {
         listSources: forbidden, configuredPolicyAuthority: () => true, groundedUnified: () => true,
+        hostAsksToGoOn: candidate => boundary.keptTimeFollowUp(candidate) !== null,
         ...(example.parts ? { inventoryKey: process.env.P2_CONVERSATION_KEY_SECRET!, inventoryVersion: () => 'i2' as const, groundedDraft: () => true } : {}),
         ...(example.prompt ? { groundedBusinessPrompt: async () => ({
           content: example.prompt!, revision: businessPromptRevision(example.prompt!),
@@ -492,16 +493,22 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
         },
       });
       assert.ok(result.admitted && result.result, JSON.stringify({ question: example.question, engineResults, stages }));
-      published = result.result.text;
+      const reply = boundary.withKeptTimeFollowUp(claimed, result.result)!;
+      published = reply.text;
       if (readsConfiguredCancellationPolicy(example.question))
         assert.ok(result.result.sources.some(pin => pin.id === `business-cancellation-configuration:${scope.businessId}`));
-      return result.result;
+      return reply;
     }, 'offline-runner');
     await runner.run(scope, task.id);
     runner.stop();
     assert.deepEqual(stages, ['compose', 'audit']);
     assert.equal(forbiddenCalls, 0);
-    if (example.rejectedCalculation) {
+    if (example.midBooking) {
+      assert.match(published, /^Ja, hissen finns på innergårdens högra sida\.\n\nDu valde .+ kl\. 14:15\. Vill du gå vidare med bokningen\?$/u);
+      const live = boundary.pendingStateSnapshot(session);
+      boundary.seedPending(session, { ...live, chosenOfferedStart: undefined } as never);
+      assert.equal(boundary.keptTimeFollowUp(task), null, 'the closing question follows the live booking state');
+    } else if (example.rejectedCalculation) {
       assert.match(published, /costs 500 SEK/);
       assert.match(published, /remaining budget/);
       assert.doesNotMatch(published, /600 SEK/);

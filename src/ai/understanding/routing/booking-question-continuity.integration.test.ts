@@ -11,8 +11,8 @@ const { SemanticRoutingRuntime, readSemanticRoutingConfig } = await import('./ru
 
 const R = '46700000001';
 type Channel = 'telegram' | 'whatsapp' | 'instagram' | 'messenger';
-type Reading = Readonly<{ primary: string; secondary?: string[]; info?: string; book?: string; confirmation?: string; affirmative?: boolean; mutation?: boolean }>;
-const read = (m: string, r: Reading, language: string) => ({ primaryIntent: r.primary, secondaryIntents: r.secondary ?? [], confidence: 0.95,
+type Reading = Readonly<{ primary: string; secondary?: string[]; info?: string; book?: string; confirmation?: string; affirmative?: boolean; mutation?: boolean; confidence?: number }>;
+const read = (m: string, r: Reading, language: string) => ({ primaryIntent: r.primary, secondaryIntents: r.secondary ?? [], confidence: r.confidence ?? 0.95,
   requestsMutation: r.mutation ?? false, asksInformation: !!r.info, confirmation: r.confirmation ?? 'none', continuesActiveBooking: r.primary !== 'business_information',
   language, resolvedQuestion: m, referencesResolved: false, languageSwitch: false,
   bookingRequest: { serviceMention: '', affirmative: r.affirmative ?? true },
@@ -84,6 +84,36 @@ for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as cons
   });
 }
 
+const UNCLEAR: Record<string, Reading> = { unclear: { primary: 'clarification', affirmative: false }, 'small talk': { primary: 'general_conversation', affirmative: false },
+  'low confidence': { primary: 'booking_continuation', confidence: 0.2 } };
+for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as const) for (const [language, [book, info, yes]] of Object.entries(languages))
+  for (const [name, reading] of Object.entries(UNCLEAR)) test(`${channel}/${language}: a plain "yes" read as ${name} still goes on, and books nothing`, async t => {
+    const kept = await play(t, channel, language, [[`${book} ${info}`, mixed(book, info)], [yes, reading]]);
+    assert.equal(kept.states[1].status, 'awaiting_confirmation', kept.perTurn[1].join(' ')); assert.equal(Date.parse(kept.states[1].dateTime), Date.parse(chosen));
+    assert.match(kept.perTurn[1].join(' '), /14:15|١٤:١٥|۱۴:۱۵/u); assert.equal(kept.actions, 0);
+    const paused = await play(t, channel, language, [[info, QUESTION(info)], [yes, reading]]);
+    assert.ok(!paused.states[1].continuationPaused); assert.equal(paused.states[1].dateTime ?? null, null); assert.equal(paused.actions, 0);
+  });
+
+for (const channel of ['telegram', 'whatsapp'] as const) {
+  for (const [name, reading] of Object.entries(UNCLEAR)) {
+    test(`${channel}: a "yes" read as ${name} never confirms a selected time`, async t => {
+      const r = await play(t, channel, 'sv', [[languages.sv[1], QUESTION(languages.sv[1])], [languages.sv[2], reading]], { status: 'awaiting_confirmation', dateTime: chosen,
+        selectedSlotEnd: plus(chosen), customerName: 'Sara Test', customerPhone: '0701740605' });
+      assert.equal(r.states[1].status, 'awaiting_confirmation'); assert.ok(r.perTurn[1].length); assert.equal(r.actions, 0);
+    });
+    test(`${channel}: a "yes" read as ${name} cannot bring back a booking the customer stopped`, async t => {
+      const r = await play(t, channel, 'sv', [['Jag vill inte boka något just nu.', { primary: 'general_conversation', affirmative: false }], [languages.sv[2], reading]]);
+      assert.equal(r.states[1].stoppedByCustomer, true); assert.equal(r.states[1].status, 'awaiting_time_selection');
+      assert.equal(r.states[1].dateTime ?? null, null); assert.doesNotMatch(r.perTurn[1].join(' '), /14:\d\d/u); assert.equal(r.actions, 0);
+    });
+  }
+  for (const words of ['Tack!', 'Ja, men inte den tiden.', 'Vad menar du?']) test(`${channel}: "${words}" read as unclear does not go on by itself`, async t => {
+    const [b1, i1] = languages.sv, r = await play(t, channel, 'sv', [[`${b1} ${i1}`, mixed(b1, i1)], [words, UNCLEAR.unclear]]);
+    assert.equal(r.states[1].status, 'awaiting_time_selection'); assert.equal(r.states[1].dateTime ?? null, null); assert.equal(r.actions, 0);
+  });
+}
+
 for (const channel of ['telegram', 'whatsapp'] as const) {
   const [book, info, yes] = languages.sv;
   test(`${channel}: a conditional choice is not kept`, async t => {
@@ -128,3 +158,10 @@ for (const channel of ['telegram', 'whatsapp'] as const) {
     assert.equal(Date.parse(r.states[1].dateTime), Date.parse(offers[2])); assert.equal(r.actions, 0);
   });
 }
+
+test('the closing question names the kept time in every language and claims no booking', () => {
+  const texts = Object.keys(languages).map(language => b.keptTimeQuestion(language, '2026-12-28T14:15:00+01:00'));
+  assert.equal(texts[0], 'Du valde måndag 28 december kl. 14:15. Vill du gå vidare med bokningen?');
+  assert.equal(new Set(texts).size, 6);
+  for (const text of texts) { assert.match(text, /14:15.*[?؟]$/u); assert.doesNotMatch(text, /booked|confirmed|bokad|bekräftad|gebucht|bestätigt|reservad|confirmad|رزرو شد|تأیید شد|تم الحجز|مؤكد/iu); }
+});

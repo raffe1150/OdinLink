@@ -6436,7 +6436,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     ...(serviceInventory ? { serviceInventory } : {}),
     ...(bookingServiceId ? { bookingServiceId } : {}),
     message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: indexed ? 'indexed-v1' : true } : {}),
-    context: { activeBooking: conversation.booking, ...routingBookingContext(pending) },
+    context: { activeBooking: conversation.booking, ...routingBookingContext(pending, routedText) },
     conversation,
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
@@ -6525,6 +6525,7 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           listSources:businessId=>knowledgeService.list(businessId),
           configuredPolicyAuthority:t=>referenceConfiguredPolicyDecision(t,tenantConfig),
           groundedUnified:groundedOwnerSelected,
+          hostAsksToGoOn:t=>keptTimeFollowUp(t)!==null,
           groundedBusinessPrompt: async (id, signal) => {
             const snapshot = await readKnowledgeBusinessPrompt(supabase!, id, signal);
             if (!snapshot) return null;
@@ -6577,13 +6578,13 @@ function getNativeKnowledgeRuntime():NativeKnowledgeRuntime|null {
           } : {}),
           diagnostic:event=>runOptionalDiagnostic(()=>console.info('[ReferenceKnowledge]',JSON.stringify(event)))});
         engineSelected(reference.admitted,'refusal' in reference?reference.refusal:undefined);
-        if(reference.admitted) return reference.result;
+        if(reference.admitted) return withKeptTimeFollowUp(task,reference.result);
         if (metaOwnerCanarySpendActive() || mixedSelected && task.input.semantic?.otherNeeds) return null;
       } else engineSelected();
       // A sealed mixed partition cannot be handled by the legacy single-source executor.
       if (task.input.semantic?.requirements) return null;
       runOptionalDiagnostic(() => durableTiming('executor_invoked', { engine: 'evidence_first_v2' }));
-      return executeDurableKnowledgeTask(task,context,normalizeBusinessConfig(data),current);
+      return withKeptTimeFollowUp(task,await executeDurableKnowledgeTask(task,context,normalizeBusinessConfig(data),current));
       };
       if (task.scope.channel !== 'telegram') return runMetaOwnerDurable(task, hostedNativeKnowledge!.bindings, execute, metaRolloutConfiguration(), true);
       if (!ownerTelegramCanaryEnabled()) return execute();
@@ -6938,9 +6939,42 @@ function markStoppedByCustomer(pending: any): void {
   delete pending.chosenOfferedStart;
 }
 /** Context for the routing policy from authoritative booking state only. */
-function routingBookingContext(pending: any) {
+function routingBookingContext(pending: any, message: string) {
   return { resumable: pending?.pausedForInformation === true || Boolean(pending?.chosenOfferedStart),
+    plainYes: isPositiveBookingConfirmation(message),
     choosesOfferedTime: (words: string) => Boolean(offeredTimeChoice(words, pending)) };
+}
+/** Questions answered later by the durable runtime while a chosen time waits: which conversation, and which time. In memory only: after a
+ * restart the answer simply ends without the closing question, and "yes" still goes on with the booking. */
+const keptTimeQuestions = new Map<string, Readonly<{ sessionId: string; start: string }>>();
+const keptTimeKey = (scope: KnowledgeTask['scope'], eventId: string) =>
+  JSON.stringify([scope.businessId, scope.channel, scope.providerAccount, scope.conversationId, eventId]);
+function rememberKeptTimeQuestion(scope: KnowledgeTask['scope'], eventId: string, sessionId: string, start: string): void {
+  if (keptTimeQuestions.size >= 1000) keptTimeQuestions.delete(keptTimeQuestions.keys().next().value!);
+  keptTimeQuestions.set(keptTimeKey(scope, eventId), { sessionId, start });
+}
+/** The closing question for an answer given while a chosen time waits, from the live booking state; null when that no longer holds. It names
+ * the customer's own choice and claims neither availability nor a booking. */
+function keptTimeFollowUp(task: Pick<KnowledgeTask, 'scope' | 'eventId' | 'input'>): string | null {
+  const kept = keptTimeQuestions.get(keptTimeKey(task.scope, task.eventId)), pending = kept && pendingBookings[kept.sessionId];
+  if (!pending || String(pending.businessId) !== String(task.scope.businessId) || pending.chosenOfferedStart !== kept.start || pending.continuationPaused ||
+      pending.status !== 'awaiting_time_selection' || isPendingBookingExpired(pending) || !findOwnedOfferedSlot(pending, kept.start)) return null;
+  return keptTimeQuestion(task.input.language.toLowerCase().split('-')[0], kept.start);
+}
+function keptTimeQuestion(language: string, start: string): string {
+  const { dateText: day, timeText: time } = formatLocalizedDateTime(start, language);
+  if (language === 'sv') return `Du valde ${day} kl. ${time}. Vill du gå vidare med bokningen?`;
+  if (language === 'de') return `Sie haben ${day} um ${time} Uhr gewählt. Möchten Sie mit der Buchung fortfahren?`;
+  if (language === 'es') return `Elegiste el ${day} a las ${time}. ¿Quieres continuar con la reserva?`;
+  if (language === 'fa') return `شما ${day} ساعت ${time} را انتخاب کردید. رزرو را ادامه بدهیم؟`;
+  if (language === 'ar') return `اخترت ${day} الساعة ${time}. هل تريد متابعة الحجز؟`;
+  return `You chose ${day} at ${time}. Would you like to go on with the booking?`;
+}
+/** Adds the closing question to a verified answer. Other result kinds carry their own sealed text and stay as they are. */
+function withKeptTimeFollowUp<T extends Readonly<{ protocol: string; text: string }>>(task: KnowledgeTask, result: T | null): T | null {
+  if (!result || !['evidence-first-v2', 'evidence-first-partial-v1'].includes(result.protocol)) return result;
+  const followUp = keptTimeFollowUp(task);
+  return followUp ? { ...result, text: `${result.text}\n\n${followUp}` } : result;
 }
 /** The one offered time these words choose while a new booking waits for that choice. */
 function offeredTimeChoice(words: string, pending: any): OwnedOfferedSlot | null {
@@ -20972,7 +21006,7 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
   const spendKey = inbound ? routingSpendKey({ businessId: businessIdForSpend, channel: params.platformName, account: inbound.account, eventId: inbound.eventId }) : undefined;
   const routed = await routing.route({ businessId: Number(getBusinessIdFromConfig(params.businessConfig)), channel: params.platformName, ...(spendKey ? { spendKey } : {}),
     conversationId: String(params.recipientUserId || ''), turnKey: `${params.customerMessageAt || ''}|${crypto.createHash('sha256').update(routedText).digest('hex')}`,
-    message: routedText, signal: nativeKnowledgeTiming()?.signal, context: { activeBooking: conversation.booking, ...routingBookingContext(pending) }, conversation,
+    message: routedText, signal: nativeKnowledgeTiming()?.signal, context: { activeBooking: conversation.booking, ...routingBookingContext(pending, routedText) }, conversation,
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, params.businessConfig), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   return semanticRouteScope.run({ text: routedText, decision: routed?.applied ?? null,
@@ -21558,6 +21592,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           const attachment:KnowledgeInput={question,language:informationLanguage,
             history:(knowledgeState?.history || []).filter(h=>['user','assistant'].includes(h.role)),...(interpretation?{interpretation}:{})};
           const semantic = configuredSemanticForAttachment(nativeAsync.admission, attachment, businessConfig);
+          if (chosenOffer) rememberKeptTimeQuestion(nativeAsync.admission.scope, nativeAsync.admission.eventId, sessionId, chosenOffer.start);
           await nativeAsync.runtime.attach(nativeAsync.admission,semantic?{...attachment,semantic}:attachment);
         } catch {
           runOptionalDiagnostic(()=>console.error('[AsyncKnowledge]',{stage:'attachment_outcome_unknown'}));
@@ -40510,6 +40545,10 @@ export const priority1hUnifiedEngineTestBoundary = {
         : null,
     };
   },
+  /** What the durable runtime adds to an answer given while a chosen time waits. Test-only. */
+  keptTimeFollowUp: (task: KnowledgeTask) => keptTimeFollowUp(task),
+  withKeptTimeFollowUp,
+  keptTimeQuestion,
   pendingStateSnapshot(sessionId: string) {
     if (process.env.NODE_ENV !== "test") throw new Error("Priority 1H test boundary is test-only");
     return pendingBookings[sessionId] ? structuredClone(pendingBookings[sessionId]) : null;

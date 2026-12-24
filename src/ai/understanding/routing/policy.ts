@@ -7,6 +7,8 @@ export type RoutingContext = Readonly<{
   resumable?: boolean;
   /** Authoritative state check: these exact words choose one of the times this conversation was offered. */
   choosesOfferedTime?: (words: string) => boolean;
+  /** The whole message is a plain "yes" (host-detected): no time, condition, other wish or refusal in it. */
+  plainYes?: boolean;
 }>;
 /** Existing deterministic signals, reported for comparison and fallback. */
 export type LegacySignals = Readonly<{ knowledgeAdmitted: boolean; explicitAction: boolean }>;
@@ -67,6 +69,10 @@ const decision = (lane: RouteLane, knowledge: RouteDecision['knowledge'], preser
 export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext, _legacy: LegacySignals): RouteDecision {
   if (outcome.kind !== 'ok') return legacy(`unavailable:${outcome.reason}`);
   const u = outcome.value, active = context.activeBooking;
+  // A plain "yes" while the booking waits only because a question was answered goes on with it, also when the classifier finds it unclear or
+  // merely social. The booking shows its current step again; nothing is chosen, confirmed or booked by this.
+  if (active && context.resumable && context.plainYes && (u.confidence < ROUTING_MIN_CONFIDENCE || ['clarification', 'general_conversation'].includes(u.primaryIntent)))
+    return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'plain_yes_resumes_booking'), continuesBooking: true as const });
   if (u.confidence < ROUTING_MIN_CONFIDENCE) return legacy('low_confidence');
   const intents = new Set<RoutingIntent>([u.primaryIntent, ...u.secondaryIntents]);
   const hasInfo = [...intents].some(i => INFORMATION_INTENTS.has(i));

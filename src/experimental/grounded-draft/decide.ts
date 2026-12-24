@@ -21,7 +21,7 @@ export type Decision = Readonly<{ outcome: Outcome; text: string | null; needs: 
   requiresSnapshot: boolean; misleading: boolean }>;
 
 export function decide(sentences: readonly Sentence[], gateOk: ReadonlySet<number>, audit: AuditWire, calculations: readonly Calculation[],
-  pack: AuthorityPack): Decision {
+  pack: AuthorityPack, hostAsksToGoOn = false): Decision {
   const verdict = (i: number) => audit.sentenceVerdicts[i - 1];
   const rejectedCalcs = new Set(calculations.filter((_, i) => audit.calculationVerdicts[i] !== 'O').map(c => c.id));
   for (let previous = -1; previous !== rejectedCalcs.size;) {
@@ -64,7 +64,9 @@ export function decide(sentences: readonly Sentence[], gateOk: ReadonlySet<numbe
   const statedSentences = new Set(audit.needs.filter(a => stated(res.get(a.id)!)).flatMap(a => a.coveredBy));
   const anyStated = statedSentences.size > 0;
   // Social sentences accompany a published answer; they are never published alone.
-  const published = sentences.filter(x => publishable.has(x.index) && (statedSentences.has(x.index) || x.social && anyStated));
+  // When the host adds its own closing question about the booking, a social question here would only ask the same thing twice.
+  const published = sentences.filter(x => publishable.has(x.index) && (statedSentences.has(x.index) || x.social && anyStated) &&
+    !(hostAsksToGoOn && x.social && /[?؟]\s*$/u.test(x.text)));
 
   // A need the sources only partly answer is complete only with a statement of what is missing; add the fixed notice when no
   // published limitation sentence (no references) covers it.

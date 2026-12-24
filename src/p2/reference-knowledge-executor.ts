@@ -508,6 +508,8 @@ export type ReferenceExecutorDeps = Readonly<{
     read: (businessId: number, signal: AbortSignal) => Promise<CancellationPolicySnapshot | null>;
   }>;
   /** Authenticated tenant-owned factual settings, separate from uploaded documents. */
+  /** The host will end this task's reply with its own question about the waiting booking. */
+  hostAsksToGoOn?: (task: KnowledgeTask) => boolean;
   groundedBusinessPrompt?: (businessId: number, signal: AbortSignal) => Promise<Readonly<{ content: string; revision: string }> | null>;
   /** Operations and configured policies whose evidence is owned outside the catalog/document pack. */
   groundedExcluded?: (task: KnowledgeTask) => boolean;
@@ -597,6 +599,7 @@ async function executeGroundedUnified(task: KnowledgeTask, context: Parameters<K
       history: task.input.history, sources: records, ...(bound || parts.length ? { serviceHint: resolved!.serviceName } : {}),
       ...(resolved?.booking ? { activeBookingService: resolved.serviceName } : {}), ...(cancellationPolicy ? { cancellationPolicy } : {}), catalog: { businessId: task.scope.businessId, services } }, {
       catalogOnly: records.length === 0,
+      ...(deps.hostAsksToGoOn?.(task) ? { hostAsksToGoOn: true } : {}),
       ...(sealedCatalogOnly ? { configuredFactScope: (_pack, row) =>
         bound && !bound.otherNeeds && row.serviceId === bound.serviceId && row.serviceName === bound.serviceName.trim() &&
         bound.attributes.includes(row.attribute) ? task.input.question : null } : {}),

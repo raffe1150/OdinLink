@@ -37,6 +37,8 @@ export type GroundedOptions = Readonly<{
   currentSourceIds: () => Promise<readonly string[]>;
   /** One repair attempt after a rejected candidate. Default OFF. A paid repair needs its own reviewed reservation design (README). */
   repair?: boolean;
+  /** The host ends the reply with its own question about the waiting booking; social questions in the draft are left out. */
+  hostAsksToGoOn?: boolean;
   /** Catalog-only host adapter: no documentary claims or absence are publishable by its witness. */
   catalogOnly?: boolean;
   /** A host-sealed request restricts the rows eligible for projection and supplies the exact premise scope. */
@@ -241,7 +243,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       if (!audit.needs.some(need => need.availability === 'available' && need.verdict === 'complete' &&
         need.coveredBy.includes(index) && refs.every(ref => need.material.includes(ref)))) verified.delete(index);
     }
-    const decision = decide(sentences, verified, audit, [...wire.calculations], pack);
+    const decision = decide(sentences, verified, audit, [...wire.calculations], pack, options.hostAsksToGoOn === true);
     if (audit.misleadingAsWhole || decision.needs.some(need => need.resolution.startsWith('withheld')))
       diagnostics.push({ stage: 'audit', code: 'AUDIT_REVIEW', sentences: audit.sentenceVerdicts, calculations: audit.calculationVerdicts,
         cited: sentences.map(sentence => sentence.refs), problems: audit.problems.map(({ sentence, type }) => ({ sentence, type })),
@@ -250,7 +252,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
     if (audit.misleadingAsWhole) {
       const facts = options.configuredWhenMisleading && configuredFactsOnly(sentences, verified, audit, pack, options.configuredWhenMisleading);
       if (facts) {
-        const reduced = decide(facts.sentences, facts.verified, facts.audit, [], pack);
+        const reduced = decide(facts.sentences, facts.verified, facts.audit, [], pack, options.hostAsksToGoOn === true);
         if (reduced.text !== null) return { decision: reduced, audit: facts.audit, codes: ['MISLEADING_AS_WHOLE'], ...base, sentences: facts.sentences,
           calculations: [], problems: audit.problems, missing: [] };
       }
