@@ -94,7 +94,7 @@ import { captureCancellationSettings, cancellationInformationFingerprint, hasCan
   type CancellationCoverage, type CancellationInformationFailure } from './src/ai/cancellation-information';
 import { bindCancellationCoverage, type GroundedCancellationProposition } from './src/ai/cancellation-coverage';
 import { isCancellationInformationRequested, readCancellationPolicy, cancellationPolicyFingerprint, cancellationGroundingConfig,
-  cancellationFee, cancellationConfirmationCurrent, cancellationConsentAfter, cancellationMessageTime, renderCancellationConfirmation, CANCELLATION_POLICY_GUIDANCE,
+  cancellationFee, cancellationConfirmationCurrent, cancellationConsentAfter, cancellationMessageTime, renderCancellationConfirmation, renderCancellationReasonQuestion, CANCELLATION_POLICY_GUIDANCE,
   withCancellationDelivery, pendingCancellationDelivery, cancellationDeliveryTextComplete, cancellationProviderAcknowledged,
   validCancellationEtag, cancellationUncertainReply,
   type CancellationConfirmation, type CancellationSubject } from './src/ai/cancellation-policy';
@@ -9325,13 +9325,8 @@ function formatCancellationDisabled(language: string): string {
   return "This business has not enabled automatic cancellation. Please contact the team for help. 🙏";
 }
 
-function formatCancellationReasonQuestion(language: string): string {
-  if (language === "fa") return "دلیل لغو چیست؟ لطفاً خیلی کوتاه بنویسید.";
-  if (language === "sv") return "Varför vill du avboka? Svara gärna mycket kort.";
-  if (language === "de") return "Warum möchten Sie stornieren? Bitte kurz antworten.";
-  if (language === "es") return "¿Por qué quieres cancelar? Responde muy brevemente.";
-  if (language === "ar") return "ما سبب الإلغاء؟ أجب باختصار شديد.";
-  return "Why would you like to cancel? Please answer very briefly.";
+function formatCancellationReasonQuestion(language: string, subject: CancellationSubject | null, businessConfig: any): string {
+  return renderCancellationReasonQuestion(subject, language, businessConfig?.timezone);
 }
 
 function normalizeCancellationReason(text?: string): string {
@@ -25633,7 +25628,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         return true;
       }
       rememberCancellationContext(sessionId, rememberedAppointment.appointment, lockedLanguage, businessConfig);
-      await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage));
+      await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage, cancellationSubject(rememberedAppointment.appointment), businessConfig));
       return true;
     }
 
@@ -25883,7 +25878,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
             return true;
           }
           rememberCancellationContext(sessionId, selection.appointment, lockedLanguage, businessConfig);
-          await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage));
+          await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage, cancellationSubject(selection.appointment), businessConfig));
           return true;
         }
         if (rescheduleRequested || activeSelectionContext.intent === "reschedule") {
@@ -26176,7 +26171,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           lockedLanguage,
           businessConfig
         );
-        await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage));
+        await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage, cancellationSubject(recoveredAppointment.appointment), businessConfig));
         return true;
       }
 

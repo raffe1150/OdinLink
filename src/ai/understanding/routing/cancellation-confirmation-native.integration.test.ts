@@ -1,3 +1,4 @@
+import { renderCancellationReasonQuestion } from '../../cancellation-policy';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test, { type TestContext } from 'node:test';
@@ -227,6 +228,8 @@ for (const [language, text] of naturalRequests) {
     const f = fixture(t, row, 'lookup', { text, intent: 'cancellation' });
     await f.turn(text);
     assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason', f.replies.join('\n'));
+    assert.equal(f.replies.at(-1), renderCancellationReasonQuestion(boundary.cancellationState(f.sessionId)!.appointment, language, 'Europe/Stockholm'));
+    assert.match(f.replies.at(-1)!, /[\d۰-۹٠-٩]{2}:[\d۰-۹٠-٩]{2}/u, 'the question names the appointment that was found');
     assert.deepEqual(f.actions, []);
     assert.deepEqual(f.state(), { calendarExists: true, databaseStatus: 'booked' });
   });

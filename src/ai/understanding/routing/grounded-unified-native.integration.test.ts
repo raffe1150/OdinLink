@@ -465,6 +465,8 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
           const body = raw as { input: string; text: { format: { name: string } } };
           const compose = body.text.format.name.includes('compose');
           stages.push(compose ? 'compose' : 'audit');
+          assert.equal((raw as { instructions: string }).instructions.includes('The booking system handles the offered time'), !!example.midBooking,
+            'only an answer next to a chosen time leaves the booking step to the host');
           assert.match(body.input, new RegExp(`Response language: ${example.language} `));
           if (!compose && example.reply.includes('[[fact]]')) {
             const auditReply = body.input.split('Reply sentences to audit')[1]?.split('Calculations:')[0] ?? '';

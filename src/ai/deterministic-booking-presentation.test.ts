@@ -341,3 +341,13 @@ describe('deterministic booking-tone presentation', () => {
     }
   });
 });
+
+it('the labelled booking facts start on their own line in every language and tone', () => {
+  for (const language of BOOKING_PRESENTATION_LANGUAGES) for (const tonePreset of TONE_PRESETS) for (let i = 0; i < 6; i++) {
+    const text = renderDeterministicBookingConfirmation(language, { name: `Sara ${i}`, phone: '0701740605', service: 'Golden video', date: 'måndag 28 december 2026', time: '14:15' },
+      { ...professionalFormal, tonePreset });
+    const line = text.split('\n').find(row => row.includes('Golden video'))!;
+    assert.match(line, /^[^:.!—]+: Golden video$/u, `${language}/${tonePreset}: ${text}`);
+    assert.doesNotMatch(text, /—\s*$|\{facts\}/mu);
+  }
+});

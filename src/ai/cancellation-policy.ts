@@ -125,6 +125,32 @@ export function cancellationMessageTime(value: unknown, unit: 1 | 1000, now = Da
 }
 
 const locales = BOOKING_DATE_LOCALES;
+/** Asks why, naming the appointment that was found so the customer can see it is the right one. It cancels nothing and states no fee. */
+export function renderCancellationReasonQuestion(subject: Pick<CancellationSubject, 'start' | 'service'> | null, language: string,
+  timezone = 'Europe/Stockholm'): string {
+  const lang = locales[language] ? language : 'en', at = new Date(subject?.start ?? '');
+  const ask: Record<string, string> = {
+    en: 'May I ask why you’d like to cancel?', sv: 'Får jag fråga varför du vill avboka?', de: 'Darf ich fragen, warum Sie stornieren möchten?',
+    es: '¿Puedo preguntarte por qué quieres cancelar?', fa: 'می‌توانم بپرسم چرا می‌خواهید لغو کنید؟', ar: 'هل يمكنني معرفة سبب الإلغاء؟',
+  };
+  if (!Number.isFinite(at.getTime())) return ask[lang];
+  let date: string, time: string;
+  try {
+    date = at.toLocaleDateString(locales[lang], { timeZone: timezone, weekday: 'long', day: 'numeric', month: 'long' });
+    time = at.toLocaleTimeString(locales[lang], { timeZone: timezone, hour: '2-digit', minute: '2-digit', hour12: false });
+  } catch { return ask[lang]; }
+  const service = String(subject?.service || '').replace(/[\r\n]/gu, ' ').trim().slice(0, 120);
+  const found: Record<string, string> = {
+    en: `I found your appointment${service && ` for ${service}`} on ${date} at ${time}.`,
+    sv: `Jag hittade din tid${service && ` för ${service}`} ${date} kl. ${time}.`,
+    de: `Ich habe Ihren Termin${service && ` für ${service}`} am ${date} um ${time} Uhr gefunden.`,
+    es: `He encontrado tu cita${service && ` para ${service}`} el ${date} a las ${time}.`,
+    fa: `نوبت شما${service && ` برای ${service}`} را در ${date} ساعت ${time} پیدا کردم.`,
+    ar: `وجدت موعدك${service && ` لخدمة ${service}`} يوم ${date} الساعة ${time}.`,
+  };
+  return `${found[lang]} ${ask[lang]}`;
+}
+
 export function renderCancellationConfirmation(subject: CancellationSubject, policy: CancellationPolicy,
   language: string, feeApplies: boolean, timezone = 'Europe/Stockholm'): string | null {
   if (!locales[language] || !subject.appointmentId || !subject.eventId || !subject.businessId ||

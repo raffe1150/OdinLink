@@ -624,7 +624,9 @@ export function renderDeterministicBookingConfirmation(
   const stableFacts = JSON.stringify(facts);
   const template = selectVariant(naturalToneLexicons[lang].confirmation[tone.tonePreset], 'confirmation', lang, tone, stableFacts);
   const factsBlock = localized.balanced(facts);
-  const body = template.replace('{facts}', () => factsBlock);
+  // The labelled facts always start on their own line, after a complete lead sentence.
+  const body = template.replace(/^(.*?)(?:(\s*—)|([.!:]))?(\s*)\{facts\}$/su, (_whole, lead: string, dash: string | undefined, end: string | undefined, gap: string) =>
+    lead ? `${lead}${dash ? '.' : end ?? ''}${gap.includes('\n') ? gap : '\n'}${factsBlock}` : factsBlock);
   const detailedTail = tone.responseLength === 'detailed' ? `\n${localized.detailedTail}` : localized.detailedTail;
   return finishPresentation(body, detailedTail, tone, lang, Object.values(facts));
 }
