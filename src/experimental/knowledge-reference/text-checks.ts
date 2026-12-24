@@ -171,8 +171,19 @@ export function languageEvidence(text: string, language: Language): LanguageEvid
   return own > 0 && own >= best ? 'consistent' : 'uncertain';
 }
 
+const LATIN_WORD = /[\p{Script=Latin}\p{M}]+/gu;
+/** A Persian or Arabic sentence spells a street, garage or business name exactly as its source does. Those copied names say nothing about
+ * the language of the sentence, so a short correct sentence is judged by its remaining words. Only words the cited source itself writes with
+ * a capital letter count as names; ordinary foreign words, and names the source does not contain, are still weighed. */
+function withoutCopiedNames(text: string, language: Language, citedSource: readonly string[]): string {
+  if (language !== 'fa' && language !== 'ar' || !citedSource.length) return text;
+  const names = new Set(citedSource.flatMap(source => normalizeText(source).match(LATIN_WORD) ?? []).filter(word => /^\p{Lu}/u.test(word)));
+  const prose = normalizeText(text).replace(LATIN_WORD, word => names.has(word) ? ' ' : word);
+  return /\p{Script=Arabic}/u.test(prose) ? prose : text;
+}
+
 /** Deterministic gate: rejects only objective script errors and positive evidence of another language. */
-export const languagePlausible = (text: string, language: Language): boolean => {
-  const e = languageEvidence(text, language);
+export const languagePlausible = (text: string, language: Language, citedSource: readonly string[] = []): boolean => {
+  const e = languageEvidence(withoutCopiedNames(text, language, citedSource), language);
   return e === 'consistent' || e === 'uncertain';
 };

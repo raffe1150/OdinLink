@@ -110,3 +110,19 @@ test('quantities vs positions: ordinals ("first visit") are not quantities; digi
   assert.deepEqual([...numbersIn('بیش از ۱۵ دقیقه', ['fa'], false, true)], [15]);
   assert.deepEqual([...numbersIn('Vid första besöket.', ['sv'])], [1], 'claims still count ordinals (numeric fidelity of statements)');
 });
+
+test('names copied from the cited passage do not make a Persian or Arabic sentence foreign', () => {
+  const source = ['Garagets infart ligger på Stjärngatan 14.', 'För besökare som kommer med bil finns ett parkeringsgarage som kallas Nordpark.', 'AdMotion Studio erbjuder inte gratis parkering.', 'Besökare ska använda porten märkt Aurora 7.'];
+  for (const [text, l] of [['يقع مدخل المرآب في Stjärngatan 14.', 'ar'], ['يقع مدخل مرآب Nordpark في Stjärngatan 14.', 'ar'], ['لا يوفر AdMotion Studio مواقف مجانية.', 'ar'],
+    ['ورودی در Stjärngatan 14 است.', 'fa'], ['ورودی پارکینگ Nordpark در Stjärngatan 14 است.', 'fa'], ['AdMotion Studio پارکینگ رایگان ندارد.', 'fa']] as [string, any][]) {
+    assert.ok(!languagePlausible(text, l), `${text}: only the cited source identifies the names`);
+    assert.ok(languagePlausible(text, l, source), text);
+  }
+});
+test('a cited source never excuses text in another language or script', () => {
+  const source = ['Garagets infart ligger på Stjärngatan 14.', 'Der Eingang befindet sich im Innenhof.', 'The entrance is in the courtyard of AdMotion Studio.'];
+  for (const [text, l] of [['Garagets infart ligger på Stjärngatan 14.', 'ar'], ['Der Eingang befindet sich im Innenhof.', 'fa'], ['The entrance is in the courtyard of AdMotion Studio.', 'ar'],
+    ['المدخل infart ligger på Stjärngatan 14.', 'ar'], ['ورودی befindet sich im Innenhof.', 'fa'], ['ورودی در Kungsgatan 14 است.', 'fa'], ['AdMotion Studio Stjärngatan', 'ar'],
+    ['لطفاً برای اولین مراجعه حدود ده دقیقه زودتر برسید و تأییدیه رزرو را همراه داشته باشید.', 'ar'], ['The entrance is in the courtyard and you should follow the signs.', 'es'],
+    ['يقع مدخل المرآب في Stjärngatan 14.', 'sv']] as [string, any][]) assert.ok(!languagePlausible(text, l, source), text);
+});

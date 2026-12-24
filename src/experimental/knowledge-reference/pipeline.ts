@@ -168,7 +168,7 @@ export function checkUnit(unit: AnswerUnit, corpus: PinnedCorpus, language: Lang
     if (citation.quote.replace(/\s+/gu, ' ').trim().length < MIN_QUOTE_CHARS) return { code: 'CITATION_QUOTE_TOO_SHORT', detail: `citation:${i}` };
     if (!quoteOccursIn(citation.quote, source.modelContent)) return { code: 'CITATION_QUOTE_NOT_FOUND', detail: `citation:${i}` };
   }
-  if (!languagePlausible(unit.text, language)) return { code: 'UNIT_LANGUAGE_MISMATCH' };
+  if (!languagePlausible(unit.text, language, unit.citations.map(c => c.quote))) return { code: 'UNIT_LANGUAGE_MISMATCH' };
   const evidenceNumbers = numbersIn(unit.citations.map(c => c.quote).join(' \n '), ALL_LANGUAGES, true);
   // Quantities only (digits and cardinal number words). Ordinal WORDS ("first", "primero", "erste", "اول") are positions that double
   // as adverbs ("describe it first" = "beforehand"; genuine Stage B es-conv-t1 lost a correct unit to "primero" = 1). Whether a stated

@@ -134,7 +134,8 @@ export function gateSentences(sentences: readonly Sentence[], compose: ComposeWi
     if (x.text.length > LIMITS.sentenceChars) fail(x.index, 'SENTENCE_TOO_LONG');
     if (disclosesProtected(x.text, pack.corpus.protectedTokens)) fail(x.index, 'SECRET');
     const languageText = withoutServiceLabels(x.text, pack);
-    if (!languagePlausible(languageText, pack.language)) fail(x.index, 'LANGUAGE_IMPLAUSIBLE');
+    const citedText = x.refs.flatMap(ref => pack.corpus.evidence.byRef.get(ref)?.text ?? []);
+    if (!languagePlausible(languageText, pack.language, citedText)) fail(x.index, 'LANGUAGE_IMPLAUSIBLE');
     if (x.needs.some(n => !needIds.has(n))) fail(x.index, 'NEED_UNKNOWN');
     const stated = groundedNumbers(languageText, pack.language);
     const currencyCodes = currencies(x.text);

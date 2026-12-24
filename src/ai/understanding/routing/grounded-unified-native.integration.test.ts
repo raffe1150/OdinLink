@@ -178,6 +178,22 @@ const repairBudget: Example = {
   ],
 };
 
+// A street, garage or business name keeps its own spelling in a Persian or Arabic answer. Copied from the cited passage, it is not foreign text;
+// a sentence left in the document's language still is.
+const parkingGuide = 'Garagets infart ligger på Stjärngatan 14. Från garaget tar det ungefär fem minuter att gå till studions entré. AdMotion Studio erbjuder inte gratis parkering.';
+const namesFromDocuments: Example[] = [
+  { language: 'ar', question: 'كم تبعد مواقف السيارات عن الاستوديو سيرًا على الأقدام، وأين مدخل الموقف؟', documents: parkingGuide,
+    reply: 'يبعد المرآب حوالي 5 دقائق سيرًا على الأقدام عن مدخل الاستوديو. ⟦N1|E2⟧ يقع مدخل المرآب في Stjärngatan 14. ⟦N2|E1⟧',
+    needs: [answer(1, 'المسافة', ['E2']), answer(2, 'موقع مدخل الموقف', ['E1'])] },
+  { language: 'fa', question: 'ورودی پارکینگ کجاست و آیا پارکینگ رایگان است؟', documents: parkingGuide,
+    reply: 'ورودی در Stjärngatan 14 است. ⟦N1|E1⟧ AdMotion Studio پارکینگ رایگان ندارد. ⟦N2|E3⟧',
+    needs: [answer(1, 'محل ورودی', ['E1']), answer(2, 'هزینهٔ پارکینگ', ['E3'])] },
+  { language: 'ar', question: 'هل الموقف مجاني؟ وأين يقع مدخله؟', documents: parkingGuide,
+    reply: 'لا يوفر AdMotion Studio مواقف مجانية. ⟦N1|E3⟧ Garagets infart ligger på Stjärngatan 14. ⟦N2|E1⟧',
+    needs: [answer(1, 'رسوم الموقف', ['E3']), answer(2, 'موقع المدخل', ['E1'])],
+    expected: ['لا يوفر AdMotion Studio مواقف مجانية.'], forbiddenReply: ['Garagets infart'] },
+];
+
 function routing(example: Example) {
   const hasBooking = !!(example.bookingOnly || example.bookingSpan);
   const primaryIntent = example.lookup ? 'booking_lookup' : example.bookingOnly ? 'new_booking' : example.bookingSpan ? 'mixed' : 'business_information';
@@ -301,7 +317,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as never);
 
-  for (example of channel === 'telegram' ? examples : [repairExample, repairBudget]) {
+  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments]) {
     const priorTimingPolicy = process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY;
     const priorTimingTenants = process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS;
     if (example.usageLimited) {
