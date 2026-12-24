@@ -28,9 +28,9 @@ function fixture(t: TestContext, language: string, options: { starts?: string[];
   const rows = (options.starts ?? FIVE).map((start, i) => row(start, i + 1));
   if (options.justBooked) rows[options.justBooked.position - 1].customer_name = options.justBooked.name;
   const visible = [...rows, ...(options.foreign ? [row(options.foreign, 99, '46799999999')] : [])];
-  const events = visible.map(r => ({ id: r.id.replace('row', 'event'), status: 'confirmed', start: { dateTime: r.start_time }, end: { dateTime: r.end_time },
+  const events = visible.map(r => ({ id: r.id.replace('row', 'event'), etag: '"1"', status: 'confirmed', start: { dateTime: r.start_time }, end: { dateTime: r.end_time },
     extendedProperties: { private: { platform: channel, userId: r.user_id, businessId: '77' } } }));
-  if (options.busy) events.push({ id: 'busy', status: 'confirmed', start: { dateTime: at(options.busy) }, end: { dateTime: new Date(Date.parse(at(options.busy)) + 30 * 60_000).toISOString() },
+  if (options.busy) events.push({ id: 'busy', etag: '"1"', status: 'confirmed', start: { dateTime: at(options.busy) }, end: { dateTime: new Date(Date.parse(at(options.busy)) + 30 * 60_000).toISOString() },
     extendedProperties: { private: { platform: channel, userId: 'someone-else', businessId: '77' } } });
   const replies: string[] = [], moves: string[] = [];
   let intent = 'reschedule', routed = 0, lookups = 0;
@@ -58,7 +58,7 @@ function fixture(t: TestContext, language: string, options: { starts?: string[];
       updateAppointment: async (id: string, start: string, duration: number) => { const e = events.find(e => e.id === id)!; moves.push(`${id} ${start}`);
         e.start.dateTime = new Date(start).toISOString(); e.end.dateTime = new Date(Date.parse(start) + duration * 60_000).toISOString(); return { success: true }; } },
     updateAppointmentRow: async (a: any, start: string, end: string) => { const r = rows.find(r => r.id === a.id)!; Object.assign(r, { start_time: start, end_time: end }); return { ...r }; },
-    recordAppointment: forbidden, cancelAppointmentRow: forbidden,
+    recordAppointment: forbidden, cancelAppointmentRow: forbidden, loadCancellationConfig: async (id: string) => ({ id, allowCancellation: true, googleCalendarId: 'cal' }),
   } as never);
   const session = incidentSession(boundary, channel, RECIPIENT);
   if (options.justBooked) {
@@ -275,3 +275,69 @@ test('a question or thanks about the just-completed booking is still answered ab
   assert.notEqual(r.phase, 'awaiting_reschedule_confirmation', r.reply);
   assert.deepEqual(f.moves, []);
 });
+
+// The live Telegram conversation of 2026-12-24, 03:15: right after moving one appointment, "cancel one of my appointments" silently took the
+// moved one. The appointment last discussed is meant only when the customer points at nothing else.
+const CHANGE_WORDS: Record<string, { one: string; time: string; name: (n: string) => string; it: string; moveName: (n: string) => string; reason: string; yes: string; reasonWithTime: string }> = {
+  fa: { one: 'می‌خوام یکی از نوبت‌هام رو لغو کنم', time: 'نوبت ۲۸ دسامبر ساعت ۱۱:۰۰ رو لغو کن', name: n => `نوبت ${n} رو لغو کن`, it: 'لغوش کن', moveName: n => `نوبت ${n} رو به ساعت ۱۶:۰۰ همون روز منتقل کن`, reason: 'برنامه‌ام عوض شده', yes: 'بله', reasonWithTime: 'ساعت ۱۸:۴۵ جلسه دارم' },
+  ar: { one: 'أريد إلغاء أحد مواعيدي', time: 'أريد إلغاء موعد 28 ديسمبر الساعة 11:00', name: n => `أريد إلغاء موعد ${n}`, it: 'أريد إلغاء موعدي', moveName: n => `أريد نقل موعد ${n} إلى الساعة 16:00 في نفس اليوم`, reason: 'تغيرت خططي', yes: 'نعم', reasonWithTime: 'لدي اجتماع الساعة 18:45' },
+  sv: { one: 'Jag vill avboka en av mina tider', time: 'Avboka min tid den 28 december kl 11:00', name: n => `Avboka tiden för ${n}`, it: 'Avboka den', moveName: n => `Flytta tiden för ${n} till 16:00 samma dag`, reason: 'Mina planer har ändrats', yes: 'Ja', reasonWithTime: 'Jag har möte 18:45' },
+  en: { one: 'I want to cancel one of my appointments', time: 'Cancel my appointment on 28 December at 11:00', name: n => `Cancel the appointment for ${n}`, it: 'Cancel it', moveName: n => `Move the appointment for ${n} to 16:00 the same day`, reason: 'My plans changed', yes: 'Yes', reasonWithTime: 'I have a meeting at 18:45' },
+  de: { one: 'Ich möchte einen meiner Termine absagen', time: 'Stornieren Sie meinen Termin am 28. Dezember um 11:00', name: n => `Stornieren Sie den Termin von ${n}`, it: 'Stornieren Sie den Termin', moveName: n => `Verschieben Sie den Termin von ${n} auf 16:00 am selben Tag`, reason: 'Meine Pläne haben sich geändert', yes: 'Ja', reasonWithTime: 'Ich habe um 18:45 eine Besprechung' },
+  es: { one: 'Quiero cancelar una de mis citas', time: 'Cancela mi cita del 28 de diciembre a las 11:00', name: n => `Cancela la cita de ${n}`, it: 'Cancela la cita', moveName: n => `Cambia la cita de ${n} a las 16:00 el mismo día`, reason: 'Mis planes cambiaron', yes: 'Sí', reasonWithTime: 'Tengo una reunión a las 18:45' },
+};
+const heldStart = (f: ReturnType<typeof fixture>) => new Date((boundary.cancellationState(f.session) as any)?.appointment?.start ?? 0).toISOString();
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) for (const { language, named, vague } of LANGUAGES) {
+  const w = CHANGE_WORDS[language], NAME = JUST_BOOKED[language].name;
+  const moved = async (t: TestContext) => {
+    const f = fixture(t, language, { channel, justBooked: { position: 4, name: NAME } });
+    Object.assign(incidentConfig, { allowCancellation: true, googleCalendarId: 'cal' });
+    await f.say(named); await f.say(w.yes, 'confirmation');
+    assert.deepEqual(f.moves, SECOND_MOVED);
+    return f;
+  };
+  test(`${channel}/${language}: "one of my appointments" after a move asks which one, to cancel and to move`, async t => {
+    const f = await moved(t);
+    const cancel = await f.say(w.one, 'cancellation');
+    assert.ok(isList(cancel.reply), cancel.reply);
+    const chosen = await f.say('4', 'booking_continuation');
+    assert.match(String(chosen.phase), /cancellation_reason/u, chosen.reply);
+    assert.ok(heldStart(f).startsWith('2026-12-28T1'), heldStart(f));
+    const move = await f.say(vague);
+    assert.ok(isList(move.reply), `while a reason is awaited: ${move.reply}`);
+  });
+  test(`${channel}/${language}: "move one of my appointments" after a move asks which one`, async t => {
+    const f = await moved(t), move = await f.say(vague);
+    assert.ok(isList(move.reply), move.reply);
+    assert.deepEqual(f.moves, SECOND_MOVED);
+  });
+  for (const request of [w.time, w.name(NAME)]) test(`${channel}/${language}: "${request}" cancels that one, not the appointment last discussed`, async t => {
+    const f = await moved(t);
+    const r = await f.say(request, 'cancellation');
+    assert.match(String(r.phase), /cancellation_reason/u, r.reply);
+    assert.ok(heldStart(f).startsWith('2026-12-28T10:00'), heldStart(f));
+    const confirm = digits((await f.say(w.reason, 'booking_continuation')).reply);
+    assert.ok(confirm.includes('28') && confirm.includes('11:00') && !confirm.includes('17:00'), confirm);
+  });
+  test(`${channel}/${language}: a named customer is moved, not the appointment last discussed`, async t => {
+    const f = await moved(t);
+    const r = await f.say(w.moveName(NAME));
+    assert.equal(r.phase, 'awaiting_reschedule_confirmation', r.reply);
+    await f.say(w.yes, 'confirmation');
+    assert.deepEqual(f.moves, [...SECOND_MOVED, 'event-4 2026-12-28T16:00:00+01:00']);
+  });
+  test(`${channel}/${language}: "one of my appointments" with a single appointment goes on with that one`, async t => {
+    const f = fixture(t, language, { channel, starts: ['2026-12-28T11:00'] });
+    Object.assign(incidentConfig, { allowCancellation: true, googleCalendarId: 'cal' });
+    const r = await f.say(w.one, 'cancellation');
+    assert.match(String(r.phase), /cancellation_reason/u, r.reply);
+    assert.ok(heldStart(f).startsWith('2026-12-28T10:00'), heldStart(f));
+  });
+  test(`${channel}/${language}: "cancel it" still means the appointment last discussed, and a reason may contain a time`, async t => {
+    const f = await moved(t);
+    const r = await f.say(w.it, 'cancellation');
+    assert.match(String(r.phase), /cancellation_reason/u, r.reply);
+    const confirm = digits((await f.say(w.reasonWithTime, 'booking_continuation')).reply);
+    assert.ok(confirm.includes('17:00') && confirm.includes('23'), confirm);
+  });
+}

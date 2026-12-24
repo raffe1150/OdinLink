@@ -5827,6 +5827,8 @@ function ownedCancellationContext(owner: AppointmentStateOwner) {
 }
 
 function isCancellationReasonReply(context: CancellationContext, text: string): boolean {
+  // "One of my appointments" may be a new request rather than the reason for this one; the conversation router decides.
+  if (leavesAppointmentOpen(text)) return false;
   return context.awaitingReason && !/[?؟]/u.test(text) && !isInvalidCancellationReason(text) && !isThanksOnlyText(text) &&
     !isBusinessInformationQuestion(text) && !isExplicitBusinessActionRequest(text);
 }
@@ -8439,10 +8441,22 @@ function appointmentListPosition(text: string): { index: number; rest: string } 
   return ordinals.length === 1 ? ordinals[0] : null;
 }
 
+/** "One of my appointments" or "my other appointment" leaves open which one, so the appointment last discussed is not the answer. */
+const LEAVES_APPOINTMENT_OPEN = new RegExp([
+  String.raw`\b(?:one|another|any) of (?:my|our) |\b(?:my|our) other (?:appointment|booking|reservation|time)`,
+  String.raw`\ben(?:a)? av (?:mina|våra) |\bmin andra (?:tid|bokning)`,
+  String.raw`\beine[nmrs]? (?:meiner|unserer|von meinen) |\bmeine?n? andere[nr]? (?:termin|buchung)`,
+  String.raw`\buna? de (?:mis|nuestr[ao]s) |\bmi otr[ao] (?:cita|reserva|turno)`,
+  String.raw`یکی از (?:این |اون |آن )?(?:نوبت|وقت|رزرو|قرار|ملاقات)|(?:نوبت|وقت|رزرو|قرار) (?:دیگه|دیگر|اون یکی)(?: ?(?:ام|م))(?!\p{L})`,
+  String.raw`(?:احد|احدى|احدی|واحد من|واحدة من|واحده من) (?:مواعيدي|مواعیدی|المواعيد|حجوزاتي|الحجوزات)|(?:موعدي|حجزي) (?:الاخر|الثاني)`,
+].join("|"), "iu");
+const leavesAppointmentOpen = (text: string) => LEAVES_APPOINTMENT_OPEN.test(normalizeLocalizedDigits(text).normalize("NFKC")
+  .replace(/[\u064b-\u065f\u0670]/gu, "").replace(/[أإ]/gu, "ا").replace(/[\u200c\s]+/gu, " "));
+
 /** The complete name on the chosen appointment, not a fragment that happens to occur in it. */
 const namesListedCustomer = (text: string, appointment: any) => {
   const name = normalizeAppointmentSelectionText(appointment?.customerName);
-  return name.length >= 4 && ` ${normalizeAppointmentSelectionText(text)} `.includes(` ${name} `);
+  return name.length >= 3 && ` ${normalizeAppointmentSelectionText(text)} `.includes(` ${name} `);
 };
 
 function selectAppointmentFromText(
@@ -18035,6 +18049,9 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
     ? fallbackRescheduleConfirmation(getRescheduleReplyLanguage(preparedReschedule), preparedReschedule.selectedNewStartTime, String(preparedReschedule.appointment?.start || ""))
     : null;
   if (raw === reschedulePrompt) return raw;
+  // The exact server-rendered cancellation confirmation names the appointment being cancelled, which need not be the one booked last.
+  const preparedCancellation = getCancellationContext(sessionId)?.confirmation;
+  if (preparedCancellation?.language === language && preparedCancellation.reply === raw) return raw;
 
   const recentCompleted = getRecentCompletedBooking(sessionId);
   const completedSupport = completedBookingSupportTurns[sessionId];
@@ -18085,10 +18102,8 @@ function guardCustomerFacingReply(sessionId: string, reply: string, fallbackLang
   if (information?.sessionId === sessionId && information.manifest?.text === raw && !containsWebOperationSuccess(raw)) return raw;
   if (nativeIntakeScope.getStore()?.managedReply?.catalogText === raw && !containsWebOperationSuccess(raw)) return raw;
 
-  // Only the exact server-rendered cancellation confirmation is preserved.
-  const cancellation = getCancellationContext(sessionId);
+  // Only the exact server-rendered cancellation receipt is preserved.
   if (pendingCancellationDelivery() && cancellationDeliveryTextComplete(raw)) return raw;
-  if (cancellation?.confirmation?.language === language && cancellation.confirmation.reply === raw) return raw;
 
   // Configured service names and customer-supplied identity values can legitimately
   // be in another language. Integrity checks above still validate the raw reply;
@@ -22230,6 +22245,37 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     chatLanguages[sessionId] = entryStrongLanguage;
     pending = null;
   }
+  // A request to cancel or move is about the appointment the customer points at. The one last discussed is meant only when nothing else is.
+  const requestedChange = ["cancellation", "reschedule"].includes(normalizedRequest.intent) ? normalizedRequest.intent
+    : isCancellationIntent(text) ? "cancellation" : isRescheduleIntent(text) ? "reschedule" : null;
+  // A message already accepted as the awaited reason or answer belongs to the open cancellation.
+  if (!pending && requestedChange && semanticRouteScope.getStore()?.decision?.reason !== "owned_cancellation_reply") {
+    const activeCancellation = getCancellationContext(sessionId), activeReschedule = getRescheduleContext(sessionId);
+    const held = (activeCancellation || activeReschedule || getAppointmentContext(sessionId))?.appointment;
+    const processing = activeCancellation?.lastOperation === "processing" || activeReschedule?.lastOperation === "updating";
+    let pointsElsewhere = Boolean(held && !processing && leavesAppointmentOpen(text));
+    if (held && !processing && !pointsElsewhere && !(activeReschedule && requestedChange === "reschedule")) {
+      const otherTime = requestedChange === "cancellation" && namesAppointmentTime(text) && appointmentsNamedByTime(text, [held]).length === 0;
+      // While a reason is awaited, a time may belong to the reason; then only another real appointment at that time counts.
+      if (otherTime && !activeCancellation) pointsElsewhere = true;
+      else if (!namesListedCustomer(text, held)) {
+        try {
+          const found = (await findOwnedAppointmentForMutation(getCalendarAdapter(businessConfig), { lookupPath: "unified_mutation_other_appointment" },
+            recipientUserId, platformName, businessConfig, appointmentTurnNow)).result?.appointments;
+          const list = Array.isArray(found) ? found.filter(Boolean) : [];
+          pointsElsewhere = list.some((appointment: any) => namesListedCustomer(text, appointment)) || otherTime && appointmentsNamedByTime(text, list).length > 0;
+        } catch {
+          // Unknown stays unknown: the held appointment is still named in full before anything changes.
+        }
+      }
+    }
+    if (pointsElsewhere) {
+      clearCancellationContext(sessionId);
+      clearRescheduleContext(sessionId);
+      clearAppointmentSelectionContext(sessionId);
+      delete appointmentContexts[sessionId];
+    }
+  }
   let entryRescheduleContext = getRescheduleContext(sessionId);
   let entryCancellationContext = getCancellationContext(sessionId);
   let entryOperation = resolveAuthoritativeOperation({
@@ -25333,6 +25379,17 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       rememberAppointmentContext(sessionId, lookupResult, language, currentAppointmentStateOwner);
       rememberedAppointment = getAppointmentContext(sessionId);
 
+      if (!rememberedAppointment && cancellationRequested && !rescheduleRequested) {
+        // The request itself may already name one of them; the reason and the full confirmation still follow.
+        const listed = getAppointmentSelectionContext(sessionId);
+        const named = listed ? selectAppointmentFromText(text, listed.appointments) : null;
+        if (named?.type === "one" && (named.by !== "identity" || namesListedCustomer(text, named.appointment))) {
+          clearAppointmentSelectionContext(sessionId);
+          appointmentContexts[sessionId] = { appointment: named.appointment, savedAt: Date.now(), language };
+          rememberedAppointment = getAppointmentContext(sessionId);
+        }
+      }
+
       if (!rememberedAppointment) {
         const selectionContext = getAppointmentSelectionContext(sessionId);
         if (selectionContext) {
@@ -25342,7 +25399,10 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           if (rescheduleRequested) {
             const source = resolveRescheduleSource(text, selectionContext.appointments);
             if (source) return continueSelectedReschedule(source.appointment, source.destinationText, language);
+            const byName = rescheduleRequest?.source && namesAppointmentTime(rescheduleRequest.source) ? []
+              : selectionContext.appointments.filter((appointment: any) => namesListedCustomer(text, appointment));
             const destinationText = rescheduleRequest?.target ?? text;
+            if (byName.length === 1) return continueSelectedReschedule(byName[0], namesAppointmentTime(destinationText) ? destinationText : null, language);
             if (namesAppointmentTime(destinationText)) selectionContext.destinationText = destinationText;
           }
         } else {
