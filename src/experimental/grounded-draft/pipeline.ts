@@ -241,18 +241,20 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       if (!audit.needs.some(need => need.availability === 'available' && need.verdict === 'complete' &&
         need.coveredBy.includes(index) && refs.every(ref => need.material.includes(ref)))) verified.delete(index);
     }
+    const decision = decide(sentences, verified, audit, [...wire.calculations], pack);
+    if (audit.misleadingAsWhole || decision.needs.some(need => need.resolution.startsWith('withheld')))
+      diagnostics.push({ stage: 'audit', code: 'AUDIT_REVIEW', sentences: audit.sentenceVerdicts, calculations: audit.calculationVerdicts,
+        cited: sentences.map(sentence => sentence.refs), problems: audit.problems.map(({ sentence, type }) => ({ sentence, type })),
+        needs: audit.needs.map(({ id, availability, verdict, material, coveredBy, dependsOn, missing }) =>
+          ({ id, availability, verdict, material, coveredBy, dependsOn, missing: missing.length })) });
     if (audit.misleadingAsWhole) {
-      diagnostics.push({ stage: 'audit', code: 'MISLEADING_REVIEW', sentences: audit.sentenceVerdicts, calculations: audit.calculationVerdicts,
-        problems: audit.problems.map(({ sentence, type }) => ({ sentence, type })),
-        needs: audit.needs.map(({ id, availability, verdict }) => ({ id, availability, verdict })) });
       const facts = options.configuredWhenMisleading && configuredFactsOnly(sentences, verified, audit, pack, options.configuredWhenMisleading);
       if (facts) {
-        const decision = decide(facts.sentences, facts.verified, facts.audit, [], pack);
-        if (decision.text !== null) return { decision, audit: facts.audit, codes: ['MISLEADING_AS_WHOLE'], ...base, sentences: facts.sentences,
+        const reduced = decide(facts.sentences, facts.verified, facts.audit, [], pack);
+        if (reduced.text !== null) return { decision: reduced, audit: facts.audit, codes: ['MISLEADING_AS_WHOLE'], ...base, sentences: facts.sentences,
           calculations: [], problems: audit.problems, missing: [] };
       }
     }
-    const decision = decide(sentences, verified, audit, [...wire.calculations], pack);
     const codes: DecisionCode[] = decision.misleading ? ['MISLEADING_AS_WHOLE'] : decision.outcome === 'fallback' ? ['NOTHING_VERIFIED'] : [];
     return { decision, audit, codes, ...base, calculations: wire.calculations.filter(c => !gate.failures.some(f => f.code === 'CALC_INVALID' && f.detail === c.id)),
       problems: audit.problems, missing: audit.needs.flatMap(n => n.missing) };

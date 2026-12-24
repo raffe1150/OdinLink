@@ -1274,6 +1274,7 @@ test('unified production executor verifies another tenant corpus, preserves docu
 // host's words, unless the auditor doubts that price or that service.
 const MISLEADING = {
   misleading: { sentenceVerdicts: 'OOO', problems: [] },
+  incomplete_sample: { sentenceVerdicts: 'OOO', problems: [] },
   misleading_document: { sentenceVerdicts: 'OXO', problems: [{ sentence: 2, type: 'scope', note: 'private auditor note' }] },
   misleading_price: { sentenceVerdicts: 'XOO', problems: [{ sentence: 1, type: 'number', note: 'private auditor note' }] },
   misleading_service: { sentenceVerdicts: 'OXO', problems: [{ sentence: 2, type: 'wrong_service', note: 'private auditor note' }] },
@@ -1333,11 +1334,12 @@ for (const [language, spans, lines] of COMBINED) for (const channel of ['telegra
             coveredBy: [sentence], verdict: ref ? 'complete' : 'absent_disclosed', missing: [], dependsOn: [] });
           const needs = [need('A1', 1, audit === 'wrong_service' ? 'S3' : 'S1'), need('A2', 2, 'E1'),
             ...(audit === 'omits_last' ? [] : [need(audit === 'omits_last_adds_other' ? 'A4' : 'A3', 3, known ? 'E2' : '')])];
+          if (audit === 'incomplete_sample') Object.assign(needs[2], { verdict: 'incomplete', missing: ['private auditor note'] });
           if (!compose && audit === 'prompt_changed') promptRevision = 'b'.repeat(64);
           const payload = compose ? { reply: `${lines[0]} ⟦N1|S1⟧ ${lines[1]} ⟦N2|E1⟧ ${known ? `${lines[2]} ⟦N3|E2⟧` : 'NO INFORMATION ⟦N3|⟧'}`,
             needs: [1, 2, 3].map(n => ({ id: 'N' + n, status: n < 3 || known ? 'answered' : 'absent' })), calculations: [] }
             : { needs, sentenceVerdicts: 'OOO', calculationVerdicts: '', problems: [], misleadingAsWhole: false, reviewedSentences: 3, reviewedNeeds: needs.length,
-              ...(audit in MISLEADING ? { ...MISLEADING[audit as keyof typeof MISLEADING], misleadingAsWhole: true } : {}) };
+              ...(audit in MISLEADING ? { ...MISLEADING[audit as keyof typeof MISLEADING], misleadingAsWhole: audit !== 'incomplete_sample' } : {}) };
           return { status: 200, json: { id: `resp_${requests.length}`, status: 'completed', model: 'gpt-6.1-sol',
             output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
             usage: { input_tokens: 3000, output_tokens: 200, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 3000 }, output_tokens_details: { reasoning_tokens: 0 } } } };
@@ -1364,6 +1366,16 @@ for (const [language, spans, lines] of COMBINED) for (const channel of ['telegra
     assert.equal((await run('prompt_changed')).result, null, 'changed business information is never published');
     assert.doesNotMatch(full.requests[1].instructions.split('host-validated request parts')[1], /misleadingAsWhole/u,
       'an imperfect partition is no reason to reject the whole reply');
+    const passageRules = /approved customer-facing business information.*neither a conflict nor missing information\./u;
+    const [forComposer, forAuditor] = full.requests.map(request => passageRules.exec(request.instructions)?.[0]);
+    assert.ok(forComposer && forComposer === forAuditor, 'composer and auditor judge business information by the same rules');
+    const withheld = await run('incomplete_sample');
+    assert.equal((withheld.result as any)?.protocol, 'evidence-first-partial-v1');
+    assert.ok(withheld.result!.text.includes(lines[1]) && !withheld.result!.text.includes(lines[2]), 'an incomplete part stays withheld');
+    const reviewed = withheld.events.find(event => event.stage === 'grounded_unified' && event.phase === 'result') as any;
+    assert.deepEqual(reviewed.diagnostics.find((entry: any) => entry.code === 'AUDIT_REVIEW')?.needs[2],
+      { id: 'A3', availability: 'available', verdict: 'incomplete', material: ['E2'], coveredBy: [3], dependsOn: [], missing: 1 });
+    assert.ok(!JSON.stringify(reviewed).includes('private auditor note'), 'content-free diagnostics');
     for (const kind of ['misleading', 'misleading_document'] as const) {
       const { result, events } = await run(kind);
       assert.equal((result as any)?.protocol, 'evidence-first-partial-v1', kind);
@@ -1372,7 +1384,7 @@ for (const [language, spans, lines] of COMBINED) for (const channel of ['telegra
       for (const line of [lines[1], lines[2]]) assert.ok(!result!.text.includes(line), 'no other rejected sentence is published');
       assert.ok(result!.text.split('\n\n').length > 1, 'the rest is disclosed as unverified: ' + result!.text);
       const logged = JSON.stringify(events.find(event => event.stage === 'grounded_unified' && event.phase === 'result'));
-      assert.match(logged, /MISLEADING_REVIEW/u);
+      assert.match(logged, /AUDIT_REVIEW/u);
       for (const hidden of ['private auditor note', question, ...lines]) assert.ok(!logged.includes(hidden), 'content-free diagnostics');
     }
     for (const kind of ['misleading_price', 'misleading_service'] as const) assert.equal((await run(kind)).result, null, kind);

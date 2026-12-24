@@ -126,10 +126,11 @@ export type Diagnostic =
   | Readonly<{ stage: StageRole; code: 'failed' | 'truncated' | 'NO_SENTENCES' }>
   | Readonly<{ stage: 'gate'; sentence: number; code: GateCode; numberOrigin?: 'latest_message' | 'unmatched' | 'malformed' }>
   | Readonly<{ stage: 'coverage' | 'consistency'; code: 'AUDIT_COVERAGE_INCOMPLETE' | 'AUDIT_INCONSISTENT'; detail: string }>
-  /** Why the auditor called the whole reply misleading: fixed codes and positions only. */
-  | Readonly<{ stage: 'audit'; code: 'MISLEADING_REVIEW'; sentences: string; calculations: string;
+  /** Why the auditor withheld a need or the whole reply: fixed codes, positions and this turn's reference ids only. */
+  | Readonly<{ stage: 'audit'; code: 'AUDIT_REVIEW'; sentences: string; cited: readonly (readonly string[])[]; calculations: string;
     problems: readonly Readonly<{ sentence: number; type: typeof PROBLEM_TYPES[number] }>[];
-    needs: readonly Readonly<{ id: string; availability: AuditNeed['availability']; verdict: AuditNeed['verdict'] }>[] }>
+    needs: readonly Readonly<{ id: string; availability: AuditNeed['availability']; verdict: AuditNeed['verdict'];
+      material: readonly string[]; coveredBy: readonly number[]; dependsOn: readonly string[]; missing: number }>[] }>
   | Readonly<{ stage: 'input' | 'decision' | 'publication'; code: DecisionCode }>;
 export type GroundedResult = Readonly<{
   outcome: Outcome;
