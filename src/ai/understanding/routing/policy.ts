@@ -3,6 +3,10 @@ import { BOOKING_INTENTS, INFORMATION_INTENTS, MUTATION_INTENTS, type RoutingInt
 /** Channel-independent context. Only booking-state facts; no message content. */
 export type RoutingContext = Readonly<{
   activeBooking: null | Readonly<{ phase: string; awaitingConfirmation: boolean }>;
+  /** The booking waits only because the customer asked something in between (they did not stop it themselves). */
+  resumable?: boolean;
+  /** Authoritative state check: these exact words choose one of the times this conversation was offered. */
+  choosesOfferedTime?: (words: string) => boolean;
 }>;
 /** Existing deterministic signals, reported for comparison and fallback. */
 export type LegacySignals = Readonly<{ knowledgeAdmitted: boolean; explicitAction: boolean }>;
@@ -26,6 +30,8 @@ export type RouteDecision = Readonly<{
     serviceSelection?: import('../../service-selection').ServiceSelectionProposal }>;
   /** Continuation decisions only: the listed service this turn names, for a booking that is waiting for one. Never intent or consent. */
   serviceAnswer?: Readonly<{ serviceMention: string; serviceSelection: import('../../service-selection').ServiceSelectionProposal }>;
+  /** The customer goes on with the booking in progress. It lets a booking that waited for an answered question proceed; never consent. */
+  continuesBooking?: true;
   /** Confirmation decisions only: the customer accepts what is pending and asks for nothing else. It may keep the pending slot; it never
    * confirms or books anything (the booking state machine still decides that from the customer's own words). */
   affirmsPending?: true;
@@ -90,6 +96,9 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
     // Semantic parts are routing aids for a fresh, affirmative, unconditional booking START only. A non-affirmative (negated, conditional,
     // hypothetical) booking part, or any other booking operation, keeps the full message on the existing path (consent stays whole).
     const b = u.bookingRequest;
+    // A clear choice of one offered time next to a question: the question is answered now and the choice is kept for the next turn.
+    if (b?.affirmative && b.intent === 'booking_continuation' && active && u.continuesActiveBooking && context.choosesOfferedTime?.(u.mixedParts.bookingSpan))
+      return Object.freeze({ ...decision('mixed', null, true, ['knowledge', 'booking'], 'mixed_information_with_offered_time'), parts: u.mixedParts, booking: b });
     if (!b || !b.affirmative || !['new_booking', 'availability'].includes(b.intent)) return legacy('mixed_requires_full_message');
     return Object.freeze({ ...decision('mixed', null, true, ['knowledge', 'booking'], 'mixed_information_then_booking'), parts: u.mixedParts,
       ...(u.bookingRequest ? { booking: u.bookingRequest } : {}) });
@@ -107,6 +116,9 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
       ...(u.resolvedQuestion ? { interpretation: u.resolvedQuestion } : {}), ...(u.informationRequest ? { information: u.informationRequest } : {}) });
   }
   if (u.primaryIntent === 'confirmation') {
+    // "Yes, please" after an answered question accepts going on with the waiting booking; there is no slot to confirm yet.
+    if (u.confirmation === 'affirmed' && active && !active.awaitingConfirmation && context.resumable && intents.size === 1)
+      return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'acceptance_resumes_booking'), continuesBooking: true as const });
     if (u.confirmation === 'none' || !active?.awaitingConfirmation) return decision('clarify', 'deny', true, [], 'confirmation_without_pending_confirmation');
     if (hasInfo) return decision('clarify', 'deny', true, [], 'confirmation_with_information_conflict');
     const confirmed = decision('booking', 'deny', true, ['booking'], 'confirmation_to_booking_engine');
@@ -116,7 +128,7 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   }
   if (u.primaryIntent === 'booking_continuation') {
     if (!active || !u.continuesActiveBooking) return decision('clarify', 'deny', true, [], 'continuation_without_active_booking');
-    const continued = decision('booking', 'deny', true, ['booking'], 'booking_continuation'), named = u.bookingRequest;
+    const continued = Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'booking_continuation'), continuesBooking: true as const }), named = u.bookingRequest;
     return named?.serviceMention && named.serviceSelection ? Object.freeze({ ...continued,
       serviceAnswer: Object.freeze({ serviceMention: named.serviceMention, serviceSelection: named.serviceSelection }) }) : continued;
   }

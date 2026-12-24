@@ -611,10 +611,11 @@ for (const channel of ['whatsapp', 'telegram', 'messenger', 'instagram'] as cons
 
 function assertReadOnlyDetourState(before:any,after:any,sessionId:string) {
   assert.ok(after);
-  const maintenance=new Set(['continuationPaused','serviceId','serviceResolution','sessionId','updatedAt']);
+  const maintenance=new Set(['continuationPaused','pausedForInformation','serviceId','serviceResolution','sessionId','updatedAt']);
   for(const key of new Set([...Object.keys(before),...Object.keys(after)]))
     if(!maintenance.has(key))assert.deepEqual(after[key],before[key],`detour must preserve ${key}`);
   assert.equal(after.continuationPaused,true,'Information detour pauses, never confirms the booking');
+  assert.equal(after.pausedForInformation,true,'the pause records that a question caused it');
   assert.equal(after.sessionId,sessionId);
   const catalog=before.businessConfig.services.find((s:any)=>s.name===before.service);
   assert.ok(catalog,'Authoritative service metadata must bind to the existing configured service');

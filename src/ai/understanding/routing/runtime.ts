@@ -355,4 +355,5 @@ export const ROUTING_SYSTEM_INSTRUCTION = [
   'a time or the word appointment itself is never a service. Empty string when no booking intent is listed.',
   'bookingRequest.affirmative: true only if the customer clearly asks for that booking action now, without negation, condition, hypothesis or',
   'hesitation (for example not "don\'t book yet", "if it is free then book", "maybe later"); false otherwise or when no booking intent is listed.',
+  'For booking_continuation, affirmative is true when the customer gives or chooses the requested detail without such a condition; also asking a question is not a condition.',
 ].join('\n');

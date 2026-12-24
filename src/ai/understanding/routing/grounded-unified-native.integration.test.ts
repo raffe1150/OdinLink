@@ -43,7 +43,7 @@ type Example = {
   language: Language; question: string; reply: string; needs: AuditNeed[]; assigned?: Language;
   configuredService?: string; expected?: string[]; forbiddenReply?: string[];
   documents?: string; prompt?: string; lookup?: boolean; calendarFailure?: boolean; auditText?: string; rejectedPolicy?: boolean; usageLimited?: boolean;
-  calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean; sentenceCount?: number;
+  calculations?: Calculation[]; rejectedCalculation?: boolean; infoSpan?: string; bookingSpan?: string; bookingOnly?: boolean; sentenceCount?: number; midBooking?: boolean;
   parts?: { kind: string; firstSegment: number; lastSegment: number }[];
 };
 const operand = (ref: string, value: number, unit: string) => ({ ref, value, unit });
@@ -215,19 +215,27 @@ const lateArrival: Example = {
   needs: [{ ...answer(1, 'Folgen einer Verspätung', ['E1', 'E2']), coveredBy: [1, 2] }], sentenceCount: 2,
 };
 
+// The live Swedish turn of 2026-12-24: an offered time is chosen next to a question, while the booking waits for that choice.
+const midBooking: Example = {
+  language: 'sv', midBooking: true, question: '14:15 passar bra! Men först en fråga: finns det hiss till receptionen?',
+  bookingSpan: '14:15 passar bra!', infoSpan: 'Men först en fråga: finns det hiss till receptionen?',
+  documents: 'Hiss finns på innergårdens högra sida.',
+  reply: 'Ja, hissen finns på innergårdens högra sida. ⟦N1|E1⟧ Vill du gå vidare med bokningen? ⟦-⟧', needs: [answer(1, 'hiss', ['E1'])],
+};
+
 function routing(example: Example) {
   const hasBooking = !!(example.bookingOnly || example.bookingSpan);
   const primaryIntent = example.lookup ? 'booking_lookup' : example.bookingOnly ? 'new_booking' : example.bookingSpan ? 'mixed' : 'business_information';
   return {
-    primaryIntent, secondaryIntents: example.bookingSpan ? ['business_information', 'new_booking'] : [],
+    primaryIntent, secondaryIntents: example.bookingSpan ? ['business_information', example.midBooking ? 'booking_continuation' : 'new_booking'] : [],
     confidence: 0.99, requestsMutation: hasBooking, asksInformation: !example.bookingOnly && !example.lookup, confirmation: 'none',
-    continuesActiveBooking: false, language: example.assigned ?? example.language, resolvedQuestion: example.question,
+    continuesActiveBooking: !!example.midBooking, language: example.assigned ?? example.language, resolvedQuestion: example.question,
     referencesResolved: example.question.includes('that service'), languageSwitch: false,
     mixedParts: { informationSpan: example.infoSpan ?? '', bookingSpan: example.bookingSpan ?? '', informationQuestion: example.infoSpan ?? '' },
-    bookingRequest: { serviceMention: hasBooking ? 'Video Consultation' : '', affirmative: hasBooking },
+    bookingRequest: { serviceMention: hasBooking && !example.midBooking ? 'Video Consultation' : '', affirmative: hasBooking },
     clarificationCandidates: [],
     evidence: [...(example.lookup ? [{ quote: example.question, intent: 'booking_lookup' }] : !example.bookingOnly ? [{ quote: example.infoSpan ?? example.question, intent: 'business_information' }] : []),
-      ...(hasBooking ? [{ quote: example.bookingSpan ?? example.question, intent: 'new_booking' }] : [])],
+      ...(hasBooking ? [{ quote: example.bookingSpan ?? example.question, intent: example.midBooking ? 'booking_continuation' : 'new_booking' }] : [])],
     informationRequest: { serviceMention: example.configuredService ?? '', attributes: example.configuredService ? ['price', 'duration'] : [], otherNeeds: !!example.parts, premise: null, requirements: example.parts ?? [] },
   };
 }
@@ -339,7 +347,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as never);
 
-  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments, lateArrival,
+  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments, lateArrival, midBooking,
     channel === 'telegram' ? combined('Video Consultation', 300, 60, 'SEK') : combined('Workshop Tune', 1250.5, 45, 'EUR')]) {
     const priorTimingPolicy = process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY;
     const priorTimingTenants = process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS;
@@ -354,6 +362,14 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     const readsBefore = lookupReads;
     const event = String(++eventId);
     const timestamp = Math.floor(Date.now() / 1000);
+    const session = channel === 'telegram' ? incidentSession(boundary, channel, recipient) : boundary.channelSessionId(channel, recipient, config, '10001');
+    const [offered, offeredEnd] = [`${eventDate}T14:15:00+01:00`, `${eventDate}T15:15:00+01:00`], service = config.services[0];
+    if (example.midBooking) boundary.seedPending(session, { bookingStateVersion: 3, businessId: String(scope.businessId), platform: channel,
+      userId: channel === 'telegram' ? recipient : session, businessConfig: config, operation: 'new_booking', status: 'awaiting_time_selection',
+      expectedInput: 'slot_selection', language: 'sv', service: service.name, serviceId: service.id, serviceResolution: 'authoritative',
+      durationMinutes: service.durationMinutes, selectedDate: eventDate, offeredSlots: [`(ISO: ${offered})`], createdAt: Date.now(),
+      ownedOfferedSlots: [{ businessId: String(scope.businessId), platform: channel, userId: recipient, sessionId: session, start: offered, end: offeredEnd,
+        durationMinutes: service.durationMinutes, service: service.name, serviceId: service.id, generatedAt: Date.now() }] } as never);
     if (channel === 'telegram') await boundary.telegramInbound({ update_id: event, message: { chat: { id: recipient },
       text: example.question, date: timestamp } }, config);
     else await boundary.whatsappInbound({ id: event, from: recipient, text: { body: example.question }, type: 'text',
@@ -387,6 +403,12 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     }
     const task = attached as KnowledgeTask | undefined;
     assert.ok(task, example.question);
+    if (example.midBooking) {
+      const waiting = boundary.pendingStateSnapshot(session);
+      assert.equal(waiting?.chosenOfferedStart, offered, 'the chosen time is kept while the question is answered');
+      assert.equal(waiting?.dateTime ?? null, null, 'nothing is selected or confirmed');
+      assert.ok(!waiting?.continuationPaused);
+    }
     assert.equal(sends.length, before, 'information owns the first reply, including a mixed intent');
     assert.equal(task.input.language, example.language, example.question);
     if (example.bookingSpan) assert.equal(task.input.question, example.question);

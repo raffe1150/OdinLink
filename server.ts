@@ -6436,7 +6436,7 @@ async function nativeSemanticRoute(channel: 'telegram'|'whatsapp'|'messenger'|'i
     ...(serviceInventory ? { serviceInventory } : {}),
     ...(bookingServiceId ? { bookingServiceId } : {}),
     message: mixedRequirements ? text.trim() : routedText, ...(mixedRequirements ? { mixedRequirements: indexed ? 'indexed-v1' : true } : {}),
-    context: { activeBooking: conversation.booking },
+    context: { activeBooking: conversation.booking, ...routingBookingContext(pending) },
     conversation,
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, config, channel), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
@@ -6923,6 +6923,28 @@ function semanticAvailabilityQuestion(question: string): NonNullable<RouteDecisi
 function semanticServiceAnswer(question: string): NonNullable<RouteDecision['serviceAnswer']> | null {
   const route = semanticRouteScope.getStore(), d = route?.decision;
   return d?.lane === 'booking' && d.serviceAnswer && route!.text === normalizeConversationText(question) ? d.serviceAnswer : null;
+}
+/** Sol read exactly this whole text as going on with the booking that waited while a question was answered. Accepting an offer to go on may
+ * also be read as a fresh request that names nothing new. It only lets the booking proceed; it selects, confirms and books nothing. */
+function semanticResumesBooking(question: string): boolean {
+  const route = semanticRouteScope.getStore(), d = route?.decision;
+  return d?.lane === 'booking' && route!.text === normalizeConversationText(question) && (d.continuesBooking === true ||
+    (d.booking?.intent === 'new_booking' && d.booking.affirmative && !d.booking.serviceMention && isPositiveBookingConfirmation(question)));
+}
+/** The customer stopped the booking in their own words: a later "yes" or a kept time cannot bring it back, only their explicit request. */
+function markStoppedByCustomer(pending: any): void {
+  pending.stoppedByCustomer = true;
+  delete pending.pausedForInformation;
+  delete pending.chosenOfferedStart;
+}
+/** Context for the routing policy from authoritative booking state only. */
+function routingBookingContext(pending: any) {
+  return { resumable: pending?.pausedForInformation === true || Boolean(pending?.chosenOfferedStart),
+    choosesOfferedTime: (words: string) => Boolean(offeredTimeChoice(words, pending)) };
+}
+/** The one offered time these words choose while a new booking waits for that choice. */
+function offeredTimeChoice(words: string, pending: any): OwnedOfferedSlot | null {
+  return pending?.operation === "new_booking" && pending.status === "awaiting_time_selection" ? selectOwnedOfferedSlot(words, pending) : null;
 }
 /** Sol read exactly this whole text as accepting the pending slot and nothing else. Keeps the slot selected; never confirms it. */
 function semanticAffirmsPending(question: string): boolean {
@@ -15489,6 +15511,9 @@ async function savePendingBooking(chatId: string, platform: string, pending: any
       status: pending.status,
       operation: pending.operation || "new_booking",
       continuationPaused: pending.continuationPaused === true,
+      pausedForInformation: pending.pausedForInformation === true,
+      stoppedByCustomer: pending.stoppedByCustomer === true,
+      chosenOfferedStart: pending.chosenOfferedStart || null,
       operationIdentity: pending.operationIdentity || null,
       contactPhoneSource: pending.contactPhoneSource || null,
       lastFailureStage: pending.lastFailureStage || null,
@@ -15645,6 +15670,9 @@ async function loadPendingBooking(
         : parsed.status || "awaiting_contact",
       operation: parsed.operation || "new_booking",
       continuationPaused: parsed.continuationPaused === true,
+      pausedForInformation: parsed.pausedForInformation === true,
+      stoppedByCustomer: parsed.stoppedByCustomer === true,
+      chosenOfferedStart: parsed.chosenOfferedStart || null,
       operationIdentity: parsed.operationIdentity || null,
       contactPhoneSource: parsed.contactPhoneSource || null,
       lastFailureStage: parsed.lastFailureStage || null,
@@ -20944,7 +20972,7 @@ async function executePreparedLiteralTurn(params: UnifiedBookingEngineParams): P
   const spendKey = inbound ? routingSpendKey({ businessId: businessIdForSpend, channel: params.platformName, account: inbound.account, eventId: inbound.eventId }) : undefined;
   const routed = await routing.route({ businessId: Number(getBusinessIdFromConfig(params.businessConfig)), channel: params.platformName, ...(spendKey ? { spendKey } : {}),
     conversationId: String(params.recipientUserId || ''), turnKey: `${params.customerMessageAt || ''}|${crypto.createHash('sha256').update(routedText).digest('hex')}`,
-    message: routedText, signal: nativeKnowledgeTiming()?.signal, context: { activeBooking: conversation.booking }, conversation,
+    message: routedText, signal: nativeKnowledgeTiming()?.signal, context: { activeBooking: conversation.booking, ...routingBookingContext(pending) }, conversation,
     legacy: { knowledgeAdmitted: verifiedKnowledgeInformationRequest(routedText, params.businessConfig), explicitAction: isExplicitBusinessActionRequest(routedText) } })
     .catch(() => null);
   return semanticRouteScope.run({ text: routedText, decision: routed?.applied ?? null,
@@ -21225,6 +21253,10 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     // pending state alone must not open, re-search or advance a booking. Pending state is preserved untouched; the shared
     // conversational path replies. Deterministic answers to the pending booking's expected input still continue below.
     nonMutatingSupportTurns[sessionId] = Date.now();
+    if (pending && getBookingPhase(pending) !== "finalizing" && hasBookingInterruption(text)) {
+      markStoppedByCustomer(pending);
+      await savePendingBooking(sessionId, platformName, pending);
+    }
     console.info("[BookingIntentAuthority]", { event: "general_conversation_preserved_booking_state", channel: platformName,
       pendingStatus: pending?.status || null });
     return false;
@@ -21344,9 +21376,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   const guidanceServices = semanticBookingRequest(text)?.intent === "new_booking" && isBookingGoalWithUnresolvedService(text)
     ? businessConfig?.services
     : undefined;
-  const pausePendingContinuation = async () => {
-    if (pending && getBookingPhase(pending) !== "finalizing" && !pending.continuationPaused) {
+  const pausePendingContinuation = async (byCustomer = false) => {
+    if (pending && getBookingPhase(pending) !== "finalizing" && (!pending.continuationPaused || (byCustomer && pending.pausedForInformation))) {
       pending.continuationPaused = true;
+      // Only a pause the customer did not ask for may end without their explicit request.
+      if (byCustomer) markStoppedByCustomer(pending); else pending.pausedForInformation = !pending.stoppedByCustomer;
       await savePendingBooking(sessionId, platformName, pending);
     }
   };
@@ -21379,9 +21413,10 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     return clarifyInformationReference();
   }
   if (bookingInterrupted || pending?.continuationPaused) {
-    if (bookingInterrupted) await pausePendingContinuation();
+    if (bookingInterrupted) await pausePendingContinuation(true);
     if (!currentInformationQuestion) {
-      const resume = !bookingInterrupted && (isBookingResumeRequest(text) || isExplicitBusinessActionRequest(text) ||
+      const goesOn = !bookingInterrupted && pending?.pausedForInformation === true && semanticResumesBooking(text);
+      const resume = goesOn || !bookingInterrupted && (isBookingResumeRequest(text) || isExplicitBusinessActionRequest(text) ||
         operationFromCurrentIntent(detectNormalizedIntent(text)) !== "none" || explicitAvailabilityRequest || isReadOnlyAvailabilityInquiry(text));
       if (!resume) {
         nonMutatingSupportTurns[sessionId] = Date.now();
@@ -21400,7 +21435,26 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       }
       if (pending?.continuationPaused) {
         delete pending.continuationPaused;
+        delete pending.pausedForInformation;
+        delete pending.stoppedByCustomer;
         await savePendingBooking(sessionId, platformName, pending);
+        // A bare "yes" accepts going on, not a time: show the state it goes on from, so the next answer is about a time the customer sees.
+        const waitsForTime = pending.status === "awaiting_time_selection" && !findOwnedOfferedSlot(pending, pending.chosenOfferedStart) && pending.offeredSlots?.length;
+        const waitsForConfirmation = pending.status === "awaiting_confirmation" && pending.dateTime;
+        if (goesOn && isPositiveBookingConfirmation(text) && (waitsForTime || waitsForConfirmation)) {
+          const reply = formatAuthoritativeBookingContinuation(sessionId,
+            pending.language || getConversationLanguage(sessionId, text, businessConfig), deterministicToneConfig);
+          if (await send(reply) !== false) {
+            appendLocalHistory(sessionId, text, reply);
+            try {
+              await postProcessMessage(recipientUserId, postProcessPlatform, text, reply,
+                businessConfig?.telegramToken, businessConfig?.apiKey, getBusinessIdFromConfig(businessConfig));
+            } catch {
+              console.error("[BookingPostProcess]", { channel: platformName, stage: "booking_resume", success: false });
+            }
+          }
+          return true;
+        }
       }
     }
   }
@@ -21454,6 +21508,14 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     // Preserve the pending booking on a split turn and preserve a service-choice goal created by this turn.
     // Other information turns retain the existing explicit-resume behavior.
     if (!semanticInformationClause(text) && !retainedServiceGoal) await pausePendingContinuation();
+    // The other half of a split turn chose one of the offered times: keep that choice while the question is answered. It is validated again
+    // and shown for confirmation when the booking goes on.
+    const splitTurn = semanticInformationClause(text) ? semanticRouteScope.getStore()!.decision! : null;
+    const chosenOffer = splitTurn?.booking?.affirmative ? offeredTimeChoice(splitTurn.parts!.bookingSpan, pending) : null;
+    if (chosenOffer) {
+      pending.chosenOfferedStart = chosenOffer.start;
+      await savePendingBooking(sessionId, platformName, pending);
+    }
     const recentCompletion = getRecentCompletedBooking(sessionId);
     const currentLanguage = getConversationLanguage(sessionId, text, businessConfig);
     const turnLanguage = semanticRouteScope.getStore()?.unifiedGrounded ? knowledgeTurnScope.getStore()?.replyLanguage : undefined;
@@ -22509,12 +22571,15 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     pendingSlotConfirmationAtEntry: pendingSlotConfirmationAcceptedAtEntry
   });
   let authoritativeNormalizedRequest = normalizedRequest, normalizedStateReplaced = false, deterministicTransition: ReturnType<typeof applyNormalizedRequestToPending> | null = null;
+  // The time chosen earlier, next to a question. Any time named now wins, and it still goes through validation and confirmation.
+  const rememberedOffer = isPositiveBookingConfirmation(text) || isBookingResumeRequest(text)
+    ? findOwnedOfferedSlot(pending, pending?.chosenOfferedStart) : null;
   const entryOwnedSlotSelection = pending?.status === "awaiting_time_selection"
     ? selectOwnedOfferedSlot(text, pending) || (
         controlledUnderstandingCandidates.time
           ? selectUniqueOwnedOfferedSlotByTime(controlledUnderstandingCandidates.time, pending)
           : null
-      )
+      ) || rememberedOffer
     : null;
   // Generic parser labels and ambiguous catalog fragments cannot replace an
   // already selected catalog service on a date/time continuation.
@@ -27780,6 +27845,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         pending.dateTime = validation.normalizedIso;
         pending.selectedSlotEnd = validation.endIso;
         pending.selectedDate = stockholmDateString(new Date(validation.normalizedIso));
+        delete pending.chosenOfferedStart;
+        delete pending.stoppedByCustomer;
 
         // Once the customer chooses one of our canonical owned offers, that
         // selected slot becomes the authoritative time constraint for the rest
@@ -27809,8 +27876,8 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           start: validation.normalizedIso,
           end: validation.endIso
         }];
-        const selectionIncludesAuthorization = hasExplicitSelectedSlotBookingAuthorization(text) ||
-          controlledUnderstandingCandidates.confirmation === true;
+        const selectionIncludesAuthorization = !rememberedOffer && (hasExplicitSelectedSlotBookingAuthorization(text) ||
+          controlledUnderstandingCandidates.confirmation === true);
         pending.status = selectionIncludesAuthorization
           ? "awaiting_contact"
           : "awaiting_confirmation";

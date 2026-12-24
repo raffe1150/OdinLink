@@ -112,7 +112,11 @@ for (const channel of CHANNELS) {
     assertRetainedGoal(r.states[1], 'the goal survives the question');
     assert.equal(r.states[1]?.continuationPaused, true, 'existing engine semantics: an information turn pauses the booking');
     assert.equal(r.perTurn[1].length, 1, 'the question receives one reply');
-    assertRetainedGoal(r.states[2], 'a paused goal is not resumed by a bare service reply');
+    // Owner-approved 2026-12-24: a booking that waited only for an answered question goes on when Sol reads the reply as its continuation.
+    assert.ok(!r.states[2]?.continuationPaused);
+    assert.equal(r.states[2]?.status, 'awaiting_date_or_time', 'the reply chose the service');
+    assert.equal(r.states[2]?.service, 'Konsultation');
+    assert.equal(r.states[2]?.dateTime ?? null, null);
     assert.equal(r.actions, 0);
   });
 
