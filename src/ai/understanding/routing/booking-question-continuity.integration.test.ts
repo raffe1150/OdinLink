@@ -238,6 +238,47 @@ for (const channel of ['telegram', 'whatsapp'] as const) {
   });
 }
 
+const WAITS_FOR_NAME = { ...HELD, status: 'awaiting_contact', expectedInput: 'contact' };
+const NAMES: Record<string, string[]> = { sv: ['Sara Mohammadi', 'Jag heter Ja Nilsson', 'Bo'], en: ['Sara Mohammadi', 'My name is Will Sure'], de: ['Jan Klar', 'Mein Name ist Sara Weiter'],
+  es: ['Clara Dale', 'Me llamo Sara Mohammadi'], fa: ['سارا محمدی', 'اسم من سارا محمدی است'], ar: ['سارة محمدي', 'اسمي سارة محمدي'] };
+for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as const) for (const language of Object.keys(languages)) {
+  test(`${channel}/${language}: a yes instead of a name is never stored or booked as the name, and the details are asked again`, async t => {
+    for (const yes of [languages[language as keyof typeof languages][2], ...EVERYDAY_YES[language]]) {
+      const r = await play(t, channel, language, [[yes, YES_TO_SLOT]], WAITS_FOR_NAME);
+      assert.ok(!r.states[0].customerName, `"${yes}" stored as ${r.states[0].customerName}`); assert.equal(r.states[0].status, 'awaiting_contact', yes);
+      assert.equal(Date.parse(r.states[0].dateTime), Date.parse(chosen)); assert.equal(r.perTurn[0].length, 1); assert.equal(r.actions, 0, yes);
+      assert.match(r.perTurn[0][0], /namn|name|nombre|نام|اسم/iu, `${yes}: ${r.perTurn[0][0]}`);
+    }
+  });
+  test(`${channel}/${language}: a real name is still accepted`, async t => {
+    for (const words of NAMES[language]) {
+      const r = await play(t, channel, language, [[words, CONTINUE]], WAITS_FOR_NAME);
+      assert.ok(r.states[0].customerName && words.includes(r.states[0].customerName), `${words}: ${r.states[0].customerName}`);
+    }
+  });
+}
+for (const channel of ['telegram', 'whatsapp'] as const) {
+  test(`${channel}: a reply that opens with yes is no name, whatever the router says`, async t => {
+    for (const [language, words] of [['sv', 'Ja absolut'], ['de', 'Ja natürlich'], ['en', 'Yes definitely'], ['es', 'Sí adelante'], ['fa', 'آره حتماً'], ['ar', 'نعم تابع']]) {
+      const r = await play(t, channel, language, [[words, CONTINUE]], WAITS_FOR_NAME);
+      assert.ok(!r.states[0].customerName, `${words}: ${r.states[0].customerName}`); assert.equal(r.actions, 0, words);
+    }
+  });
+  test(`${channel}: an explicit name wins over a mistaken "only yes" reading, and a yes after a question is no name either`, async t => {
+    const named = await play(t, channel, 'sv', [['Ja, jag heter Sara Mohammadi', YES_TO_SLOT]], WAITS_FOR_NAME);
+    assert.equal(named.states[0].customerName, 'Sara Mohammadi');
+    for (const [language, words] of [['sv', 'Ja, tack, det är Sara Mohammadi.'], ['en', 'Yes, thanks, it’s Sara Mohammadi.'], ['es', 'Sí, gracias, soy Sara Mohammadi.']])
+      for (const reading of [YES_TO_SLOT, CONTINUE])
+        assert.equal((await play(t, channel, language, [[words, reading]], WAITS_FOR_NAME)).states[0].customerName, 'Sara Mohammadi', words);
+    const info = languages.en[1], paused = await play(t, channel, 'en', [[info, QUESTION(info)], ['Absolutely', YES_TO_SLOT]], WAITS_FOR_NAME);
+    assert.ok(!paused.states[1].customerName, paused.states[1].customerName); assert.equal(paused.actions, 0);
+  });
+  test(`${channel}: a yes, then the name: the booking is attempted once, with the real name`, async t => {
+    const r = await play(t, channel, 'en', [['Absolutely', YES_TO_SLOT], ['Sara Mohammadi 0701740605', CONTINUE]], WAITS_FOR_NAME);
+    assert.equal(r.states[1].customerName, 'Sara Mohammadi'); assert.equal(r.actions, 1);
+  });
+}
+
 test('the closing question names the kept time in every language and claims no booking', () => {
   const texts = Object.keys(languages).map(language => b.keptTimeQuestion(language, '2026-12-28T14:15:00+01:00'));
   assert.equal(texts[0], 'Du valde måndag 28 december kl. 14:15. Vill du gå vidare med bokningen?');

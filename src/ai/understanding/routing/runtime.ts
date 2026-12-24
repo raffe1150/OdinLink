@@ -357,5 +357,6 @@ export const ROUTING_SYSTEM_INSTRUCTION = [
   'hesitation (for example not "don\'t book yet", "if it is free then book", "maybe later"); false otherwise or when no booking intent is listed.',
   'For booking_continuation, affirmative is true when the customer gives or chooses the requested detail without such a condition; also asking a question is not a condition.',
   'When the booking state is awaiting confirmation of a selected time, unequivocal acceptance in any wording is confirmation with confirmation=affirmed. With hesitation, a condition, a question or another wish it is not affirmed.',
+  'When the booking state is awaiting contact details, a reply that only accepts or acknowledges, in any wording, and gives no name or number is confirmation with confirmation=affirmed. A reply that gives a name or number, also a single first name or together with a yes, is booking_continuation with confirmation=none.',
   'Otherwise, if the preceding assistant reply asked whether to go on with the booking in progress, unequivocal acceptance in any wording is booking_continuation with affirmative=true. Declining, hesitating, setting a condition or wanting another time, day or service is not acceptance: affirmative=false.',
 ].join('\n');

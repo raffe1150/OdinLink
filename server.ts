@@ -6950,6 +6950,16 @@ function semanticYesOnly(question: string): boolean {
   const route = semanticRouteScope.getStore();
   return route?.decision?.consentsToPending === true && route.text === normalizeConversationText(question) && saysNothingButYes(question);
 }
+/** The reply to "what is your name?" was only a yes, in any wording. It is never stored as a name; an explicit name or number still counts. */
+function semanticAcknowledgesOnly(question: string): boolean {
+  const route = semanticRouteScope.getStore();
+  return route?.decision?.acknowledgesOnly === true && route.text === normalizeConversationText(question) &&
+    !extractPhoneOnly(question) && !extractNameOnly(question, false) && !extractNaturalPendingCustomerName(question);
+}
+/** Without a semantic reading: a bare reply that opens with a plain word for yes ("Ja absolut") is an answer, not a name. */
+function opensWithPlainYes(text: string): boolean {
+  return /^(?:ja|japp|yes|yeah|yep|sí|نعم|بله|آره)(?![\p{L}\p{M}'’-])/iu.test(text.normalize("NFC").trim());
+}
 /** Final consent to the one selected time, in any wording: Sol read this whole text as a clear yes to our question, and the host finds nothing
  * else in it. Ownership, availability, contact details and the calendar write keep all their own checks. */
 function semanticConfirmsHeldSlot(question: string, pending: any): boolean {
@@ -6964,7 +6974,8 @@ function markStoppedByCustomer(pending: any): void {
 }
 /** Context for the routing policy from authoritative booking state only. */
 function routingBookingContext(pending: any, message: string) {
-  return { resumable: pending?.pausedForInformation === true || Boolean(pending?.chosenOfferedStart),
+  return { awaitsContact: pending?.operation === "new_booking" && pending.status === "awaiting_contact" && !(pending.customerName && pending.customerPhone),
+    resumable: pending?.pausedForInformation === true || Boolean(pending?.chosenOfferedStart),
     plainYes: isPositiveBookingConfirmation(message),
     confirmsWaitingTime: isPositiveBookingConfirmation(message) || isPendingSlotConfirmation(message, pending),
     choosesOfferedTime: (words: string) => Boolean(offeredTimeChoice(words, pending)) };
@@ -14547,7 +14558,7 @@ function extractNaturalPendingCustomerName(text?: string): string | null {
 
 function extractPendingBookingCustomerName(text: string | undefined, pending: any): string | null {
   const raw = String(text || "").trim();
-  if (semanticYesOnly(raw)) return null;
+  if (semanticYesOnly(raw) || semanticAcknowledgesOnly(raw)) return null;
 
   if (
     isThanksOnlyText(raw) ||
@@ -14559,7 +14570,7 @@ function extractPendingBookingCustomerName(text: string | undefined, pending: an
   // Bare words are a name only in response to contact collection. Service/date
   // selection and unrelated earlier turns must never donate a customer name.
   const collectingName = ["awaiting_contact", "failed_recoverable"].includes(String(pending?.status || "")) &&
-    !String(pending?.customerName || "").trim();
+    !String(pending?.customerName || "").trim() && !opensWithPlainYes(raw);
   const existing = extractNameOnly(text, false);
   if (existing) return existing;
   if (isPositiveBookingConfirmation(raw)) return null;
@@ -21977,7 +21988,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           ) ? phone : null;
         },
       });
-      controlledUnderstandingCandidates = semanticYesOnly(text) ? { ...resolution.candidates, name: undefined, phone: undefined } : resolution.candidates;
+      controlledUnderstandingCandidates = semanticYesOnly(text) || semanticAcknowledgesOnly(text) ? { ...resolution.candidates, name: undefined, phone: undefined } : resolution.candidates;
       activeStructuredUnderstandingAdoptionRuntime.emitDecisions(
         bookingCorrelationId,
         resolution.decisions,

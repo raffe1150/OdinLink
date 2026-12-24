@@ -11,6 +11,8 @@ export type RoutingContext = Readonly<{
   plainYes?: boolean;
   /** The booking engine's own rules already read this exact message as consent to the selected time ("yes, book it"). */
   confirmsWaitingTime?: boolean;
+  /** The time is agreed and the booking waits only for the customer's name or phone number. */
+  awaitsContact?: boolean;
 }>;
 /** Existing deterministic signals, reported for comparison and fallback. */
 export type LegacySignals = Readonly<{ knowledgeAdmitted: boolean; explicitAction: boolean }>;
@@ -42,6 +44,8 @@ export type RouteDecision = Readonly<{
   /** The booking engine asked to confirm one selected time and the customer clearly says yes, in any wording, and says nothing else. The
    * engine still applies its own checks to the words, the owned slot and the calendar. Never set while the booking waits for something else. */
   consentsToPending?: true;
+  /** The booking waits for contact details and the customer only said yes: the words are no name or number, and the details are asked again. */
+  acknowledgesOnly?: true;
   /** Confirmation decisions only: the customer accepts what is pending and asks for nothing else. It may keep the pending slot; it never
    * confirms or books anything (the booking state machine still decides that from the customer's own words). */
   affirmsPending?: true;
@@ -132,10 +136,14 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
   const consents = u.confirmation === 'affirmed' && active?.awaitingConfirmation === true && !context.resumable && !u.asksInformation && !hasInfo &&
     !u.bookingRequest?.serviceMention && [...intents].every(i => ['confirmation', 'booking_continuation', 'new_booking'].includes(i))
     ? { consentsToPending: true as const } : {};
+  const acknowledges = u.confirmation === 'affirmed' && !!active && context.awaitsContact === true && !u.asksInformation && intents.size === 1
+    ? { acknowledgesOnly: true as const } : {};
   if (u.primaryIntent === 'confirmation') {
     // "Yes, please" after an answered question accepts going on with the waiting booking; there is no slot to confirm yet.
     if (u.confirmation === 'affirmed' && active && !(active.awaitingConfirmation && context.confirmsWaitingTime) && context.resumable && intents.size === 1)
-      return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'acceptance_resumes_booking'), continuesBooking: true as const, acceptsGoingOn: true as const });
+      return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'acceptance_resumes_booking'), continuesBooking: true as const, acceptsGoingOn: true as const, ...acknowledges });
+    if (acknowledges.acknowledgesOnly)
+      return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'acknowledgement_while_contact_is_missing'), continuesBooking: true as const, ...acknowledges });
     if (u.confirmation === 'none' || !active?.awaitingConfirmation) return decision('clarify', 'deny', true, [], 'confirmation_without_pending_confirmation');
     if (hasInfo) return decision('clarify', 'deny', true, [], 'confirmation_with_information_conflict');
     const confirmed = decision('booking', 'deny', true, ['booking'], 'confirmation_to_booking_engine');
