@@ -198,7 +198,52 @@ function explicitUnsupportedServiceMention(clause: string, facts: BookingReplyFa
   return new RegExp(`^(?:${pattern.split('{service}').join(service)})$`, 'u').test(normalize(clause));
 }
 
+/** Words that say something has arrived, and words that say nothing is lacking any more. */
+const RECEIVED: Record<string, RegExp> = {
+  en: /\b(?:got|received|have|noted|saved|thanks for|thank you for)\b|['’]ve\b/iu,
+  sv: /(?:fått|tagit emot|noterat|sparat|tack för|(?<!\p{L})har(?!\p{L}))/iu,
+  de: /(?:erhalten|bekommen|notiert|gespeichert|dank(?:e)? für|(?<!\p{L})(?:habe|haben|hab)(?!\p{L}))/iu,
+  es: /(?:recib|anotad|guardad|gracias por|(?<!\p{L})(?:tengo|tenemos)(?!\p{L}))/iu,
+  fa: /دریافت (?:کرد|شد)|گرفتم|گرفتیم|رسید|ثبت (?:کرد|شد)|یادداشت (?:کرد|شد)|(?:ممنون|متشکر|مرسی|سپاس)\S* (?:از|بابت|برای)|(?:را|رو) (?:دارم|داریم)/iu,
+  ar: /استلم|تلقي|وصلني|وصلنا|وصل |سجلت|سجلنا|دونت|حصلت|لدي|شكرا (?:على|ل)/iu,
+};
+const NOTHING_LACKING: Record<string, RegExp> = {
+  en: /\b(?:have|got|['’]ve|that['’]?s|is|are)\b.{0,20}\b(?:everything|all (?:the|your|i|we)\b)(?: details| information)?(?: (?:i|we))?(?: need(?:ed)?| required)?|\b(?:details?|information|everything|contact)\b.{0,20}\b(?:is|are|looks?)\b.{0,12}\b(?:complete|in place|ready|set)\b/iu,
+  sv: /(?<!\p{L})har .{0,15}(?<!\p{L})(?:allt|alla)(?!\p{L})|(?:uppgifter|information|allt).{0,15}(?<!\p{L})är .{0,12}(?:komplett|klar|på plats|fullständig)/iu,
+  de: /(?<!\p{L})(?:habe|haben) .{0,20}(?<!\p{L})alle[sn]?(?!\p{L})|(?:angaben|daten|informationen|alles).{0,20}(?<!\p{L})(?:ist|sind) .{0,12}(?:vollständig|komplett|da(?!\p{L}))/iu,
+  es: /(?<!\p{L})(?:tengo|tenemos) .{0,10}(?<!\p{L})tod[oa]s?(?!\p{L})|(?:datos|información|todo).{0,15}(?<!\p{L})(?:está|están) .{0,12}(?:complet|list)/iu,
+  fa: /(?:اطلاعات|مشخصات|همه ?چیز|موارد).{0,25}(?:کامل|تکمیل|آماده)(?:ه| ?است| شد(?:ه)?(?: است)?)(?!\p{L})/iu,
+  ar: /(?:المعلومات|البيانات|التفاصيل|كل شيء).{0,20}(?:مكتمل|كامل|جاهز)|اكتملت/iu,
+};
+const CLAUSE_LINK = /[,،.!؛;:\n]+|\s[-–—]\s|(?<!\p{L})(?:and|but|now|och|men|nu|und|aber|jetzt|y|pero|ahora|و|اما|ولی|فقط|حالا|لكن|ولكن|فقط|الآن)(?!\p{L})/iu;
+/**
+ * A reply that asks for a contact detail must not also say that this detail arrived or that nothing is lacking. A part that itself asks for
+ * something is a request; every other part belongs to the statement before it ("I got your name" + "number").
+ */
+function claimsMissingContact(prose: string, facts: BookingReplyFacts): boolean {
+  const actions = ACTIONS[facts.language], request = NEXT_REQUEST[facts.language];
+  if (!actions || !request) return false;
+  // "Everything I need" is a statement and "I just need your number" a request, although both contain the same words.
+  const asks = (part: string) => { const rest = part.replace(NOTHING_LACKING[facts.language], ' '); return request.test(rest) || facts.language === 'en' && /\bneed\b/iu.test(rest); };
+  const plain = prose.normalize('NFKC').replace(/[\u064b-\u0652\u0640]/gu, '').replace(/[\u200c\s]+/gu, ' ').replace(/numret/giu, 'nummer');
+  const missing = (facts.missing ?? []).flatMap(field => actions[field] ? [actions[field]] : []);
+  const statements: string[] = [];
+  let open = false;
+  for (const sentence of plain.split(/(?<=[.!?؟\n])/u)) {
+    open = false;
+    for (const part of sentence.split(CLAUSE_LINK).map(value => value.trim()).filter(Boolean)) {
+      const thanks = /^(?:thanks|thank you|tack|danke|vielen dank|gracias|ممنون|مرسی|متشکرم|شكرا)/iu.test(part);
+      if (asks(part) && !thanks || /^(?:so|then|så|då|dann|damit|así|entonces|para que|تا|حتى)(?!\p{L})/iu.test(part)) { open = false; continue; }
+      if (open) statements[statements.length - 1] += ` ${part}`; else statements.push(part);
+      open = true;
+    }
+  }
+  return statements.some(statement => !NEGATIVE[facts.language].test(statement) &&
+    (NOTHING_LACKING[facts.language].test(statement) || RECEIVED[facts.language].test(statement) && missing.some(field => field.test(statement))));
+}
+
 export type BookingValidationReason =
+  | 'missing_contact_claimed'
   | 'language_mismatch' | 'policy_or_price' | 'mutation_claim' | 'relative_date'
   | 'unknown_number' | 'unverified_success' | 'unsupported_missing_explicit_negation'
   | 'unsupported_non_neutral_extra_mention' | 'required_next_action_missing'
@@ -250,6 +295,7 @@ export function validateGroundedBookingReplyDetailed(written: string, facts: Boo
   if (!facts.closedDate && /cerrad|geschlossen|closed|stängt|تعطیل|مغلق/iu.test(prose)) return { valid: false, reason: 'availability_grounding' };
   const actions = ACTIONS[facts.language];
   if (!actions) return { valid: false, reason: 'other_grounding_rejection' };
+  if (facts.kind === 'missing_contact' && claimsMissingContact(prose, facts)) return { valid: false, reason: 'missing_contact_claimed' };
   const needs = facts.kind === 'service_date' ? ['service', 'date'] : facts.kind === 'unsupported_service' || facts.kind === 'missing_service' || facts.kind === 'ambiguous_service' ? ['service']
     : facts.kind === 'date' || (facts.kind === 'availability' && !facts.slots?.length) ? ['date']
     : facts.kind === 'time' || facts.kind === 'choose_slot' || facts.kind === 'availability' ? ['time']

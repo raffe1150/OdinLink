@@ -254,7 +254,7 @@ import {
 import { BOOKING_DATE_LOCALES } from "./src/ai/booking-date-presentation";
 import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
 import { approvesProposedMove } from "./src/ai/reschedule-consent";
-import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
+import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
 import {
@@ -5849,7 +5849,7 @@ async function deterministicAppointmentReply(owner: AppointmentStateOwner, pendi
     // A list number or a listed day and time answers the pending list; read alone it looks like nothing at all.
     const list = ownedAppointmentSelection(owner);
     const selection = list?.intent && !/[?؟]/u.test(text) ? selectAppointmentFromText(text, list.appointments) : null;
-    if (selection?.type === "one" && selection.by !== "identity" && !selection.destinationText && !isRescheduleIntent(text) && !isCancellationIntent(text))
+    if (selection?.type === "one" && (selection.by !== "identity" || namesListedCustomer(text, selection.appointment)) && !selection.destinationText && !isRescheduleIntent(text) && !isCancellationIntent(text))
       return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
         order: ['booking'], reason: 'owned_appointment_selection' };
     if (!hasAppointmentConversationState(owner.sessionId) &&
@@ -8438,6 +8438,12 @@ function appointmentListPosition(text: string): { index: number; rest: string } 
   const ordinals = LIST_ORDINALS.flatMap((pattern, index) => pattern.test(raw) ? [{ index, rest: raw.replace(pattern, " ") }] : []);
   return ordinals.length === 1 ? ordinals[0] : null;
 }
+
+/** The complete name on the chosen appointment, not a fragment that happens to occur in it. */
+const namesListedCustomer = (text: string, appointment: any) => {
+  const name = normalizeAppointmentSelectionText(appointment?.customerName);
+  return name.length >= 4 && ` ${normalizeAppointmentSelectionText(text)} `.includes(` ${name} `);
+};
 
 function selectAppointmentFromText(
   text: string,
@@ -14177,7 +14183,7 @@ function findExplicitContactPhone(raw: string, allowCompactContact = false): Reg
     const after = raw.slice(Number(match.index) + match[0].length).trim();
     // A phone-only reply or an immediately labeled phone field is deliberate
     // contact input. A long numeric token elsewhere in prose is not.
-    const labeled = /(?:\b(?:phone(?:\s+number)?|mobile(?:\s+number)?|mobil(?:nummer)?|handy(?:nummer)?|telefon(?:nummer|numret)?|(?:my|mitt|min|meine?|mi)\s+(?:nummer|number|n[uú]mero)|tel[eé]fono|m[oó]vil|celular|shomare|shomaram)\b|(?:رقم\s*(?:هاتفي|الهاتف|الجوال)|هاتفي|المحمول|شماره\s*(?:تلفن(?:م|\s+من)?|تماس(?:م|\s+من)?|موبایل|موبایلم)|موبایلم|تلفنم?))\s*(?:(?:is|ist|är|es|هو|هي|است)\s*)?[:=：]?\s*$/iu.test(before);
+    const labeled = /(?:\b(?:phone(?:\s+number)?|mobile(?:\s+number)?|mobil(?:nummer)?|handy(?:nummer)?|telefon(?:nummer|numret)?|(?:my|mitt|min|meine?|mi)\s+(?:nummer|number|n[uú]mero)|tel[eé]fono|m[oó]vil|celular|shomare|shomaram)\b|(?:رقم\s*(?:هاتفي|الهاتف|الجوال)|هاتفي|المحمول|رقمي|(?:رقم\s*)?جوالي|شماره\s*(?:تلفن(?:م|\s+من)?|تماس(?:م|\s+من)?|موبایل|موبایلم)|شماره[\s\u200c]*(?:ام|م|من)|شمارم|موبایلم|تلفنم?))\s*(?:(?:هم|نیز)\s*)?(?:(?:is|ist|är|es|هو|هي|است)\s*)?[:=：]?\s*$/iu.test(before);
     if (labeled || (!before && /^[.!?؟]*$/u.test(after))) return match;
     // Preserve the existing compact name + phone contact form, bounded to a
     // short name and recognizable local/international phone syntax.
@@ -16386,9 +16392,10 @@ function resolveExplicitBookingDate(text?: string): string | null {
   // contains a weekday, for example "onsdag 22 juli" or "22 juli, inte nästa onsdag".
   const namedDate = parseExplicitNamedBookingDateParts(raw);
   if (namedDate) {
-    const year = namedDate.year || Number(today.slice(0, 4));
     const month = namedDate.month;
     const day = namedDate.day;
+    if (!namedDate.year) return resolveYearlessDate(month, day, today);
+    const year = namedDate.year;
     const check = new Date(Date.UTC(year, month - 1, day));
     if (check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day) {
       return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
@@ -16398,10 +16405,7 @@ function resolveExplicitBookingDate(text?: string): string | null {
 
   const numeric = raw.match(/\b(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](20\d{2}))?\b/);
   if (numeric) {
-    const year = Number(numeric[3] || new Intl.DateTimeFormat("en", {
-      timeZone: "Europe/Stockholm",
-      year: "numeric"
-    }).format(new Date()));
+    const year = Number(numeric[3] || (resolveYearlessDate(Number(numeric[2]), Number(numeric[1]), today) ?? today).slice(0, 4));
     return `${year}-${String(Number(numeric[2])).padStart(2, "0")}-${String(Number(numeric[1])).padStart(2, "0")}`;
   }
 
@@ -16648,9 +16652,12 @@ function parseAvailabilityRangeRequest(
   if (!explicitStartDate) {
     const numericRange = raw.match(/\b(\d{1,2})[/.](\d{1,2})\s*(?:till|to|through|–|-)\s*(\d{1,2})[/.](\d{1,2})(?:[/.](20\d{2}))?\b/i);
     if (numericRange) {
-      const year = Number(numericRange[5] || stockholmDateString(new Date()).slice(0, 4));
-      const start = `${year}-${String(Number(numericRange[2])).padStart(2, "0")}-${String(Number(numericRange[1])).padStart(2, "0")}`;
-      const end = `${year}-${String(Number(numericRange[4])).padStart(2, "0")}-${String(Number(numericRange[3])).padStart(2, "0")}`;
+      const written = (year: number, month: string, day: string) => `${year}-${String(Number(month)).padStart(2, "0")}-${String(Number(day)).padStart(2, "0")}`;
+      const spansNewYear = Number(numericRange[4]) < Number(numericRange[2]) ? 1 : 0;
+      // The last day decides whether an undated period lies ahead; "30/12 - 2/1" starts in the year before it ends.
+      const endYear = Number(numericRange[5] || (resolveYearlessDate(Number(numericRange[4]), Number(numericRange[3]), stockholmDateString(now)) ?? stockholmDateString(now)).slice(0, 4));
+      const start = written(endYear - spansNewYear, numericRange[2], numericRange[1]);
+      const end = written(endYear, numericRange[4], numericRange[3]);
       if (isValidDate(start) && isValidDate(end) && start <= end) {
         explicitStartDate = start;
         explicitEndDate = end;
@@ -23014,7 +23021,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   const ownedCancellation = ownedCancellationContext(currentAppointmentStateOwner);
   const ownedReschedule = ownedRescheduleContext(currentAppointmentStateOwner);
   const appointmentRoute = semanticRouteScope.getStore()?.decision;
-  const belongsToAppointment = appointmentRoute?.reason === "completed_cancellation_reply" ||
+  // An answer to the list we just showed is about that list, even when it names the booking that was completed a moment ago.
+  const awaitedAppointmentList = !pending ? ownedAppointmentSelection(currentAppointmentStateOwner) : null;
+  const answersAwaitedList = Boolean(awaitedAppointmentList?.intent && awaitedAppointmentList.intent !== "lookup" && !/[?؟]/u.test(text) &&
+    selectAppointmentFromText(text, awaitedAppointmentList.appointments));
+  const belongsToAppointment = answersAwaitedList || appointmentRoute?.reason === "completed_cancellation_reply" ||
     appointmentRoute?.reason === "completed_reschedule_reply" ||
     (ownedCancellation && (isCancellationConfirmation(text) || isCancellationRejection(text) || isCancellationReasonReply(ownedCancellation, text))) ||
     (ownedReschedule && (appointmentRoute?.lane === "booking" || rescheduleReply));

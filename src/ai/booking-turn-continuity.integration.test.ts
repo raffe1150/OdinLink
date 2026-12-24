@@ -730,3 +730,46 @@ test('outside the owner pilot a booking reply has no generator and stays determi
   assert.deepEqual(r.money, []);
   assert.equal(h.state.unmanaged, 0);
 });
+
+// The live Telegram conversation of 2026-12-24: name and phone in one natural sentence, and a generated reply that confirmed a phone number
+// the booking did not have.
+const CONTACT_SENTENCE: Record<string, { both: string[]; nameOnly: string; claim: string }> = {
+  fa: { both: ['اسمم سارا محمدی است و شماره‌ام 0701740605', 'اسمم سارا محمدیه، شماره‌م ۰۷۰۱۷۴۰۶۰۵ هست', 'سارا محمدی هستم و شماره من 0701740605', 'سارا محمدی 0701740605'], nameOnly: 'اسمم سارا محمدی است', claim: 'ممنون سارا جان، شماره‌تان را هم دریافت کردم و اطلاعات لازم کامل است.' },
+  en: { both: ['My name is Sara Tester and my number is 0701740605', 'Sara Tester 0701740605'], nameOnly: 'My name is Sara Tester', claim: "Thanks Sara, I've got your number and your details are complete." },
+  sv: { both: ['Jag heter Sara Testdotter och mitt nummer är 0701740605', 'Sara Testdotter 0701740605'], nameOnly: 'Jag heter Sara Testdotter', claim: 'Tack Sara, jag har fått ditt nummer och alla uppgifter är klara.' },
+  de: { both: ['Ich heiße Sara Tester und meine Nummer ist 0701740605', 'Sara Tester 0701740605'], nameOnly: 'Ich heiße Sara Tester', claim: 'Danke Sara, ich habe Ihre Nummer erhalten und die Angaben sind vollständig.' },
+  es: { both: ['Me llamo Sara Prueba y mi número es 0701740605', 'Sara Prueba 0701740605'], nameOnly: 'Me llamo Sara Prueba', claim: 'Gracias Sara, ya recibí tu número y los datos están completos.' },
+  ar: { both: ['اسمي سارة محمد ورقمي 0701740605', 'سارة محمد 0701740605'], nameOnly: 'اسمي سارة محمد', claim: 'شكرًا سارة، استلمت رقم هاتفك والمعلومات مكتملة.' },
+};
+const toContact = async (h: Awaited<ReturnType<typeof harness>>, language: string) => {
+  const l = L[language];
+  await h.say(l.ask(weekday(language)), SELECTED(l));
+  await h.say(l.pick, { intent: 'booking_continuation' });
+  const accepted = await h.say(l.accept, { intent: 'confirmation', affirmed: true });
+  assert.equal(accepted.pending?.status, 'awaiting_contact', accepted.reply);
+};
+for (const channel of ['telegram', 'messenger', 'whatsapp'] as const) for (const [language, w] of Object.entries(CONTACT_SENTENCE)) for (const [i, text] of w.both.entries())
+  test(`${channel}/${language}: name and phone in one message reach the booking (${i + 1})`, async t => {
+    const h = await harness(t, channel, language);
+    await toContact(h, language);
+    const r = await h.say(text, { intent: 'booking_continuation' });
+    assert.equal(h.state.mutations, 1, `the booking is attempted once: ${JSON.stringify([r.reply, r.pending?.status, r.pending?.customerName, r.pending?.customerPhone])}`);
+  });
+for (const [language, w] of Object.entries(CONTACT_SENTENCE)) test(`telegram/${language}: a generated claim that the missing phone arrived is not delivered`, async t => {
+  const h = await harness(t, 'telegram', language, { managed: true });
+  await toContact(h, language);
+  h.state.reply = () => w.claim;
+  const r = await h.say(w.nameOnly, { intent: 'booking_continuation' });
+  assert.equal(r.pending?.status, 'awaiting_contact', r.reply);
+  assert.deepEqual([r.presentation?.kind, r.presentation?.source, r.presentation?.validationReason], ['missing_contact', 'deterministic', 'missing_contact_claimed'], JSON.stringify([r.presentation, r.reply]));
+  assert.ok(!r.reply.includes(w.claim), r.reply);
+  assert.equal(h.state.mutations, 0);
+});
+const JANUARY_DAY: Record<string, string> = { sv: '4 januari', en: '4 January', de: '4. Januar', es: '4 de enero', fa: '۴ ژانویه', ar: '4 يناير' };
+for (const channel of ['telegram', 'whatsapp', 'messenger'] as const) for (const [language, l] of Object.entries(L)) test(`${channel}/${language}: a new booking for a January date said in December searches that day`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-24T09:00:00Z') });
+  const h = await harness(t, channel, language);
+  const r = await h.say(l.ask(JANUARY_DAY[language]), SELECTED(l));
+  const times = (r.pending?.ownedOfferedSlots ?? []).map((slot: any) => localStart(slot.start));
+  assert.ok(times.length > 0 && times.every((time: string) => time.startsWith('2027-01-04')), JSON.stringify([times, r.reply]));
+});

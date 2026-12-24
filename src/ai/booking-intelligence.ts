@@ -375,6 +375,21 @@ function matchNamedCalendarDateRange(text: string): {
   return { startDay: monthMatch[2], endDay: monthMatch[3], month: monthMatch[1], year: monthMatch[4] };
 }
 
+/**
+ * A day and month written without a year. Near New Year "2 January" is the coming one, so a day that has passed this year moves to next year
+ * when that one is nearer than half a year. Otherwise it stays this year's date: "31 August" said in December names no bookable day.
+ */
+export function resolveYearlessDate(month: number, day: number, today: string): string | null {
+  const inYear = (year: number) => {
+    const value = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`, date = new Date(`${value}T12:00:00Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value ? value : null;
+  };
+  const year = Number(today.slice(0, 4)), current = inYear(year);
+  if (current && current >= today) return current;
+  const next = inYear(year + 1);
+  return next && Date.parse(next) - Date.parse(today) <= 183 * 86_400_000 ? next : current;
+}
+
 export function parseNamedBookingDateRange(
   text: string,
   timezone: string,
@@ -385,7 +400,9 @@ export function parseNamedBookingDateRange(
   const startDay = Number(match.startDay);
   const endDay = Number(match.endDay);
   const month = NAMED_MONTH_NUMBERS[String(match.month || '').toLowerCase()];
-  const year = Number(match.year || zonedDateParts(now, timezone).iso.slice(0, 4));
+  const today = zonedDateParts(now, timezone).iso;
+  // The last day decides: a period that has already begun is still this year's.
+  const year = Number(match.year || (resolveYearlessDate(month, endDay, today) ?? today).slice(0, 4));
   if (!month || startDay < 1 || endDay < startDay || endDay > 31) return null;
   const startDate = `${year}-${String(month).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
   const endDate = `${year}-${String(month).padStart(2, '0')}-${String(endDay).padStart(2, '0')}`;
@@ -872,7 +889,7 @@ function parseBookingDateCandidate(text: string, timezone: string, now = new Dat
 
   if (namedMonth && namedDay) {
     const month = monthNames[namedMonth.toLowerCase()];
-    const year = Number(namedYear || today.iso.slice(0, 4));
+    const year = Number(namedYear || (resolveYearlessDate(month, Number(namedDay), today.iso) ?? today.iso).slice(0, 4));
     const candidate = `${year}-${String(month).padStart(2, '0')}-${String(Number(namedDay)).padStart(2, '0')}`;
     const parsed = new Date(`${candidate}T12:00:00Z`);
 

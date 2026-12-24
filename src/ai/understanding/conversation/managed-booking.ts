@@ -54,7 +54,7 @@ function nextStep(facts: BookingReplyFacts): string {
     case 'confirm_slot': { const move = facts.operation === 'reschedule', verb = BOOK_VERB[facts.language]?.[move ? 1 : 0];
       return `Name the service, day and time, and end with one yes/no question asking permission to ${move ? 'move the existing appointment to' : 'book'} exactly that time${
         verb ? ` (use the verb "${verb}")` : ''}. Asking only whether the time suits them is not enough. Nothing is done yet, so do not say or imply that it is.`; }
-    case 'missing_contact': return `The only thing still needed is ${(facts.missing ?? []).map(field => CONTACT[field] ?? field).join(' and ')}. Ask for exactly that in one friendly question, as a natural next step after what they just said. Mention no day or time.`;
+    case 'missing_contact': return `The only thing still needed is ${(facts.missing ?? []).map(field => CONTACT[field] ?? field).join(' and ')}. It has not been received, even if "latest" seems to contain it: never thank them for it or say you have it or that everything is complete. Ask for exactly that in one friendly question, as a natural next step after what they just said. Mention no day or time.`;
     case 'date': return 'Ask for the date.';
     case 'time': return 'Ask for the time.';
     default: return '';

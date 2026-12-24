@@ -14,7 +14,9 @@ const RECIPIENT = '46700000001';
 const FIVE = ['2026-12-23T10:00', '2026-12-23T15:30', '2026-12-24T15:30', '2026-12-28T11:00', '2026-12-29T13:00'];
 const at = (local: string) => new Date(`${local}:00+01:00`).toISOString();
 
-function fixture(t: TestContext, language: string, options: { starts?: string[]; channel?: IncidentChannel; busy?: string; foreign?: string; writer?: () => Promise<unknown> } = {}) {
+function fixture(t: TestContext, language: string, options: { starts?: string[]; channel?: IncidentChannel; busy?: string; foreign?: string; writer?: () => Promise<unknown>;
+  /** The appointment (by position) that was booked in this conversation a moment ago, under its own customer name. */
+  justBooked?: { position: number; name: string } } = {}) {
   const channel = options.channel ?? 'telegram';
   boundary.reset();
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-22T13:14:00Z') });
@@ -24,6 +26,7 @@ function fixture(t: TestContext, language: string, options: { starts?: string[];
   const row = (start: string, i: number, user = RECIPIENT) => ({ id: `row-${i}`, business_id: 77, platform: channel, user_id: user, service: 'Video Consultation',
     customer_name: 'Sara Synthetic', phone_number: '0700000031', start_time: at(start), end_time: new Date(Date.parse(at(start)) + 30 * 60_000).toISOString(), status: 'booked' });
   const rows = (options.starts ?? FIVE).map((start, i) => row(start, i + 1));
+  if (options.justBooked) rows[options.justBooked.position - 1].customer_name = options.justBooked.name;
   const visible = [...rows, ...(options.foreign ? [row(options.foreign, 99, '46799999999')] : [])];
   const events = visible.map(r => ({ id: r.id.replace('row', 'event'), status: 'confirmed', start: { dateTime: r.start_time }, end: { dateTime: r.end_time },
     extendedProperties: { private: { platform: channel, userId: r.user_id, businessId: '77' } } }));
@@ -58,6 +61,11 @@ function fixture(t: TestContext, language: string, options: { starts?: string[];
     recordAppointment: forbidden, cancelAppointmentRow: forbidden,
   } as never);
   const session = incidentSession(boundary, channel, RECIPIENT);
+  if (options.justBooked) {
+    const booked = rows[options.justBooked.position - 1];
+    boundary.seedRecentCompletedBooking(session, language, { ok: true, bookingId: booked.id, businessId: '77', serviceName: booked.service, startTime: booked.start_time,
+      customerName: booked.customer_name, customerPhone: booked.phone_number, sourceChannel: channel } as any, 30);
+  }
   const say = async (text: string, as = 'reschedule') => { intent = as; t.mock.timers.tick(5000); const before = replies.length; await incidentInbound(boundary, channel, text);
     return { reply: replies.slice(before).join('\n'), phase: (boundary.appointmentOperationState(session) as any).phase, selection: (boundary.pendingStateSnapshot?.(session) as any)?.selection }; };
   return { say, moves, rows, session, counts: () => ({ routed, lookups }) };
@@ -219,4 +227,51 @@ test('the confirmation keeps its fixed wording when a reply writer is configured
   const f = fixture(t, 'en', { writer: async () => { calls++; return { text: 'Shall I move it to 17:00?' }; } });
   assert.equal((await f.say(LANGUAGES[3].named)).reply, CONFIRMATION.en);
   assert.equal(calls, 0);
+});
+
+// The live Telegram conversation of 2026-12-24: the listed appointment was the one booked minutes earlier, and naming it was answered with
+// "your booking is confirmed, nothing more to do" instead of the move that had been asked for.
+const JUST_BOOKED: Record<string, { name: string; pick: string[]; cancel: string; yes: string; january: string }> = {
+  fa: { name: 'سارا محمدی', pick: ['شماره ۲، همون نوبت سارا محمدی', 'همون نوبت سارا محمدی'], cancel: 'می‌خوام یکی از نوبت‌هام رو لغو کنم', yes: 'بله، منتقلش کن', january: 'نوبت چهارشنبه ساعت ۱۵:۳۰ رو به ۴ ژانویه ساعت ۱۶:۰۰ منتقل کن' },
+  ar: { name: 'سارة محمد', pick: ['رقم 2، نفس موعد سارة محمد', 'موعد سارة محمد'], cancel: 'أريد إلغاء أحد مواعيدي', yes: 'نعم، انقله', january: 'أريد نقل موعد الأربعاء الساعة 15:30 إلى 4 يناير الساعة 16:00' },
+  sv: { name: 'Sara Testdotter', pick: ['Nummer 2, bokningen för Sara Testdotter', 'Den för Sara Testdotter'], cancel: 'Jag vill avboka en av mina tider', yes: 'Ja, flytta den', january: 'Flytta min tid på onsdag kl 15:30 till 4 januari kl 16:00' },
+  en: { name: 'Sara Tester', pick: ['Number 2, the booking for Sara Tester', 'The one for Sara Tester'], cancel: 'I want to cancel one of my appointments', yes: 'Yes, move it', january: 'Move my Wednesday 15:30 appointment to 4 January at 16:00' },
+  de: { name: 'Sara Tester', pick: ['Nummer 2, der Termin von Sara Tester', 'Der von Sara Tester'], cancel: 'Ich möchte einen meiner Termine absagen', yes: 'Ja, verschieben Sie ihn', january: 'Verschieben Sie meinen Termin am Mittwoch um 15:30 auf den 4. Januar um 16:00' },
+  es: { name: 'Sara Prueba', pick: ['El número 2, la cita de Sara Prueba', 'La de Sara Prueba'], cancel: 'Quiero cancelar una de mis citas', yes: 'Sí, muévela', january: 'Cambia mi cita del miércoles a las 15:30 al 4 de enero a las 16:00' },
+};
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) for (const { language, vague } of LANGUAGES) {
+  const w = JUST_BOOKED[language];
+  for (const [i, pick] of w.pick.entries()) test(`${channel}/${language}: choosing the appointment that was just booked continues the move (${i + 1})`, async t => {
+    const f = fixture(t, language, { channel, justBooked: { position: 2, name: w.name } });
+    const list = await f.say(vague);
+    assert.ok(isList(list.reply), list.reply);
+    const offer = await f.say(pick, 'booking_continuation');
+    assert.equal(offer.phase, 'awaiting_reschedule_confirmation', offer.reply);
+    assert.equal(digits(offer.reply), CONFIRMATION[language], 'the time given before the list is remembered');
+    assert.deepEqual(f.moves, []);
+    await f.say(w.yes, 'confirmation');
+    assert.deepEqual(f.moves, SECOND_MOVED);
+  });
+  test(`${channel}/${language}: choosing the appointment that was just booked continues the cancellation`, async t => {
+    const f = fixture(t, language, { channel, justBooked: { position: 2, name: w.name } });
+    Object.assign(incidentConfig, { allowCancellation: true });
+    assert.ok(isList((await f.say(w.cancel, 'cancellation')).reply));
+    const r = await f.say(w.pick[0], 'booking_continuation');
+    assert.match(String(r.phase), /cancel/u, r.reply);
+  });
+  test(`${channel}/${language}: a January date said in December is next January`, async t => {
+    const f = fixture(t, language, { channel });
+    const offer = await f.say(w.january);
+    assert.equal(offer.phase, 'awaiting_reschedule_confirmation', offer.reply);
+    assert.deepEqual(f.moves, []);
+    await f.say(w.yes, 'confirmation');
+    assert.deepEqual(f.moves, ['event-2 2027-01-04T16:00:00+01:00']);
+  });
+}
+test('a question or thanks about the just-completed booking is still answered about that booking', async t => {
+  const f = fixture(t, 'en', { justBooked: { position: 2, name: 'Sara Tester' } });
+  await f.say(LANGUAGES[3].vague);
+  const r = await f.say('Is the booking for Sara Tester confirmed?', 'booking_status');
+  assert.notEqual(r.phase, 'awaiting_reschedule_confirmation', r.reply);
+  assert.deepEqual(f.moves, []);
 });
