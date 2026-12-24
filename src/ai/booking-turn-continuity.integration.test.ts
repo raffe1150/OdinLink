@@ -358,7 +358,8 @@ test('fa/ar: a real weekday range stays a range', async t => {
 
 async function selectedSlot(t: TestContext, language: string, options: Parameters<typeof harness>[3] = {}, channel: Channel = 'telegram') {
   const h = await harness(t, channel, language, options), l = L[language];
-  await h.say(l.ask(weekday(language)), SELECTED(l));
+  // Instagram has no semantic service selection yet, so there the service is named as it is listed.
+  await h.say((channel === 'instagram' ? SPOKEN[language].ask(weekday(language)) : l.ask(weekday(language))), channel === 'instagram' ? BOOK : SELECTED(l));
   await h.say(l.pick, { intent: 'booking_continuation' });
   return h;
 }
@@ -619,6 +620,84 @@ for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as cons
     afterThree(answered.pending, answered.reply);
     if (channel === 'messenger') assert.ok(h.state.routingCalls - paid <= 1);
     assert.equal(h.state.mutations + h.state.unmanaged, 0);
+  });
+}
+
+// The live pilot defect: «حالا» contains the letters of the Arabic word for "no", so an accepted slot was dropped and other times were offered.
+// Arabic weekdays and "now" contain them too. A yes that repeats the held time keeps it; a real refusal still releases it.
+const ACCEPT_AGAIN: Record<string, Array<(d: string) => string>> = {
+  en: [() => 'Yes, now book that same 15:30 for me'], sv: [() => 'Ja, boka nu samma tid 15:30 åt mig'],
+  de: [() => 'Ja, buchen Sie mir jetzt dieselbe Uhrzeit, 15:30'], es: [() => 'Sí, ahora resérvame esa misma hora, 15:30'],
+  fa: [() => 'بله، حالا همون ساعت ۱۵:۳۰ رو برام رزرو کن', () => 'سلام، بله همون ساعت 15:30 رو رزرو کن'],
+  ar: [() => 'نعم، احجز لي الآن الساعة 15:30', d => `نعم، احجز لي يوم ${d} الساعة 15:30`],
+};
+const REFUSE: Record<string, string[]> = {
+  en: ['No, another time please'], sv: ['Nej, en annan tid tack'], de: ['Nein, eine andere Uhrzeit bitte'], es: ['No, otra hora por favor'],
+  fa: ['نه، یه وقت دیگه می‌خوام'], ar: ['لا، هذا الوقت لا يناسبني', 'أريد موعدًا آخر من فضلك', 'ليس هذا الموعد من فضلك'],
+};
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) for (const language of Object.keys(L)) {
+  for (const [i, accept] of ACCEPT_AGAIN[language].entries()) test(`${channel}/${language}: a yes that repeats the held time keeps it (${i + 1})`, async t => {
+    const h = await selectedSlot(t, language, {}, channel);
+    const r = await h.say(accept(weekday(language)), { intent: 'confirmation', affirmed: true });
+    assert.equal(r.pending?.status, 'awaiting_contact', r.reply);
+    assert.equal(localStart(r.pending?.dateTime), `${DATE} 15:30`);
+    assert.equal(h.state.mutations, 0, 'nothing is booked before the contact details');
+  });
+  for (const [i, refuse] of REFUSE[language].entries()) test(`${channel}/${language}: a refusal of the held time releases it (${i + 1})`, async t => {
+    const h = await selectedSlot(t, language, {}, channel);
+    const r = await h.say(refuse, { intent: 'booking_continuation' });
+    assert.notEqual(r.pending?.status, 'awaiting_contact', r.reply);
+    assert.equal(r.pending?.dateTime ?? null, null, r.reply);
+    assert.ok(slotTimes(r.pending).every(time => time !== `${DATE} 15:30`), 'the refused time is not offered again');
+    assert.equal(h.state.mutations, 0);
+  });
+}
+
+// A yes that carries a condition, a choice, another time or another day is not consent for the held slot.
+const NOT_CONSENT: Record<string, string[]> = {
+  es: ['Sí, 15:30 o 16:00', 'Sí, pero mejor a las 16:00', 'Si las 15:30 siguen libres, avísame', '¿Sí, a las 15:30?', 'Sí, pero todavía no reserves las 15:30'],
+  ar: ['نعم، 15:30 أو 16:00', 'نعم، لكن الأفضل الساعة 16:00', 'نعم، الساعة 15:30؟', 'نعم، لكن لا تحجز الساعة 15:30 بعد'],
+};
+for (const [language, texts] of Object.entries(NOT_CONSENT)) for (const text of texts) test(`${language}: not consent for the held time: ${text}`, async t => {
+  const h = await selectedSlot(t, language);
+  const r = await h.say(text, { intent: 'booking_continuation' });
+  assert.notEqual(r.pending?.status, 'awaiting_contact', r.reply);
+  assert.equal(h.state.mutations, 0);
+});
+const OTHER_DAY: Record<string, (d: string) => string> = { en: d => `Yes, ${d} at 15:30`, sv: d => `Ja, på ${d} 15:30`, de: d => `Ja, am ${d} um 15:30`,
+  es: d => `Sí, el ${d} a las 15:30`, fa: d => `بله، ${d} ساعت 15:30`, ar: d => `نعم، يوم ${d} الساعة 15:30` };
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) for (const [language, text] of Object.entries(OTHER_DAY)) {
+  test(`${channel}/${language}: a yes for the same clock on another day is not consent for the held day`, async t => {
+    const h = await selectedSlot(t, language, {}, channel), other = new Date(target.getTime() + 86_400_000).toLocaleDateString(language, { weekday: 'long', timeZone: 'Europe/Stockholm' });
+    const r = await h.say(text(other), { intent: 'booking_continuation' });
+    assert.ok(r.pending?.status !== 'awaiting_contact', r.reply);
+    assert.equal(h.state.mutations, 0);
+    const same = await h.say(text(weekday(language)), { intent: 'confirmation', affirmed: true });
+    assert.equal(same.pending?.status, 'awaiting_contact', same.reply);
+    assert.equal(localStart(same.pending?.dateTime), `${DATE} 15:30`);
+  });
+}
+
+for (const language of Object.keys(L)) test(`${language}: a written date in the yes must be the held date`, async t => {
+  const written = (offset: number) => new Date(target.getTime() + offset * 86_400_000).toLocaleDateString(`${language === 'fa' ? 'fa-u-ca-gregory-nu-latn' : language === 'ar' ? 'ar-u-nu-latn' : language}`,
+    { day: 'numeric', month: 'long', timeZone: 'Europe/Stockholm' });
+  const yes: Record<string, string> = { en: 'Yes', sv: 'Ja', de: 'Ja', es: 'Sí', fa: 'بله', ar: 'نعم' };
+  const h = await selectedSlot(t, language);
+  const wrong = await h.say(`${yes[language]}, ${written(10)}, 15:30`, { intent: 'booking_continuation' });
+  assert.notEqual(wrong.pending?.status, 'awaiting_contact', `${written(10)} ${wrong.reply}`);
+  assert.equal(h.state.mutations, 0);
+  const right = await selectedSlot(t, language);
+  const r = await right.say(`${yes[language]}, ${written(0)}, 15:30`, { intent: 'confirmation', affirmed: true });
+  assert.equal(r.pending?.status, 'awaiting_contact', `${written(0)} ${r.reply}`);
+});
+
+for (const [language, text] of Object.entries({ en: 'Yes, video for tiktok at 15:30', sv: 'Ja, video for tiktok 15:30', de: 'Ja, video for tiktok um 15:30',
+  es: 'Sí, video for tiktok a las 15:30', fa: 'بله، video for tiktok ساعت 15:30', ar: 'نعم، video for tiktok الساعة 15:30' })) {
+  test(`${language}: a yes that names another service is not consent for the held time`, async t => {
+    const h = await selectedSlot(t, language);
+    const r = await h.say(text, { intent: 'booking_continuation' });
+    assert.ok(r.pending?.status !== 'awaiting_contact' || r.pending?.service !== 'Video Consultation', r.reply);
+    assert.equal(h.state.mutations, 0);
   });
 }
 

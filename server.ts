@@ -17208,7 +17208,8 @@ function isPendingSelectionRejectionRequest(text: string, pending: any): boolean
     /\b(?:nein|nicht diese|andere)\s+(?:zeit|uhrzeit|termin)\b/iu.test(raw) ||
     /\b(?:no esa|otra|diferente)\s+(?:hora|cita)\b/iu.test(raw) ||
     /(?<![\p{L}\p{M}])(?:نه|اون\s*وقت\s*نه|آن\s*وقت\s*نه|وقت\s*(?:دیگه|دیگر)|زمان\s*(?:دیگه|دیگر))(?![\p{L}\p{M}])/u.test(raw) ||
-    /(?:لا|ليس هذا الموعد|موعد آخر|وقت آخر)/u.test(raw)
+    // Whole words, in the spelling normalizeConfirmationReply produces: the letters of "no" also occur inside «حالا», «سلام», «الآن» and most Arabic weekdays.
+    /(?<![\p{L}\p{M}])(?:لا|لیس هذا الموعد|(?:موعدا?|وقتا?) اخر)(?![\p{L}\p{M}])/u.test(raw)
   );
 }
 
@@ -17574,19 +17575,14 @@ function isSpanishSelectedSlotConfirmation(
     ) return false;
   }
 
-  const configuredServiceMention = findConfiguredBookingService(text, pending?.businessConfig);
-  if (
-    configuredServiceMention &&
-    normalizeBookingService(configuredServiceMention, configuredServiceMention) !==
-      normalizeBookingService(pending?.service, pending?.service)
-  ) return false;
+  return !namesAnotherServiceThanHeldSlot(text, pending, normalizedRequest);
+}
 
-  if (
-    normalizedRequest?.service?.normalized &&
-    normalizedRequest.service.normalized !== normalizeBookingService(pending?.service, pending?.service)
-  ) return false;
-
-  return true;
+function namesAnotherServiceThanHeldSlot(text: string, pending: any, normalizedRequest?: NormalizedBookingRequest): boolean {
+  const held = normalizeBookingService(pending?.service, pending?.service);
+  const configured = findConfiguredBookingService(text, pending?.businessConfig);
+  return Boolean(configured && normalizeBookingService(configured, configured) !== held) ||
+    Boolean(normalizedRequest?.service?.normalized && normalizedRequest.service.normalized !== held);
 }
 
 // Current scheduling proof is actionable only with a booking/availability cue
@@ -17635,6 +17631,35 @@ function hasAuthoritativeSelectedSlotSchedulingIntent(
       /^(?:\d{1,2}\s*)*$/u.test(dateOrTimeOnly));
 }
 
+/** A yes that names another day than the held slot is not consent for it. A bare weekday matches the held day in any offered week. */
+function namesAnotherDayThanHeldSlot(text: string, pending: any): boolean {
+  const timezone = String(pending?.businessConfig?.timezone || "Europe/Stockholm");
+  const held = getZonedSlotParts(String(pending?.dateTime || ""), timezone);
+  if (!held) return false;
+  // Day and month decide a written date; the year the parser would guess is not something the customer said.
+  const written = parseExplicitNamedBookingDateParts(normalizeLocalizedDigits(text).toLowerCase());
+  if (written) {
+    const [year, month, day] = held.date.split("-").map(Number);
+    return written.day !== day || written.month !== month || (written.year !== undefined && written.year !== year);
+  }
+  const named = parseBookingDate(text, timezone);
+  if (!named?.value) return false;
+  const weekday = named.kind === "weekday" ? getBookingWeekdayReference(text) : undefined;
+  return weekday?.qualifier === "bare"
+    ? weekday.weekday !== new Date(`${held.date}T12:00:00Z`).getUTCDay()
+    : named.value !== held.date;
+}
+
+/** Spanish and Arabic "yes" that repeats the held clock. The accent or the comma separates "sí" from the conditional "si". */
+function isUnconditionalYesForHeldClock(text: string, pending: any, normalizedRequest?: NormalizedBookingRequest): boolean {
+  const raw = normalizeLocalizedDigits(text).normalize("NFC").trim();
+  if (!/^(?:sí|si(?=\s*[,.!])|نعم)(?![\p{L}\p{M}])/iu.test(raw) || /[?؟¿]/u.test(raw)) return false;
+  if (/(?<![\p{L}\p{M}])(?:no|pero|o|quizás?|tal vez|si no|لا|لكن|ولكن|أو|او|ربما|ليس|إذا|اذا|لو)(?![\p{L}\p{M}])/iu.test(raw.replace(/^(?:sí|si|نعم)/iu, ""))) return false;
+  if (new Set(raw.match(/\d{1,2}[:.]\d{2}/gu) || []).size > 1) return false;
+  if (isCancellationIntent(raw) || isRescheduleIntent(raw) || isPendingSelectionRejectionRequest(raw, pending)) return false;
+  return !normalizedRequest?.dateConflict;
+}
+
 function isPendingSlotConfirmation(
   text: string | undefined,
   pending: any,
@@ -17643,7 +17668,7 @@ function isPendingSlotConfirmation(
   if (!pending || !["awaiting_confirmation", "awaiting_contact"].includes(String(pending.status || ""))) return false;
 
   const raw = String(text || "").trim();
-  if (!raw) return false;
+  if (!raw || namesAnotherDayThanHeldSlot(raw, pending)) return false;
 
   if (isSpanishSelectedSlotConfirmation(raw, pending, normalizedRequest)) return true;
   const normalizedConfirmation = normalizeConfirmationReply(raw);
@@ -17686,6 +17711,8 @@ function isPendingSlotConfirmation(
   });
 
   if (selectedTime !== pendingTime) return false;
+  if (namesAnotherServiceThanHeldSlot(raw, pending, normalizedRequest)) return false;
+  if (isUnconditionalYesForHeldClock(raw, pending, normalizedRequest)) return true;
 
   // A customer repeating the offered time with normal confirmation wording
   // must count as confirmation, even without words such as "yes" or "ok".
@@ -22383,13 +22410,15 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   const pendingSlotConfirmationAtEntry = !currentSchedulingReplacesSelection && (
     isPendingSlotConfirmation(text, pending, normalizedRequest) ||
     (retainAuthoritativeSelectedSlot &&
-      isPendingSlotConfirmation(text.split(/[.!?؟。]+\s*/u)[0], pending, normalizedRequest)) ||
+      // The first sentence keeps its own mark, so a question is still read as one.
+      isPendingSlotConfirmation(text.match(/^[^.!?؟。]*[.!?؟。]?/u)![0], pending, normalizedRequest)) ||
     contactSubmissionWhileAwaitingConfirmation);
   const controlledPendingConfirmationAtEntry = Boolean(
     !currentSchedulingReplacesSelection &&
     controlledUnderstandingCandidates.confirmation &&
     pending?.operation === "new_booking" &&
     pending?.dateTime &&
+    !namesAnotherDayThanHeldSlot(text, pending) &&
     findOwnedOfferedSlot(pending, pending.dateTime)
   );
   const pendingSlotConfirmationAcceptedAtEntry =
