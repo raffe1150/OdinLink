@@ -253,7 +253,7 @@ import {
 } from "./src/ai/channel-reliability";
 import { BOOKING_DATE_LOCALES } from "./src/ai/booking-date-presentation";
 import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
-import { approvesProposedMove } from "./src/ai/reschedule-consent";
+import { approvesProposedMove, declinesPendingChange } from "./src/ai/reschedule-consent";
 import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
@@ -9012,7 +9012,12 @@ function isCompletedCancellationStatusQuestion(text?: string): boolean {
 
 function isCancellationRejection(text?: string): boolean {
   const raw = String(text || "").trim().toLowerCase();
-  return /^(?:nej|nej tack|avbryt|nein|nicht stornieren|no|no canceles|لا|لا تلغي|لا تلغ|keep it|don'?t cancel|na|نه|خیر|لغو نکن)[!.؟?\s]*$/iu.test(raw);
+  if (/^(?:nej|nej tack|avbryt|nein|nicht stornieren|no|no canceles|لا|لا تلغي|لا تلغ|keep it|don'?t cancel|na|نه|خیر|لغو نکن)[!.؟?\s]*$/iu.test(raw)) return true;
+  if (declinesPendingChange(raw)) return true;
+  // The conversation router read a plain refusal. Naming another time or another appointment asks for something else.
+  const route = semanticRouteScope.getStore();
+  return route?.decision?.declinesPending === true && route.text === normalizeConversationText(String(text ?? '')) && !/[?؟]/u.test(raw) &&
+    !namesAppointmentTime(raw) && !leavesAppointmentOpen(raw);
 }
 
 function getCancellationPolicy(config: any) {
@@ -15817,9 +15822,17 @@ type MessengerReminderAuthorization = {
 
 /** Bound text dispatch and response-body consumption; abort is ambiguous, never retried. */
 async function fetchNativeKnowledgeText(input: string, init: RequestInit, canDispatch?: () => boolean): Promise<Response> {
-  const dispatch = (options: RequestInit) => {
+  const dispatch = async (options: RequestInit) => {
     if (canDispatch && !canDispatch()) throw new Error('telegram_cancellation_reply_superseded');
-    return fetch(input, options);
+    try { return await fetch(input, options); }
+    catch (error) {
+      const unsent = connectionWasNeverEstablished(error), retry = unsent && !canDispatch && !options.signal?.aborted;
+      const cause = (error as any)?.cause, code = String(cause?.code ?? cause?.errors?.[0]?.code ?? '');
+      console.warn('[ChannelConnection]', { delivery: unsent ? 'DEFINITIVELY_UNSENT' : 'AMBIGUOUS', retry, code: /^[A-Z_]{3,40}$/u.test(code) ? code : null });
+      // No provider here has an idempotency key: only a message that provably never left may be sent once more.
+      if (!retry) throw error;
+      return fetch(input, options);
+    }
   };
   const recoverySignal = nativeIntakeScope.getStore()?.managedReply?.recoverySignal;
   if (recoverySignal) init = { ...init, redirect: 'error', signal: recoverySignal };
@@ -15870,12 +15883,15 @@ async function fetchNativeKnowledgeText(input: string, init: RequestInit, canDis
   },authorizationDeadlineAt);
 }
 
-const TELEGRAM_PRECONNECT_ERRORS = new Set(['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT']);
+const PRECONNECT_ERRORS = new Set(['EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT']);
+/** These codes also occur on an open connection; only the connect call itself proves that nothing was sent. */
+const CONNECT_CALL_ERRORS = new Set(['ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH']);
 
-function telegramConnectionWasNeverEstablished(error: unknown): boolean {
+function connectionWasNeverEstablished(error: unknown): boolean {
   const cause = error instanceof Error ? error.cause : null;
   const beforeConnect = (failure: unknown) => failure !== null && typeof failure === 'object' &&
-    'code' in failure && typeof failure.code === 'string' && TELEGRAM_PRECONNECT_ERRORS.has(failure.code);
+    'code' in failure && typeof failure.code === 'string' && (PRECONNECT_ERRORS.has(failure.code) ||
+    CONNECT_CALL_ERRORS.has(failure.code) && 'syscall' in failure && failure.syscall === 'connect');
   return cause instanceof AggregateError
     ? cause.errors.length > 0 && cause.errors.every(beforeConnect)
     : beforeConnect(cause);
@@ -15900,7 +15916,7 @@ async function sendTelegramCancellationReceipt(token: string, recipient: string,
             }, () => current() && !signal.aborted);
           });
         } catch (error) {
-          preconnect = !signal.aborted && telegramConnectionWasNeverEstablished(error);
+          preconnect = !signal.aborted && connectionWasNeverEstablished(error);
           throw error;
         }
         const delivery = classifyNativeSendResponse('telegram', recipient, response, await response.json().catch(() => null));
@@ -21320,7 +21336,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       releasedSelectedSlot
     });
   };
-  const bookingInterrupted = hasBookingInterruption(text) &&
+  // "No, don't cancel it" answers the open cancel or move question; it does not pause a booking.
+  const declinesOpenChange = !pending && Boolean(getCancellationContext(sessionId) || getRescheduleContext(sessionId)) && isCancellationRejection(text);
+  const bookingInterrupted = !declinesOpenChange && hasBookingInterruption(text) &&
     !isExplicitBusinessActionRequest(withoutNegatedBookingClauses(text));
   const currentInformationQuestion = clarifiesReference || isCurrentBusinessInformationRequest(text,businessConfig);
   const guidanceServices = semanticBookingRequest(text)?.intent === "new_booking" && isBookingGoalWithUnresolvedService(text)

@@ -3,6 +3,7 @@
  * list with its number, and only ever got the same list back. Real native adapters and the shared booking engine; routing is SCRIPTED,
  * calendar and database are in-memory. No network, no paid call.
  */
+import { declinesPendingChange } from './reschedule-consent';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { incidentConfig, incidentFlags, incidentInbound, incidentSession, interceptedIncidentSend, type IncidentChannel } from '../../tests/helpers/p0-incident-knowledge';
@@ -34,7 +35,9 @@ function fixture(t: TestContext, language: string, options: { starts?: string[];
     extendedProperties: { private: { platform: channel, userId: 'someone-else', businessId: '77' } } });
   const replies: string[] = [], moves: string[] = [];
   let intent = 'reschedule', routed = 0, lookups = 0;
+  const failures: Error[] = [];
   t.mock.method(globalThis, 'fetch', async (input: any, init: any) => {
+    if (failures.length) throw failures.shift();
     replies.push(interceptedIncidentSend(input, init));
     return Response.json({ ok: true, result: { message_id: replies.length, chat: { id: Number(RECIPIENT) } }, message_id: String(replies.length), recipient_id: RECIPIENT,
       messages: [{ id: `wamid.${replies.length}` }], contacts: [{ wa_id: RECIPIENT }] });
@@ -45,9 +48,9 @@ function fixture(t: TestContext, language: string, options: { starts?: string[];
     semanticRoutingRuntime: new SemanticRoutingRuntime({
       config: readSemanticRoutingConfig({ ODINLINK_SEMANTIC_ROUTING_MODE: 'owner', ODINLINK_SEMANTIC_ROUTING_BUSINESS_IDS: '77', ODINLINK_SEMANTIC_ROUTING_OWNER_CONVERSATIONS: `77:${channel}:${RECIPIENT}` }),
       classifier: { classify: async ({ message }: any) => { routed++; const move = ['reschedule', 'cancellation'].includes(intent);
-        return { output: { primaryIntent: intent, secondaryIntents: [], confidence: 0.99, requestsMutation: move, asksInformation: false, confirmation: intent === 'confirmation' ? 'affirmed' : 'none',
+        return { output: { primaryIntent: intent === 'refusal' ? 'confirmation' : intent, secondaryIntents: [], confidence: 0.99, requestsMutation: move, asksInformation: false, confirmation: intent === 'confirmation' ? 'affirmed' : intent === 'refusal' ? 'rejected' : 'none',
           continuesActiveBooking: intent === 'booking_continuation', language, resolvedQuestion: message, referencesResolved: false, languageSwitch: false,
-          bookingRequest: { serviceMention: '', affirmative: move }, mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, evidence: [{ quote: message, intent }] } }; } } as any,
+          bookingRequest: { serviceMention: '', affirmative: move }, mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' }, evidence: [{ quote: message, intent: intent === 'refusal' ? 'confirmation' : intent }] } }; } } as any,
     }),
     semanticLanguageResolver: async () => ({ language, confidence: 1 }), incrementUsage: async () => ({ allowed: true, count: 1, limit: 100 }), postProcess: async () => {},
     knowledgeSearch: forbidden, aiGenerate: forbidden, geminiGenerate: forbidden, notifyReschedule: async () => true,
@@ -68,7 +71,7 @@ function fixture(t: TestContext, language: string, options: { starts?: string[];
   }
   const say = async (text: string, as = 'reschedule') => { intent = as; t.mock.timers.tick(5000); const before = replies.length; await incidentInbound(boundary, channel, text);
     return { reply: replies.slice(before).join('\n'), phase: (boundary.appointmentOperationState(session) as any).phase, selection: (boundary.pendingStateSnapshot?.(session) as any)?.selection }; };
-  return { say, moves, rows, session, counts: () => ({ routed, lookups }) };
+  return { say, moves, rows, session, failures, counts: () => ({ routed, lookups }) };
 }
 const isList = (reply: string) => /1\).*\n2\)/u.test(reply);
 
@@ -339,5 +342,86 @@ for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as cons
     assert.match(String(r.phase), /cancellation_reason/u, r.reply);
     const confirm = digits((await f.say(w.reasonWithTime, 'booking_continuation')).reply);
     assert.ok(confirm.includes('17:00') && confirm.includes('23'), confirm);
+  });
+}
+
+// The live Telegram conversation of 2026-12-24, 13:30: "نه، لغوش نکن" was not read as a no, and the repeated question was lost to one connection failure.
+const REFUSALS: Record<string, { cancel: string[]; move: string[]; unlisted: string; notRefusal: string[]; cancelKept: RegExp; moveKept: RegExp }> = {
+  fa: { cancel: ['نه، لغوش نکن', 'نه بذار بمونه', 'نه ممنون، نگهش دار', 'نمی‌خوام لغوش کنم', 'نه پشیمون شدم'], move: ['نه، تغییرش نده', 'نه، بذار همون‌جوری بمونه'], unlisted: 'نه دیگه، فعلاً کاری به کارش نداشته باش',
+    notRefusal: ['نه، لغوش کن', 'نه، ساعت ۱۶ بهتره', 'پشیمون شدم', 'نه، نوبت آرش رو لغو کن'], cancelKept: /حفظ می/u, moveKept: /./u },
+  ar: { cancel: ['لا، لا تلغه', 'لا، اتركه كما هو', 'لا شكراً', 'لا، أبقِ الموعد'], move: ['لا، لا تغيّره', 'لا، اتركه كما هو'], unlisted: 'لا، انس الأمر الآن من فضلك',
+    notRefusal: ['لا، ألغه', 'لا، الساعة 16:00 أفضل', 'غيرت رأيي'], cancelKept: /سيبقى/u, moveKept: /./u },
+  sv: { cancel: ['Nej, avboka den inte', 'Nej, låt den vara', 'Nej tack, jag vill behålla tiden', 'Avboka inte min tid'], move: ['Nej, flytta den inte', 'Nej, låt den vara kvar'], unlisted: 'Nej, strunt samma just nu',
+    notRefusal: ['Nej, avboka den', 'Nej, 16:00 passar bättre', 'Jag har ångrat mig'], cancelKept: /behålls/u, moveKept: /./u },
+  en: { cancel: ["No, don't cancel it", 'No, leave it as it is', 'No thanks, keep my appointment', 'No, I changed my mind'], move: ["No, don't move it", 'No, leave it as it is'], unlisted: 'Nah forget about it for now',
+    notRefusal: ['No, cancel it', 'No, 16:00 is better', 'I changed my mind', 'No, cancel the other one'], cancelKept: /will be kept/u, moveKept: /./u },
+  de: { cancel: ['Nein, stornieren Sie ihn nicht', 'Nein, bitte lassen Sie den Termin bestehen', 'Nein danke, ich möchte den Termin behalten', 'Nein, bitte nicht stornieren'], move: ['Nein, verschieben Sie ihn nicht', 'Nein, lassen Sie es so'], unlisted: 'Nein, das hat sich erledigt',
+    notRefusal: ['Nein, stornieren Sie ihn', 'Nein, 16:00 passt besser', 'Ich habe es mir anders überlegt'], cancelKept: /bleibt bestehen/u, moveKept: /./u },
+  es: { cancel: ['No, no la canceles', 'No, déjala así', 'No gracias, quiero mantener mi cita', 'No canceles mi cita'], move: ['No, no la cambies', 'No, déjala como está'], unlisted: 'No, olvídalo por ahora',
+    notRefusal: ['No, cancélala', 'No, a las 16:00 es mejor', 'He cambiado de idea'], cancelKept: /se mantiene/u, moveKept: /./u },
+};
+const disconnected = (code: string, syscall = 'connect') => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('synthetic'), { code, syscall }) });
+for (const { language, named } of LANGUAGES) {
+  const w = CHANGE_WORDS[language], no = REFUSALS[language];
+  test(`${language}: natural refusals are read, and nothing that asks for something is`, () => {
+    for (const text of [...no.cancel, ...no.move]) assert.ok(declinesPendingChange(text), text);
+    for (const text of [...no.notRefusal, w.yes, w.reason, w.one, w.it, named, no.unlisted, `${no.cancel[0]}?`]) assert.ok(!declinesPendingChange(text), text);
+  });
+}
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) for (const { language, named } of LANGUAGES) {
+  const w = CHANGE_WORDS[language], no = REFUSALS[language];
+  const asked = async (t: TestContext) => {
+    const f = fixture(t, language, { channel });
+    Object.assign(incidentConfig, { allowCancellation: true, googleCalendarId: 'cal' });
+    await f.say(w.time, 'cancellation');
+    const r = await f.say(w.reason, 'booking_continuation');
+    assert.equal(r.phase, 'awaiting_cancellation_confirmation', r.reply);
+    return f;
+  };
+  test(`${channel}/${language}: a natural no keeps the appointment, also in words only the router understands`, async t => {
+    const f = await asked(t);
+    for (const text of [no.cancel[0], no.unlisted]) {
+      const r = await f.say(text, 'refusal');
+      assert.match(r.reply, no.cancelKept, `${text}: ${r.reply}`);
+      assert.equal(boundary.cancellationState(f.session), null);
+      await f.say(w.time, 'cancellation'); await f.say(w.reason, 'booking_continuation');
+    }
+  });
+  test(`${channel}/${language}: a natural no leaves the appointment where it is`, async t => {
+    const f = fixture(t, language, { channel });
+    for (const text of [no.move[0], no.unlisted]) {
+      assert.equal((await f.say(named)).phase, 'awaiting_reschedule_confirmation');
+      const r = await f.say(text, 'refusal');
+      assert.notEqual(r.phase, 'awaiting_reschedule_confirmation', `${text}: ${r.reply}`);
+      assert.ok(r.reply && !digits(r.reply).includes('17:00'), r.reply);
+    }
+    assert.deepEqual(f.moves, []);
+  });
+  test(`${channel}/${language}: "no, <another time>" is not a refusal of the move`, async t => {
+    const f = fixture(t, language, { channel });
+    await f.say(named);
+    const other = await f.say(no.notRefusal[1], 'refusal');
+    assert.match(String(other.phase), /reschedule/u, other.reply);
+    assert.deepEqual(f.moves, []);
+  });
+}
+for (const channel of ['telegram', 'whatsapp', 'messenger', 'instagram'] as const) {
+  test(`${channel}: a message that never left is sent once more; an uncertain one is not`, async t => {
+    const f = fixture(t, 'fa', { channel });
+    const text = 'می‌خوام یکی از وقت‌هام رو جابه‌جا کنم';
+    for (const code of ['ECONNREFUSED', 'ETIMEDOUT']) {
+      f.failures.push(disconnected(code));
+      const r = await f.say(text);
+      assert.ok(isList(r.reply), `${code}: ${r.reply}`);
+      assert.equal(r.reply.match(/1\)/gu)?.length, 1);
+    }
+    for (const error of [disconnected('ECONNRESET', 'read'), disconnected('ETIMEDOUT', 'read'), disconnected('UND_ERR_SOCKET', '')]) {
+      f.failures.push(error);
+      assert.equal((await f.say(text)).reply, '', (error as any).cause.code);
+      assert.equal(f.failures.length, 0);
+    }
+    f.failures.push(disconnected('ECONNREFUSED'), disconnected('ECONNREFUSED'));
+    assert.equal((await f.say(text)).reply, '');
+    assert.equal(f.failures.length, 0);
   });
 }
