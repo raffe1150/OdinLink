@@ -159,6 +159,85 @@ for (const channel of ['telegram', 'whatsapp'] as const) {
   });
 }
 
+const EVERYDAY_YES: Record<string, string[]> = {
+  sv: ['Ja absolut', 'Ja det vill jag', 'Absolut, gärna', 'Japp kör', 'Ja, fortsätt'], en: ['Yes, definitely', 'Absolutely', 'Sure, go ahead', 'Yeah sure', 'Let’s do it'],
+  de: ['Ja, auf jeden Fall', 'Ja natürlich', 'Klar, gerne', 'Ja, weiter'], es: ['Claro que sí', 'Sí, adelante', 'Por supuesto', 'Dale'],
+  fa: ['آره حتماً', 'آره بریم', 'اوکی', 'بله ادامه بدیم', 'باشه حتما'], ar: ['أكيد', 'نعم تابع', 'طبعا', 'تمام، نكمل'],
+};
+const NOT_YES: Record<string, string[]> = {
+  sv: ['Nej tack', 'Ja, men en annan tid', 'Ja om jag får ta med hunden', 'Ja, fast på tisdag'], en: ['No thanks', 'Yes, but another time', 'Yes if my dog can come', 'Yes, but on Tuesday'],
+  de: ['Nein danke', 'Ja, aber eine andere Zeit', 'Ja, wenn mein Hund mitkommen darf'], es: ['No, gracias', 'Sí, pero otra hora', 'Sí, si puedo llevar a mi perro'],
+  fa: ['نه ممنون', 'آره ولی یه ساعت دیگه', 'آره اگه بتونم سگم رو بیارم'], ar: ['لا شكرا', 'نعم لكن وقت آخر', 'نعم إذا أمكنني إحضار كلبي'],
+};
+for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as const) for (const [language, [book, info]] of Object.entries(languages)) {
+  test(`${channel}/${language}: every clear everyday acceptance shows the kept time and books nothing`, async t => {
+    for (const yes of EVERYDAY_YES[language]) {
+      const r = await play(t, channel, language, [[`${book} ${info}`, mixed(book, info)], [yes, CONTINUE]]);
+      assert.equal(r.states[1].status, 'awaiting_confirmation', `${yes}: ${r.perTurn[1].join(' ')}`); assert.equal(Date.parse(r.states[1].dateTime), Date.parse(chosen), yes);
+      assert.match(r.perTurn[1].join(' '), /14:15|١٤:١٥|۱۴:۱۵/u, yes); assert.equal(r.actions, 0);
+    }
+  });
+  test(`${channel}/${language}: a refusal, a condition or another wish never brings the kept time back`, async t => {
+    // Both when the router reads it correctly (not affirmative) and, for wording the host recognises itself, when it does not.
+    for (const words of NOT_YES[language]) {
+      const r = await play(t, channel, language, [[`${book} ${info}`, mixed(book, info)], [words, { primary: 'booking_continuation', affirmative: false }]]);
+      assert.equal(r.states[1]?.dateTime ?? null, null, `${words}: ${r.perTurn[1].join(' ')}`); assert.equal(r.actions, 0);
+    }
+  });
+}
+for (const channel of ['telegram', 'whatsapp'] as const) {
+  const [book, info] = languages.fa;
+  test(`${channel}: an everyday acceptance after a plain question shows the offered times, and never confirms a selected one`, async t => {
+    const r = await play(t, channel, 'fa', [[info, QUESTION(info)], ['آره حتماً', CONTINUE]]);
+    assert.equal(r.states[1].dateTime ?? null, null); assert.match(r.perTurn[1].join(' '), /14:00|۱۴:۰۰/u); assert.equal(r.actions, 0);
+    const selected = await play(t, channel, 'fa', [[info, QUESTION(info)], ['آره حتماً', CONTINUE]], { status: 'awaiting_confirmation', dateTime: chosen, selectedSlotEnd: plus(chosen),
+      customerName: 'Sara Test', customerPhone: '0701740605' });
+    assert.equal(selected.states[1].status, 'awaiting_confirmation'); assert.equal(selected.actions, 0);
+  });
+  test(`${channel}: a day, a time or a question in the words overrides a wrong "accepts" reading`, async t => {
+    for (const words of ['آره ولی چهارشنبه', 'آره ساعت ۱۶', 'آره، چقدر طول می‌کشه؟']) {
+      const r = await play(t, channel, 'fa', [[`${book} ${info}`, mixed(book, info)], [words, CONTINUE]]);
+      assert.notEqual(r.states[1]?.dateTime && Date.parse(r.states[1].dateTime), Date.parse(chosen), words); assert.equal(r.actions, 0);
+    }
+  });
+}
+
+const YES_TO_SLOT: Reading = { primary: 'confirmation', confirmation: 'affirmed' };
+const HELD = { status: 'awaiting_confirmation', expectedInput: 'confirmation', dateTime: chosen, selectedSlotEnd: plus(chosen) };
+for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as const) for (const language of Object.keys(languages)) {
+  test(`${channel}/${language}: every clear everyday yes to "shall I book it?" moves on to the contact details, once and without booking`, async t => {
+    for (const yes of [languages[language as keyof typeof languages][2], ...EVERYDAY_YES[language]]) {
+      const r = await play(t, channel, language, [[yes, YES_TO_SLOT]], HELD);
+      assert.equal(r.states[0].status, 'awaiting_contact', `${yes}: ${r.perTurn[0].join(' ')}`); assert.equal(Date.parse(r.states[0].dateTime), Date.parse(chosen));
+      assert.ok(!r.states[0].customerName, `"${yes}" is not a name: ${r.states[0].customerName}`); assert.equal(r.perTurn[0].length, 1); assert.equal(r.actions, 0);
+    }
+  });
+  test(`${channel}/${language}: a refusal, a condition or another wish is never consent, even when the router says it is`, async t => {
+    for (const words of NOT_YES[language]) {
+      const r = await play(t, channel, language, [[words, YES_TO_SLOT]], { ...HELD, customerName: 'Sara Test', customerPhone: '0701740605' });
+      assert.notEqual(r.states[0]?.status, 'awaiting_contact', words); assert.equal(r.actions, 0, words);
+    }
+  });
+}
+for (const channel of ['telegram', 'whatsapp'] as const) {
+  test(`${channel}: without an affirmed reading, with a question, or for a time we never offered, an everyday yes is not consent`, async t => {
+    const complete = { ...HELD, customerName: 'Sara Test', customerPhone: '0701740605' };
+    for (const [words, reading, seed] of [
+      ['آره حتماً', { primary: 'booking_continuation' }, complete], ['آره حتماً', { primary: 'general_conversation', affirmative: false }, complete],
+      ['آره حتماً', { primary: 'clarification', affirmative: false }, complete], ['آره حتماً', { ...YES_TO_SLOT, confidence: 0.2 }, complete],
+      ['آره حتماً، پارکینگ دارید؟', YES_TO_SLOT, complete], ['آره حتماً', YES_TO_SLOT, { ...complete, ownedOfferedSlots: [] }],
+    ] as ReadonlyArray<readonly [string, Reading, Record<string, unknown>]>) {
+      const r = await play(t, channel, 'fa', [[words, reading]], seed);
+      assert.equal(r.actions, 0, words + JSON.stringify(reading)); assert.notEqual(r.states[0]?.status, 'awaiting_contact', words + JSON.stringify(reading));
+    }
+  });
+  test(`${channel}: a yes after a question in between shows the selected time again before it can be consent`, async t => {
+    const info = languages.fa[1];
+    const r = await play(t, channel, 'fa', [[info, QUESTION(info)], ['آره حتماً', YES_TO_SLOT], ['آره حتماً', YES_TO_SLOT]], HELD);
+    assert.equal(r.states[1].status, 'awaiting_confirmation'); assert.ok(!r.states[1].continuationPaused); assert.equal(r.states[2].status, 'awaiting_contact'); assert.equal(r.actions, 0);
+  });
+}
+
 test('the closing question names the kept time in every language and claims no booking', () => {
   const texts = Object.keys(languages).map(language => b.keptTimeQuestion(language, '2026-12-28T14:15:00+01:00'));
   assert.equal(texts[0], 'Du valde måndag 28 december kl. 14:15. Vill du gå vidare med bokningen?');

@@ -255,7 +255,7 @@ import { BOOKING_DATE_LOCALES } from "./src/ai/booking-date-presentation";
 import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
 import { approvesProposedMove, declinesPendingChange } from "./src/ai/reschedule-consent";
 import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
-import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
+import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, conflictsWithConfirmation, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
 import {
   isInvalidCustomerNameToken,
@@ -6932,6 +6932,30 @@ function semanticResumesBooking(question: string): boolean {
   return d?.lane === 'booking' && route!.text === normalizeConversationText(question) && (d.continuesBooking === true ||
     (d.booking?.intent === 'new_booking' && d.booking.affirmative && !d.booking.serviceMention && isPositiveBookingConfirmation(question)));
 }
+/** Sol read exactly this whole text as clearly accepting to go on with the waiting booking, whatever the wording. Host checks still refuse it
+ * when the text asks something, corrects, or names a day or time: then those words decide, never a time kept earlier. */
+function semanticAcceptsGoingOn(question: string): boolean {
+  const route = semanticRouteScope.getStore();
+  return route?.decision?.acceptsGoingOn === true && route.text === normalizeConversationText(question) && saysNothingButYes(question);
+}
+/** Host check next to a semantic acceptance: no question, number, refusal, doubt, reservation, condition, correction, day, time or service. */
+function saysNothingButYes(question: string): boolean {
+  return !/[?؟\p{N}]/u.test(question) && !/(?<!\p{L})(?:but|men|fast|aber|pero|ولی|اما|لکن|لكن|ولكن)(?!\p{L})/iu.test(question) &&
+    !conflictsWithConfirmation(question) && !isThanksOnlyText(question) && !hasBookingInterruption(question) && !hasBookingCorrectionCue(question) &&
+    !hasConditionalWording(question) && !/(?<!\p{L})(?:اگه|لو|بشرط|به شرط)(?!\p{L})/u.test(question) && !isCancellationIntent(question) && !isRescheduleIntent(question) &&
+    !resolveExplicitBookingDate(question) && !getBookingWeekdayReference(question) && !parseTimeConstraint(question);
+}
+/** The whole turn is one clear yes to our question. Such words confirm; they are never a customer's name or phone number. */
+function semanticYesOnly(question: string): boolean {
+  const route = semanticRouteScope.getStore();
+  return route?.decision?.consentsToPending === true && route.text === normalizeConversationText(question) && saysNothingButYes(question);
+}
+/** Final consent to the one selected time, in any wording: Sol read this whole text as a clear yes to our question, and the host finds nothing
+ * else in it. Ownership, availability, contact details and the calendar write keep all their own checks. */
+function semanticConfirmsHeldSlot(question: string, pending: any): boolean {
+  return semanticYesOnly(question) && pending?.operation === "new_booking" && pending.status === "awaiting_confirmation" && !pending.continuationPaused &&
+    Boolean(findOwnedOfferedSlot(pending, pending.dateTime)) && !namesAnotherServiceThanHeldSlot(question, pending);
+}
 /** The customer stopped the booking in their own words: a later "yes" or a kept time cannot bring it back, only their explicit request. */
 function markStoppedByCustomer(pending: any): void {
   pending.stoppedByCustomer = true;
@@ -6942,6 +6966,7 @@ function markStoppedByCustomer(pending: any): void {
 function routingBookingContext(pending: any, message: string) {
   return { resumable: pending?.pausedForInformation === true || Boolean(pending?.chosenOfferedStart),
     plainYes: isPositiveBookingConfirmation(message),
+    confirmsWaitingTime: isPositiveBookingConfirmation(message) || isPendingSlotConfirmation(message, pending),
     choosesOfferedTime: (words: string) => Boolean(offeredTimeChoice(words, pending)) };
 }
 /** Questions answered later by the durable runtime while a chosen time waits: which conversation, and which time. In memory only: after a
@@ -14522,6 +14547,7 @@ function extractNaturalPendingCustomerName(text?: string): string | null {
 
 function extractPendingBookingCustomerName(text: string | undefined, pending: any): string | null {
   const raw = String(text || "").trim();
+  if (semanticYesOnly(raw)) return null;
 
   if (
     isThanksOnlyText(raw) ||
@@ -17764,6 +17790,7 @@ function isPendingSlotConfirmation(
   const raw = String(text || "").trim();
   if (!raw || namesAnotherDayThanHeldSlot(raw, pending)) return false;
 
+  if (semanticConfirmsHeldSlot(raw, pending)) return true;
   if (isSpanishSelectedSlotConfirmation(raw, pending, normalizedRequest)) return true;
   const normalizedConfirmation = normalizeConfirmationReply(raw);
   const persianSelectedSlotAuthorization =
@@ -21470,7 +21497,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         // A bare "yes" accepts going on, not a time: show the state it goes on from, so the next answer is about a time the customer sees.
         const waitsForTime = pending.status === "awaiting_time_selection" && !findOwnedOfferedSlot(pending, pending.chosenOfferedStart) && pending.offeredSlots?.length;
         const waitsForConfirmation = pending.status === "awaiting_confirmation" && pending.dateTime;
-        if (goesOn && isPositiveBookingConfirmation(text) && (waitsForTime || waitsForConfirmation)) {
+        if (goesOn && (isPositiveBookingConfirmation(text) || semanticAcceptsGoingOn(text)) && (waitsForTime || waitsForConfirmation)) {
           const reply = formatAuthoritativeBookingContinuation(sessionId,
             pending.language || getConversationLanguage(sessionId, text, businessConfig), deterministicToneConfig);
           if (await send(reply) !== false) {
@@ -21950,7 +21977,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           ) ? phone : null;
         },
       });
-      controlledUnderstandingCandidates = resolution.candidates;
+      controlledUnderstandingCandidates = semanticYesOnly(text) ? { ...resolution.candidates, name: undefined, phone: undefined } : resolution.candidates;
       activeStructuredUnderstandingAdoptionRuntime.emitDecisions(
         bookingCorrelationId,
         resolution.decisions,
@@ -22602,7 +22629,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
   });
   let authoritativeNormalizedRequest = normalizedRequest, normalizedStateReplaced = false, deterministicTransition: ReturnType<typeof applyNormalizedRequestToPending> | null = null;
   // The time chosen earlier, next to a question. Any time named now wins, and it still goes through validation and confirmation.
-  const rememberedOffer = isPositiveBookingConfirmation(text) || isBookingResumeRequest(text)
+  const rememberedOffer = isPositiveBookingConfirmation(text) || isBookingResumeRequest(text) || semanticAcceptsGoingOn(text)
     ? findOwnedOfferedSlot(pending, pending?.chosenOfferedStart) : null;
   const entryOwnedSlotSelection = pending?.status === "awaiting_time_selection"
     ? selectOwnedOfferedSlot(text, pending) || (

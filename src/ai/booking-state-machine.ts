@@ -54,12 +54,16 @@ export function getBookingPhase(pending?: Record<string, any> | null): BookingPh
   return 'awaiting_date_or_time';
 }
 
-export function isPositiveBookingConfirmation(text: string): boolean {
-  const raw = String(text || '').normalize('NFKD').toLowerCase()
+function confirmationWords(text: string): string {
+  return String(text || '').normalize('NFKD').toLowerCase()
     .replace(/[\u0300-\u036f\u064B-\u065F\u0670]/gu, '')
     .replace(/[يى]/gu, 'ی').replace(/ك/gu, 'ک').replace(/\u200c/gu, ' ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\s+/g, ' ').trim();
-  if (!raw) return false;
+}
+
+/** A refusal, doubt, change, day, time or service in the words. Whatever else they say, they are not a plain acceptance. */
+export function conflictsWithConfirmation(text: string): boolean {
+  const raw = confirmationWords(text);
 
   // A semantic slot reference is confirmation only when it contains no competing
   // instruction. The transition below separately requires one selected owned slot.
@@ -78,7 +82,12 @@ export function isPositiveBookingConfirmation(text: string): boolean {
     /\b(?:new appointment|new booking|ny tid|neuer termin|nueva cita|nueva reserva|vaght jadid)\b/u,
     /(?:وقت جدید|رزرو جدید|موعد جديد|حجز جديد)/u,
   ];
-  if (conflictingIntent.some(pattern => pattern.test(raw))) return false;
+  return conflictingIntent.some(pattern => pattern.test(raw));
+}
+
+export function isPositiveBookingConfirmation(text: string): boolean {
+  const raw = confirmationWords(text);
+  if (!raw || conflictsWithConfirmation(text)) return false;
 
   // Completing the selected booking is authorization, not an availability query.
   if (/^(?:yes(?: please)? )?(?:please )?complete (?:the|my|this) booking(?: please)?$/u.test(raw)) return true;
