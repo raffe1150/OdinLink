@@ -40,7 +40,7 @@ const nonActions = [
 ] as const;
 
 function fixture(t: TestContext, row: typeof examples[number],
-  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string; alternateRequest?: string; originalDay?: string; originalStart?: string; now?: string },
+  operation: 'lookup' | 'cancellation' | 'reschedule' | 'new_booking', initialRequest?: { reasonQuote?: string; text: string; intent: 'cancellation' | 'booking_policy_question' | 'general_conversation' | 'reschedule'; followUpIntent?: 'booking_continuation' | 'reschedule'; selected?: string; alternateRequest?: string; originalDay?: string; originalStart?: string; now?: string },
   channel: IncidentChannel = 'telegram', unverified?: 'calendar' | 'database',
   lifecycle?: { booking: string; move: string; cancel: string }) {
   boundary.reset();
@@ -125,12 +125,13 @@ function fixture(t: TestContext, row: typeof examples[number],
         const primaryIntent = initial ? initialRequest.intent : isReason ? initialRequest?.followUpIntent ?? 'cancellation'
           : message === row.yes ? 'confirmation' : 'clarification';
         const actionable = primaryIntent === 'cancellation' || primaryIntent === 'reschedule';
-        return { output: { primaryIntent, secondaryIntents: [], confidence: 0.99,
+        const quoted = initial && initialRequest.reasonQuote;
+        return { output: { primaryIntent, secondaryIntents: quoted ? ['general_conversation'] : [], confidence: 0.99,
           requestsMutation: actionable, asksInformation: primaryIntent === 'booking_policy_question', confirmation: message === row.yes ? 'affirmed' : 'none',
           continuesActiveBooking: primaryIntent === 'booking_continuation', language: row.language, resolvedQuestion: message,
           referencesResolved: false, languageSwitch: false, bookingRequest: { serviceMention: '', affirmative: !!initial && actionable },
           mixedParts: { informationSpan: '', bookingSpan: '', informationQuestion: '' },
-          evidence: [{ quote: message, intent: primaryIntent }] } };
+          evidence: [{ quote: quoted ? message.slice(0, 60) : message, intent: primaryIntent }, ...(quoted ? [{ quote: quoted, intent: 'general_conversation' }] : [])] } };
       } },
     }),
     semanticLanguageResolver: async () => ({ language: row.language, confidence: 1 }),
@@ -234,6 +235,40 @@ for (const [language, text] of naturalRequests) {
     assert.deepEqual(f.state(), { calendarExists: true, databaseStatus: 'booked' });
   });
 }
+
+const statedReasons: Record<string, [request: string, reason: string]> = {
+  sv: ['Jag behöver avboka min tid på torsdag, något dök upp på jobbet', 'något dök upp på jobbet'],
+  en: ['I need to cancel my appointment on Thursday, something came up at work', 'something came up at work'],
+  de: ['Ich muss meinen Termin am Donnerstag stornieren, mir ist bei der Arbeit etwas dazwischengekommen', 'mir ist bei der Arbeit etwas dazwischengekommen'],
+  es: ['Necesito cancelar mi cita del jueves, me ha surgido algo en el trabajo', 'me ha surgido algo en el trabajo'],
+  fa: ['می‌خوام نوبت پنج‌شنبه‌ام رو لغو کنم، برنامه‌م عوض شده', 'برنامه‌م عوض شده'],
+  ar: ['أريد إلغاء موعدي يوم الخميس، طرأ أمر في العمل', 'طرأ أمر في العمل'],
+};
+for (const channel of incidentChannels) for (const row of examples) {
+  const [text, reason] = statedReasons[row.language];
+  test(`native ${channel}/${row.language}: a reason given with the request is not asked again, and only an explicit yes cancels`, async t => {
+    const f = fixture(t, row, 'lookup', { text, intent: 'cancellation', reasonQuote: reason }, channel);
+    await f.turn(text);
+    const state = boundary.cancellationState(f.sessionId);
+    assert.equal(state?.lastOperation, 'awaiting_confirmation', f.replies.join('\n')); assert.equal(state?.reason, reason);
+    assert.equal(f.replies.length, 1); assert.equal(f.replies[0], state?.confirmation?.reply, 'the full confirmation question'); assert.ok(state?.confirmation?.deliveredAt);
+    assert.deepEqual(f.actions, []); assert.deepEqual(f.state(), { calendarExists: true, databaseStatus: 'booked' });
+    await f.turn(row.yes);
+    assert.deepEqual(f.state(), { calendarExists: false, databaseStatus: 'cancelled' }); assert.equal(f.actions.filter(action => action === 'delete').length, 1);
+  });
+  test(`native ${channel}/${row.language}: a refusal after a stated reason keeps the appointment`, async t => {
+    const f = fixture(t, row, 'lookup', { text, intent: 'cancellation', reasonQuote: reason }, channel);
+    await f.turn(text); await f.turn(row.no);
+    assert.deepEqual(f.actions, []); assert.deepEqual(f.state(), { calendarExists: true, databaseStatus: 'booked' }); assert.equal(boundary.cancellationState(f.sessionId), null);
+  });
+}
+for (const [text, quote] of [['Hello, I need to cancel my appointment on Thursday', 'Hello'], ['I need to cancel my appointment on Thursday', 'I need to cancel my appointment'],
+  ['I need to cancel my appointment on Thursday, thanks', 'thanks'], ['I need to cancel my appointment on Thursday, my name is Sara Mohammadi', 'my name is Sara Mohammadi'],
+  ['I need to cancel my appointment on Thursday, ok', 'ok']] as const) test(`"${quote}" is not a cancellation reason, whatever the router says`, async t => {
+  const f = fixture(t, examples[1], 'lookup', { text, intent: 'cancellation', reasonQuote: quote });
+  await f.turn(text);
+  assert.equal(boundary.cancellationState(f.sessionId)?.lastOperation, 'awaiting_reason', f.replies.join('\n')); assert.deepEqual(f.actions, []);
+});
 
 for (const [language, text, intent] of nonActions) {
   test(`native cancellation topic stays read-only (${language}): ${text}`, async t => {

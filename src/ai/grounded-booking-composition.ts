@@ -109,6 +109,16 @@ const NEXT_REQUEST: Record<string, RegExp> = {
   fa: /[؟?]|لطفاً|بفرست|بگوی|نیاز|تأیید کنید|تایید کنید/iu,
   ar: /[؟?]|أرسل|يرجى|ما اسم|أحتاج|أكد|تأكيد/iu,
 };
+/** Everyday ways to ask the customer for a contact detail that the shared list above does not know. Only used to see that the reply already
+ * asks: what a reply may claim is still judged with the shared list. What the business itself will send or write is not a request. */
+const CONTACT_REQUEST: Record<string, RegExp> = {
+  en: /(?<!\b(?:i|we|i['’]ll|we['’]ll|will)\s+(?:\w+\s+){0,2})\b(?:send|type|write|drop|pop|reply)\b|\b(?:just|only|still|all i|i['’]ll) need\b|(?<!nothing\s(?:\w+\s)?)\bmissing\b/iu,
+  sv: /(?<!\p{L})(?<!(?:jag|vi)\s+(?:\p{L}+\s+){0,2})(?:skriv|uppge|ge mig|dela|svara med|lämna|fyll i|berätta)(?!\p{L})|(?<!\p{L})(?:saknar|saknas)(?!\p{L})(?! inget)/iu,
+  de: /(?<!\p{L})(?<!wir\s+)(?:schick|send|schreib|teil|nenn|verrat)en sie(?!\p{L})|(?<!\p{L})(?<!ich\s+)(?:schicke?|sende?|schreibe?|teile?|nenne?|verrate?|sage?|gib) mir(?!\p{L})|(?<!\p{L})(?:brauche|brauchen wir|wir brauchen|fehlt|fehlen)(?!\p{L})(?! nichts)/iu,
+  es: /(?<!\p{L})(?:env[ií]|m[aá]nd|escr[ií]b|d[ií]g|ind[ií](?:c|qu)|comp[aá]rt|facil[ií]t)\p{L}*(?:me|nos)(?!\p{L})|(?<!\p{L})(?:dime|dame|deme|déme|faltan?|necesitamos|necesitaría|comp[aá]rt[ea])(?!\p{L})/iu,
+  fa: /بفرما|بنویس(?:ید|ین)?(?!م)|بگید|بگین|(?<!اجازه )(?:بدهید|بدید|بدین)|ارسال کنید|وارد کنید|اعلام کنید|لازم (?:دارم|داریم|است)|فقط .*(?:مانده|مونده)/iu,
+  ar: /(?<!\p{L})(?:اكتب|ارسل)(?:ي|وا)?(?!\p{L})|زود(?:ني|نا|يني)|[اأ]عط(?:ني|نا|يني)|[اأ]خبر(?:ني|نا|يني)|شارك(?:ني|نا|يني)|تزويد(?:ي|نا)|يلزم|ينقص|نحتاج|بحاجة/iu,
+};
 const RESCHEDULE_WORDING: Record<string, RegExp> = {
   en: /\b(?:move|reschedule|change)\b/iu,
   sv: /flytta|omboka|ändra/iu,
@@ -303,7 +313,8 @@ export function validateGroundedBookingReplyDetailed(written: string, facts: Boo
   // The deterministic question asks for the next step by construction. Permission to book is still checked below, whoever wrote it.
   const asked = !!verifiedQuestion && written.endsWith(verifiedQuestion);
   if (!asked && needs.some(action => !actions[action]?.test(prose))) return { valid: false, reason: 'required_next_action_missing' };
-  if (!asked && ['missing_contact', 'confirm_slot'].includes(facts.kind) && !NEXT_REQUEST[facts.language]?.test(prose)) return { valid: false, reason: 'required_next_action_missing' };
+  if (!asked && ['missing_contact', 'confirm_slot'].includes(facts.kind) && !NEXT_REQUEST[facts.language]?.test(prose) &&
+    !(facts.kind === 'missing_contact' && CONTACT_REQUEST[facts.language]?.test(prose.normalize('NFKC').replace(/[\u064b-\u0652\u0640]/gu, '').replace(/[\u200c\s]+/gu, ' ')))) return { valid: false, reason: 'required_next_action_missing' };
   if (facts.kind === 'confirm_slot') {
     const question = prose.match(/[^.!?؟;؛\n]+[?؟](?=[\s\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0f]*$)/u)?.[0];
     if (!question || !asksSlotPermission(question, facts) ||

@@ -5826,6 +5826,23 @@ function ownedCancellationContext(owner: AppointmentStateOwner) {
     ? getCancellationContext(owner.sessionId) : null;
 }
 
+/** The reason a customer gave together with the cancellation request, kept while the appointment is still being found. In memory only: if it
+ * is lost, the customer is simply asked. It is a note, never consent. */
+const statedCancellationReasons = new Map<string, Readonly<{ reason: string; at: number }>>();
+function rememberStatedCancellationReason(sessionId: string, text: string): void {
+  const route = semanticRouteScope.getStore(), reason = route?.text === normalizeConversationText(text) ? route.decision?.cancellationReason?.trim() : undefined;
+  if (!reason || /[?؟]/u.test(reason) || isInvalidCancellationReason(reason) || isGreetingOnlyText(reason) || isThanksOnlyText(reason) ||
+      isCancellationIntent(reason) || isRescheduleIntent(reason) || extractPhoneOnly(reason) || extractNameOnly(reason, false)) return;
+  statedCancellationReasons.delete(sessionId);
+  if (statedCancellationReasons.size >= 5_000) statedCancellationReasons.delete(statedCancellationReasons.keys().next().value!);
+  statedCancellationReasons.set(sessionId, { reason: normalizeCancellationReason(reason), at: Date.now() });
+}
+function takeStatedCancellationReason(sessionId: string): string | null {
+  const stated = statedCancellationReasons.get(sessionId);
+  statedCancellationReasons.delete(sessionId);
+  return stated && Date.now() - stated.at <= 15 * 60_000 ? stated.reason : null;
+}
+
 function isCancellationReasonReply(context: CancellationContext, text: string): boolean {
   // "One of my appointments" may be a new request rather than the reason for this one; the conversation router decides.
   if (leavesAppointmentOpen(text)) return false;
@@ -10744,6 +10761,14 @@ function isGreetingOnlyText(text?: string): boolean {
   if (!raw) return false;
 
   return /^(?:he+j+|hejsan|hallå|halla|hell+o+|hi+|hey+|god morgon|god kväll|god kvall|good morning|good evening|hola|buenos días|buenos dias|buenas tardes|buenas noches|hallo|guten morgen|guten tag|guten abend|sala+m+|salaa+m+|slm|سلام|درود|khob hastin|khoobi|خوب هستین|خوبی|مرحبا|مرحباً|مرحبًا|أهلا|اهلا|السلام عليكم|السلام علیکم)$/.test(raw);
+}
+
+/** The introduction already greets: drop a greeting that opens the reply it is put in front of. Everything else is kept as written. */
+function withoutOpeningGreeting(reply: string): string {
+  const opening = reply.match(/^¡?([^!?.،,؛:;\n]{2,30})(?:[!.،,]|(?=\s*\p{Extended_Pictographic}))[!.،,\s\p{Extended_Pictographic}\ufe0f]*/u);
+  if (!opening || !isGreetingOnlyText(opening[1])) return reply;
+  const rest = reply.slice(opening[0].length);
+  return /[\p{L}\p{N}]/u.test(rest) ? rest.charAt(0).toUpperCase() + rest.slice(1) : reply;
 }
 
 function formatGreetingDuringActiveBooking(language: string): string {
@@ -20894,7 +20919,7 @@ async function handleUnifiedBookingEngine(params: UnifiedBookingEngineParams): P
 
           const intro = introByLanguage[language] || introByLanguage.en;
           if (!finalReply.startsWith(intro)) {
-            finalReply = `${intro} ${finalReply}`.trim();
+            finalReply = `${intro} ${withoutOpeningGreeting(finalReply)}`.trim();
           }
         }
 
@@ -23409,6 +23434,17 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     }
   };
 
+  /** One owned appointment is found. Ask why, unless the customer already said it: then go straight to the confirmation question. */
+  const askReasonOrConfirmation = async (appointment: any, replyLanguage: string): Promise<void> => {
+    const context = cancellationContexts[sessionId], reason = takeStatedCancellationReason(sessionId);
+    if (!context || !reason) {
+      await replyAndRecord(formatCancellationReasonQuestion(replyLanguage, cancellationSubject(appointment), businessConfig)); return;
+    }
+    Object.assign(context, { reason, awaitingReason: false, lastOperation: "awaiting_confirmation", savedAt: Date.now() });
+    await sendCurrentCancellationConfirmation(context);
+  };
+  rememberStatedCancellationReason(sessionId, text);
+
   const completeCancellation = async (context: CancellationContext): Promise<boolean> => {
     const receipt = context.confirmation;
     if (!receipt || !cancellationContexts[sessionId] || cancellationContexts[sessionId].confirmation !== receipt ||
@@ -25666,7 +25702,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         return true;
       }
       rememberCancellationContext(sessionId, rememberedAppointment.appointment, lockedLanguage, businessConfig);
-      await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage, cancellationSubject(rememberedAppointment.appointment), businessConfig));
+      await askReasonOrConfirmation(rememberedAppointment.appointment, lockedLanguage);
       return true;
     }
 
@@ -25916,7 +25952,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
             return true;
           }
           rememberCancellationContext(sessionId, selection.appointment, lockedLanguage, businessConfig);
-          await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage, cancellationSubject(selection.appointment), businessConfig));
+          await askReasonOrConfirmation(selection.appointment, lockedLanguage);
           return true;
         }
         if (rescheduleRequested || activeSelectionContext.intent === "reschedule") {
@@ -26209,7 +26245,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           lockedLanguage,
           businessConfig
         );
-        await replyAndRecord(formatCancellationReasonQuestion(lockedLanguage, cancellationSubject(recoveredAppointment.appointment), businessConfig));
+        await askReasonOrConfirmation(recoveredAppointment.appointment, lockedLanguage);
         return true;
       }
 
@@ -41096,6 +41132,7 @@ export const priority1hUnifiedEngineTestBoundary = {
       reschedule: rescheduleContexts[sessionId] || null, cancellation: cancellationContexts[sessionId] || null,
       lookup: appointmentLookupContexts[sessionId] || null }));
   },
+  withoutOpeningGreeting,
   cancellationState(sessionId: string) {
     if (process.env.NODE_ENV !== 'test') throw new Error('Test-only');
     return cancellationContexts[sessionId] ? structuredClone(cancellationContexts[sessionId]) : null;

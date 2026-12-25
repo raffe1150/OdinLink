@@ -180,3 +180,35 @@ test('the request names no lookup before one was made, and Persian gets its gram
   assert.equal(check(`${S} برای ${DAY.fa} ساعت 15:30 و 16:00 آزاد است. کدام ساعت را می‌خواهید؟`,
     { kind: 'availability', language: 'fa', operation: 'new_booking', service: S, slots: [SLOT, '2026-12-24 16:00'] }), 'valid');
 });
+
+const contactFacts = (language: string, missing: string[]): BookingReplyFacts => ({ kind: 'missing_contact', language, operation: 'new_booking', missing } as BookingReplyFacts);
+test('a natural request for the name is recognised, so no second request is added to it', async () => {
+  const natural: Record<string, string[]> = {
+    en: ['Great, just send me your name and we can go on 😊', 'Lovely, I just need your name to finish this.', 'Type your name here and we continue.'],
+    sv: ['Toppen, skriv ditt namn så går vi vidare 😊', 'Perfekt, ge mig ditt namn så fortsätter vi.', 'Då saknas bara ditt namn.'],
+    de: ['Prima, schicken Sie mir einfach Ihren Namen 😊', 'Schreiben Sie mir kurz Ihren Namen.', 'Es fehlt nur noch Ihr Name.'],
+    es: ['Perfecto, escríbeme tu nombre y seguimos 😊', 'Indícame tu nombre y continuamos.', 'Solo falta tu nombre.'],
+    fa: ['حتماً، فقط نام شما را بفرمایید تا ادامه بدهیم 😊', 'حتماً، فقط نام شما را بفرمایید تا بتوانم ادامه بدهم 😊', 'عالی، نامتان را بنویسید تا ادامه بدهیم.', 'فقط نام‌تان را لازم دارم.'],
+    ar: ['رائع، اكتب اسمك لنكمل 😊', 'زودني باسمك لنتابع.', 'ينقص فقط اسمك.'],
+  };
+  for (const [language, replies] of Object.entries(natural)) for (const reply of replies) {
+    assert.equal(check(reply, contactFacts(language, ['name'])), 'valid', `${language}: ${reply}`);
+    const sent = await composeGroundedBookingReply({ scope: `natural-${language}-${reply}`, facts: contactFacts(language, ['name']), fallback: 'FALLBACK?', history: [], latestText: 'ok',
+      generate: async () => ({ text: JSON.stringify({ reply }) }), languageMatches: () => true } as any);
+    assert.deepEqual([sent.text, sent.questionAppended], [reply, undefined], JSON.stringify(sent));
+  }
+});
+test('a reply that does not ask for the missing detail, or claims to have it, is still not accepted', () => {
+  const bad: Record<string, string[]> = { en: ['Your name is lovely.', 'Thanks, I have your name.', 'Just send me your phone number.'], sv: ['Ditt namn är fint.', 'Tack, jag har fått ditt namn.', 'Skriv ditt telefonnummer.'],
+    de: ['Ihr Name ist schön.', 'Danke, ich habe Ihren Namen notiert.', 'Schicken Sie mir Ihre Telefonnummer.'], es: ['Tu nombre es bonito.', 'Gracias, tengo tu nombre.', 'Escríbeme tu teléfono.'],
+    fa: ['نام شما زیباست.', 'نام شما را دریافت کردم.', 'شماره تلفن را بفرمایید.'], ar: ['اسمك جميل.', 'استلمت اسمك.', 'اكتب رقم هاتفك.'] };
+  for (const [language, replies] of Object.entries(bad)) for (const reply of replies) assert.notEqual(check(reply, contactFacts(language, ['name'])), 'valid', `${language}: ${reply}`);
+});
+
+test('what the business itself will send is not a request for contact details', () => {
+  const own: Record<string, string[]> = { en: ['I will send the confirmation to your phone number.', "We'll then write your name down."], sv: ['Jag ska skriva ditt namn i bokningen.', 'Vi kan dela ditt namn med teamet.'],
+    de: ['Wir schicken die Bestätigung an Ihre Telefonnummer.', 'Ich schreibe Ihren Namen auf.'], es: ['Te envío un mensaje a tu teléfono.', 'Te enviaremos un mensaje con tu nombre.'],
+    fa: ['تأیید را به شماره تلفن شما می‌فرستم.', 'نام شما را می‌نویسم.'], ar: ['سنكتب اسمك في الحجز.', 'أكتب اسمك الآن.'] };
+  for (const [language, replies] of Object.entries(own)) for (const reply of replies) for (const missing of [['name'], ['phone']])
+    assert.notEqual(check(reply, contactFacts(language, missing)), 'valid', `${language}: ${reply}`);
+});

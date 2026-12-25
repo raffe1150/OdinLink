@@ -346,6 +346,7 @@ export const ROUTING_SYSTEM_INSTRUCTION = [
   'Keep every requested fact, action, condition, number, time, negation and qualifier; add nothing that is not in the conversation.',
   'referencesResolved: true if you used history to resolve a reference. languageSwitch: true if the latest message is in a different language than',
   'conversationLanguage. language: the dominant language of substantive customer prose in the latest message, excluding official service names, quoted examples and numbers. Use conversationLanguage only when these words do not establish a language.',
+  'When a cancellation request also states why the customer cancels, add general_conversation to secondaryIntents and quote exactly the words that give the reason as its evidence. Greetings, thanks and appointment details are not a reason; without a stated reason add nothing.',
   'evidence: for each intent you list, copy a short exact quote (a few words) from the latest message that shows it. Do not paraphrase quotes.',
   'mixedParts: only for mixed, copy informationSpan (the exact words covering every informational question) and bookingSpan (the exact words of the',
   'booking request) from the latest message. Write informationQuestion as the standalone restatement of the full information part, keeping its conditions.',

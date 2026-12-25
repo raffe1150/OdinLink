@@ -46,6 +46,9 @@ export type RouteDecision = Readonly<{
   consentsToPending?: true;
   /** The booking waits for contact details and the customer only said yes: the words are no name or number, and the details are asked again. */
   acknowledgesOnly?: true;
+  /** The customer's own words for why they cancel, given together with the cancellation request. A note for the business and a reason not to
+   * ask again; it never cancels anything: the appointment is still found, shown and confirmed. */
+  cancellationReason?: string;
   /** Confirmation decisions only: the customer accepts what is pending and asks for nothing else. It may keep the pending slot; it never
    * confirms or books anything (the booking state machine still decides that from the customer's own words). */
   affirmsPending?: true;
@@ -173,7 +176,9 @@ export function decideRoute(outcome: ClassifierOutcome, context: RoutingContext,
         return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'booking_goal_with_service_guidance'), booking: b });
       return decision('clarify', 'deny', true, [], 'booking_with_information_conflict');
     }
-    return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'booking_engine'), ...(u.bookingRequest ? { booking: u.bookingRequest } : {}), ...consents });
+    const reasons = u.primaryIntent === 'cancellation' ? u.evidence.filter(entry => entry.intent === 'general_conversation') : [];
+    return Object.freeze({ ...decision('booking', 'deny', true, ['booking'], 'booking_engine'), ...(u.bookingRequest ? { booking: u.bookingRequest } : {}), ...consents,
+      ...(reasons.length === 1 ? { cancellationReason: reasons[0].quote } : {}) });
   }
   if (u.primaryIntent === 'general_conversation') {
     if (u.requestsMutation) return decision('clarify', 'deny', true, [], 'general_with_action_conflict');
