@@ -254,7 +254,8 @@ import {
 import { BOOKING_DATE_LOCALES } from "./src/ai/booking-date-presentation";
 import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
 import { approvesProposedMove, declinesPendingChange } from "./src/ai/reschedule-consent";
-import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
+import { withoutKeptAppointments } from "./src/ai/kept-appointment";
+import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, namesSeveralWeekdays, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, conflictsWithConfirmation, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
 import {
@@ -8509,7 +8510,9 @@ function splitRescheduleRequest(text: string): { source: string; target: string 
 }
 
 /** Appointments that fit every date and time the text names. A bare weekday fits that weekday in any week, so two of them stay ambiguous. */
-function appointmentsNamedByTime(text: string, appointments: any[], requireBoth = false): any[] {
+function appointmentsNamedByTime(message: string, appointments: any[], requireBoth = false): any[] {
+  const text = withoutKeptAppointments(message);
+  if (!text || namesSeveralWeekdays(text)) return [];
   const normalized = normalizeConversationText(text).replace(/[\u064B-\u065F\u0670]/gu, '');
   const withoutDates = withoutRescheduleCalendarDates(text);
   const time = inferRequestedTimeFromText(withoutDates);
@@ -8526,7 +8529,8 @@ function appointmentsNamedByTime(text: string, appointments: any[], requireBoth 
 }
 
 /** The one appointment the customer named by date and time, or null when that is missing or fits several. */
-function resolveRescheduleSource(text: string, appointments: any[]): { appointment: any; destinationText: string | null } | null {
+function resolveRescheduleSource(message: string, appointments: any[]): { appointment: any; destinationText: string | null } | null {
+  const text = withoutKeptAppointments(message);
   const { source, target } = splitRescheduleRequest(text);
   // Without a separate destination, a date and time identify the source only when the customer already has that exact appointment.
   const named = source ? appointmentsNamedByTime(source, appointments) : target === null ? appointmentsNamedByTime(text, appointments, true) : [];
@@ -8576,9 +8580,10 @@ const namesListedCustomer = (text: string, appointment: any) => {
 };
 
 function selectAppointmentFromText(
-  text: string,
+  message: string,
   appointments: any[]
 ): { type: "one"; appointment: any; by: "position" | "time" | "identity"; destinationText?: string } | { type: "all" } | null {
+  const text = withoutKeptAppointments(message);
   const raw = normalizeAppointmentSelectionText(text);
   if (!raw || !Array.isArray(appointments) || appointments.length === 0) return null;
 
@@ -8615,6 +8620,14 @@ function selectAppointmentFromText(
   }
 
   return null;
+}
+
+/** The customer answers "which one do you mean?" by pointing at one listed appointment. Its day or the word "appointment" then describes that
+ * one and asks for no new booking, unless the message really asks to make one. */
+function answersShownAppointmentList(owner: AppointmentStateOwner, text: string): boolean {
+  const list = ownedAppointmentSelection(owner);
+  if (!list?.intent || list.intent === "lookup" || /[?؟]/u.test(text) || hasBookingCreationVerb(text) || isExplicitNewBookingPivotText(text)) return false;
+  return selectAppointmentFromText(text, list.appointments)?.type === "one";
 }
 
 function formatAppointmentSelectionPrompt(result: any, language: string = "en"): string | null {
@@ -10120,14 +10133,17 @@ function isExplicitDatedBookingCreationText(
 
   const hasBookingNoun = /\b(?:appointment|booking|termin(?:e|en|s)?|buchung(?:en)?|tid|bokning|cita|reserva)\b/iu.test(raw) ||
     /(?:موعد|حجز|وقت|نوبت|رزرو)/u.test(raw);
-  const hasBookingCreationVerb = /\b(?:book|schedule|reserve|boka|reservera|buchen|buche|buchst|bucht|vereinbaren|vereinbare|vereinbarst|vereinbart|reservar|agendar)\b/iu.test(raw) ||
-    /(?:احجز|أحجز|رزرو\s+(?:کنم|کنیم|کنید|کن))/u.test(raw);
   return hasBookingNoun && (
-    hasBookingCreationVerb ||
+    hasBookingCreationVerb(raw) ||
     (normalizedRequest?.intent === "new_booking" &&
       !hasRecentCompletedBookingStatusSemantics(raw) &&
       !hasRecentCompletedBookingDetailSemantics(raw))
   );
+}
+
+function hasBookingCreationVerb(raw: string): boolean {
+  return /\b(?:book|schedule|reserve|boka|reservera|buchen|buche|buchst|bucht|vereinbaren|vereinbare|vereinbarst|vereinbart|reservar|agendar)\b/iu.test(raw) ||
+    /(?:احجز|أحجز|رزرو\s+(?:کنم|کنیم|کنید|کن))/u.test(raw);
 }
 
 function isNewBookingRequestText(
@@ -21901,6 +21917,9 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     ["general_question", "unknown", "clarification"].includes(normalizedRequest.intent)) {
     normalizedRequest = { ...normalizedRequest, intent: "new_booking" };
   }
+  const answersAppointmentListAtEntry = !pending && answersShownAppointmentList(currentAppointmentStateOwner, text);
+  if (answersAppointmentListAtEntry && normalizedRequest.intent === "new_booking")
+    normalizedRequest = { ...normalizedRequest, intent: "general_question" };
   let controlledUnderstandingCandidates: ControlledUnderstandingCandidates = Object.freeze({});
   let semanticServicePhrase: string | null = null;
   if (
@@ -22763,6 +22782,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     deterministicTransition?.reason !== "slot_confirmation_accepted" &&
     !continuesOwnedBooking &&
     !directAppointmentLookup &&
+    !answersAppointmentListAtEntry &&
     !isRescheduleIntent(text) && !isCancellationIntent(text) &&
     (
       !authoritativeSelectedSlot ||
@@ -25471,6 +25491,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       !appointmentLookupRequested &&
       !rescheduleRequested &&
       !cancellationRequested &&
+      !answersAppointmentListAtEntry &&
       (explicitNewBookingRequested || isNewBookingRequestText(text))
     ) {
       clearAppointmentConversationState(sessionId);

@@ -776,11 +776,17 @@ const BOOKING_WEEKDAYS: Array<[number, RegExp]> = [
   [0, /\b(?:sunday|söndag|sonntag|domingo|yek\s*shanbe|1\s*shanbe)\b|یک ?شنبه|(?:الأحد|الاحد)/iu], [1, /\b(?:monday|måndag|montag|lunes|do\s*shanbe|2\s*shanbe)\b|دو ?شنبه|(?:الإثنين|الاثنين|الإثنان|الاثنان)/iu],
   [2, /\b(?:tuesday|tisdag|dienstag|martes|se\s*shanbe|3\s*shanbe)\b|سه ?شنبه|الثلاثاء/iu], [3, /\b(?:wednesday|onsdag|mittwoch|miércoles|miercoles|chahar\s*shanbe|4\s*shanbe)\b|چهار ?شنبه|(?:الأربعاء|الاربعاء)/iu],
   [4, /\b(?:thursday|torsdag|donnerstag|jueves|panj\s*shanbe|5\s*shanbe)\b|پنج ?شنبه|الخميس/iu], [5, /\b(?:friday|fredag|freitag|viernes|jomeh?)\b|جمعه|الجمعة/iu],
-  [6, /\b(?:saturday|lördag|samstag|sábado|sabado|(?<![1-5])shanbe)\b|(?<!یک |دو |سه |چهار |پنج )شنبه|السبت/iu],
+  [6, /\b(?:saturday|lördag|samstag|sábado|sabado|(?<![1-5])shanbe)\b|(?<!(?:یک|دو|سه|چهار|پنج) ?)شنبه|السبت/iu],
 ];
 
 function extractBookingWeekday(text: string): number | undefined {
   return BOOKING_WEEKDAYS.find(([, pattern]) => pattern.test(text))?.[0];
+}
+
+/** True when the text names more than one weekday; which of them is meant is then not decided by their order in the week. */
+export function namesSeveralWeekdays(text: string): boolean {
+  const raw = normalizeConversationText(text).toLowerCase();
+  return BOOKING_WEEKDAYS.filter(([, pattern]) => pattern.test(raw)).length > 1;
 }
 
 export function getBookingWeekdayReference(text: string): {
