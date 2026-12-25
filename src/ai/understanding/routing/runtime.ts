@@ -1,4 +1,4 @@
-import { CORRECTNESS_FIRST, correctnessSpan } from '../../../p2/correctness-first';
+import { CORRECTNESS_FIRST, CORRECTNESS_POOL, correctnessSpan } from '../../../p2/correctness-first';
 import type { SolRoutingMilestone } from '../accounted-sol-stage';
 import { createHash } from 'node:crypto';
 import { abortKnowledgeWork } from '../../knowledge-timing-policy';
@@ -28,7 +28,9 @@ export type SemanticRoutingConfig = Readonly<{
  * A timeout after dispatch is an uncertain outcome: the hold is retained (money.ts), never retried. */
 const DEFAULT_TIMEOUT_MS = 6_000, MAX_TIMEOUT_MS = 8_000;
 const COMPLETION_ALLOWANCE_MS = 1_500;
-export const MIXED_TRANSPORT_MAX_MS = 10_000;
+/** Longest single routing request: 14 s inside the 93 s pool (genuine compound questions reach 7.8 s), 10 s in every other window. */
+export const MIXED_TRANSPORT_MAX_MS = 14_000;
+const SHORT_WINDOW_TRANSPORT_MAX_MS = 10_000;
 // Initial handoff estimate, not a measured guarantee. The durable compute deadline already
 // excludes the lifecycle reserve. Protect both Reference stages and their two margins.
 const HANDOFF_MS = 5_500;
@@ -40,16 +42,17 @@ type MixedTiming = Readonly<{
 export function mixedWindowMs(timing: MixedTiming, now: number, ordinary: number) {
   const { acceptedAt, computeDeadlineAt, reference } = timing;
   if (!Number.isSafeInteger(acceptedAt) || acceptedAt > now) return 0;
-  // Either 120 s policy (v1 87 s or Phase 7D pool 93 s compute): both keep the same 18 s routing allotment from acceptance.
-  if (correctnessSpan(computeDeadlineAt - acceptedAt)) {
-    const available = acceptedAt + CORRECTNESS_FIRST.routingMs - now - COMPLETION_ALLOWANCE_MS - HANDOFF_MS;
-    return available >= ordinary ? Math.min(MIXED_TRANSPORT_MAX_MS, available) : 0;
+  // Either 120 s policy, with its own routing allotment from acceptance: v1 (87 s compute) 18 s, the Phase 7D pool (93 s) 24 s.
+  const policy = correctnessSpan(computeDeadlineAt - acceptedAt);
+  if (policy) {
+    const available = acceptedAt + (policy === 'pool' ? CORRECTNESS_POOL : CORRECTNESS_FIRST).routingMs - now - COMPLETION_ALLOWANCE_MS - HANDOFF_MS;
+    return available >= ordinary ? Math.min(policy === 'pool' ? MIXED_TRANSPORT_MAX_MS : SHORT_WINDOW_TRANSPORT_MAX_MS, available) : 0;
   }
   if (computeDeadlineAt - acceptedAt !== 60_000) return 0;
   const available = computeDeadlineAt - now - COMPLETION_ALLOWANCE_MS - HANDOFF_MS - 2 * reference.marginMs;
   // Do not extend at the expense of either full stage. Ordinary routing still needs both admission floors.
   if (available < ordinary + reference.answerFloorMs + reference.verifierFloorMs) return 0;
-  return Math.max(ordinary, Math.min(MIXED_TRANSPORT_MAX_MS, available - reference.answerMs - reference.verifierMs));
+  return Math.max(ordinary, Math.min(SHORT_WINDOW_TRANSPORT_MAX_MS, available - reference.answerMs - reference.verifierMs));
 }
 const transportWindowMs = (config: SemanticRoutingConfig) => Math.min(config.timeoutMs, MAX_TIMEOUT_MS - COMPLETION_ALLOWANCE_MS);
 export function readSemanticRoutingConfig(env: Record<string, string | undefined> = process.env): SemanticRoutingConfig {

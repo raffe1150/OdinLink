@@ -343,7 +343,7 @@ test('the booking-reply pilot installs only with installed routing AND its own a
 
 // One synthetic clock covers durable intake, the real accounted classifier and the managed SDK boundary.
 for (const scenario of [
-  'ordinary', 'disabled', 'above six', 'ten second cutoff', 'delayed intake', 'ordinary headroom', 'insufficient',
+  'ordinary', 'disabled', 'above six', 'ten second cutoff', 'delayed intake', 'pool slow intake', 'pool cutoff', 'ordinary headroom', 'insufficient',
   'late receipt', 'completion grace', 'settlement timeout', 'parent cancellation', 'lost before dispatch',
   'lost after settlement', 'slow ownership', 'slow client', '7B',
 ]) test('adaptive routing — '+scenario, async t => {
@@ -354,7 +354,9 @@ for (const scenario of [
     if (previous === undefined) delete process.env.ODINLINK_SEMANTIC_ROUTING_CONTRACT;
     else process.env.ODINLINK_SEMANTIC_ROUTING_CONTRACT = previous;
   });
-  const age = scenario === 'delayed intake' ? 2500 : scenario === 'ordinary headroom' ? 5000 : scenario === 'insufficient' ? 21000 : 0;
+  // Live WhatsApp turn 2026-12-25 14:50 (intake 3.1 s): 7.9 s for reservation and answer together was too short for a compound question.
+  const pooled = scenario.startsWith('pool');
+  const age = scenario === 'delayed intake' ? 2500 : scenario === 'ordinary headroom' ? 5000 : scenario === 'insufficient' ? 21000 : pooled ? 3081 : 0;
   const acceptedAt = 100_000, start = acceptedAt + age;
   t.mock.timers.enable({ apis:['Date','setTimeout'], now:start });
   const tick = (ms:number) => t.mock.timers.tick(ms);
@@ -363,7 +365,7 @@ for (const scenario of [
   const observations:import('./understanding/routing/runtime').RoutingObservation[] = [];
   let checks = 0, sdkTimeout = 0;
   const adaptive = !['ordinary','disabled'].includes(scenario);
-  const budget = !adaptive || scenario === 'ordinary headroom' ? 6000 : scenario === 'delayed intake' ? 7500 : 10000;
+  const budget = !adaptive || scenario === 'ordinary headroom' ? 6000 : scenario === 'delayed intake' ? 7500 : pooled ? 13919 : 10000;
   const owner = routingAuthority([], 'proj_live')(3);
   const wiring = brainV2ProductionWiring(ATTESTED, {
     ...deps([],[]).d,
@@ -389,9 +391,9 @@ for (const scenario of [
               ...(scenario === 'ordinary' ? {} : {requirements:[]})} });
           if (scenario === 'parent cancellation') controller.abort();
           if (scenario === 'late receipt') t.mock.timers.setTime(start+budget+1); // event loop stalled, timer pending
-          else if (['ordinary','disabled','ten second cutoff'].includes(scenario)) tick(start+budget-Date.now());
+          else if (['ordinary','disabled','ten second cutoff','pool cutoff'].includes(scenario)) tick(start+budget-Date.now());
           else if (['completion grace','settlement timeout'].includes(scenario)) tick(start+budget-Date.now()-1);
-          else tick(6100);
+          else tick(scenario === 'pool slow intake' ? 9000 : 6100);
           return receipt;
         } };
       } } } as any;
@@ -402,13 +404,13 @@ for (const scenario of [
   const result = await runtime.route({businessId:3,channel:'telegram',conversationId:'1',turnKey:'one',spendKey:ident.requestKey,
     message:input.message,signal:controller.signal,context:{activeBooking:null},legacy:{knowledgeAdmitted:true,explicitAction:false},
     ...(scenario === 'ordinary' ? {} : {mixedRequirements:true,mixedOwnerScope:'selected'}),
-    ...(scenario === 'disabled' ? {} : {mixedTiming:{reference:REFERENCE_ADMISSION,acceptedAt,computeDeadlineAt:acceptedAt+(scenario === '7B' ? 87000 : 60000),current:async()=>{
+    ...(scenario === 'disabled' ? {} : {mixedTiming:{reference:REFERENCE_ADMISSION,acceptedAt,computeDeadlineAt:acceptedAt+(pooled ? 93000 : scenario === '7B' ? 87000 : 60000),current:async()=>{
       ++checks;
       if (checks === 1) tick(scenario === 'slow ownership' ? 9900 : 100);
       return scenario !== 'lost before dispatch' && !(scenario === 'lost after settlement' && checks === 2);
     }}}),
   });
-  const success = ['7B','above six','delayed intake','completion grace'].includes(scenario);
+  const success = ['7B','pool slow intake','above six','delayed intake','completion grace'].includes(scenario);
   assert.equal(result.outcome,success?'ok':'unavailable');
   assert.equal(observations[0].mixedTransportMs,adaptive ? scenario === 'insufficient' ? 0 : budget : undefined);
   if (scenario === 'insufficient') return assert.deepEqual(events,[]);

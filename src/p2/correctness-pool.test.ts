@@ -20,8 +20,9 @@ function withEnv<T>(env: Record<string, string | undefined>, work: () => T): T {
 test('7D the pool re-divides the same 120 s window; host cycle, delivery and the absolute finalize deadline are unchanged', () => {
   assert.equal(CORRECTNESS_POOL.computeMs + CORRECTNESS_POOL.finalizationMs + CORRECTNESS_POOL.deliveryMs, CORRECTNESS_FIRST.windowMs);
   assert.deepEqual([CORRECTNESS_POOL.computeMs, CORRECTNESS_POOL.finalizationMs, CORRECTNESS_POOL.deliveryMs], [93_000, 12_000, 15_000]);
-  assert.deepEqual([CORRECTNESS_POOL.routingMs, CORRECTNESS_POOL.handoffMs, CORRECTNESS_POOL.groundingMs, CORRECTNESS_POOL.verifierGuaranteeMs],
-    [CORRECTNESS_FIRST.routingMs, CORRECTNESS_FIRST.handoffMs, CORRECTNESS_FIRST.groundingMs, CORRECTNESS_FIRST.verifierMs]);
+  assert.deepEqual([CORRECTNESS_POOL.handoffMs, CORRECTNESS_POOL.groundingMs, CORRECTNESS_POOL.verifierGuaranteeMs],
+    [CORRECTNESS_FIRST.handoffMs, CORRECTNESS_FIRST.groundingMs, CORRECTNESS_FIRST.verifierMs]);
+  assert.deepEqual([CORRECTNESS_FIRST.routingMs, CORRECTNESS_POOL.routingMs], [18_000, 24_000]);
   assert.equal(knowledgeCycleTimeoutMs(CORRECTNESS_FIRST.windowMs), 127_000);
 });
 
@@ -75,12 +76,14 @@ test('7D one deadline across admission, routing, execution, recovery and finaliz
       const compute = knowledgeExecutionDeadline(t);
       assert.equal(correctnessPolicy(t), policy);
       assert.equal(compute - acceptedAt, correctnessComputeMs(policy));
-      // routing: server.ts passes computeDeadlineAt = knowledgeExecutionDeadline; both spans keep the same 18 s routing allotment
+      // routing: server.ts passes computeDeadlineAt = knowledgeExecutionDeadline; v1 keeps 18 s, the pool has 24 s
       assert.equal(correctnessSpan(compute - acceptedAt), policy);
       const timing = { acceptedAt, computeDeadlineAt: compute, current: async () => true, reference: REFERENCE_ADMISSION };
-      for (const elapsed of [0, 2_000, 9_000, 11_000])
-        assert.equal(mixedWindowMs(timing, acceptedAt + elapsed, 8_000),
-          mixedWindowMs({ ...timing, computeDeadlineAt: acceptedAt + CORRECTNESS_FIRST.computeMs }, acceptedAt + elapsed, 8_000), `${policy} routing @${elapsed}`);
+      for (const [elapsed, v1, pool] of [[0, 10_000, 14_000], [2_000, 9_000, 14_000], [3_081, 7_919, 13_919], [9_000, 0, 8_000], [9_001, 0, 0]] as const)
+        assert.equal(mixedWindowMs(timing, acceptedAt + elapsed, elapsed === 3_081 ? 6_500 : 8_000), policy === 'pool' ? pool : v1, `${policy} routing @${elapsed}`);
+      // The latest possible routing end still leaves the Answerer more than its floor and the Verifier its whole guarantee.
+      const answer = correctnessAllowance('answer', compute - acceptedAt - (policy === 'pool' ? CORRECTNESS_POOL : CORRECTNESS_FIRST).routingMs, policy)!;
+      assert.equal(answer, 30_000, `${policy} answer after the latest routing`);
       // finalization: absolute expiresAt − delivery for both; the pool leaves 12 s, v1 18 s; delivery keeps 15 s.
       const finalizeBy = t.expiresAt - CORRECTNESS_FIRST.deliveryMs;
       assert.equal(finalizeBy - acceptedAt, 105_000);

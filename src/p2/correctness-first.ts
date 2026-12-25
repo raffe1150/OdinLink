@@ -21,9 +21,11 @@ export function correctnessTask(t: { acceptedAt: number; expiresAt: number; publ
 
 /** Phase 7D. The same 120 s window, re-divided: compute ends at 93 s (not 87 s), leaving a 12 s finalization slice (observed maximum
  * 5.8 s) and the unchanged 15 s delivery slice. Inside compute, the Answerer may use up to 40 s but never the Verifier's 30 s
- * guarantee; the Verifier receives everything left at its start (no 30 s cap). Routing, grounding and handoff are unchanged. */
+ * guarantee; the Verifier receives everything left at its start (no 30 s cap). Grounding and handoff are unchanged. Routing may end at 24 s
+ * instead of 18 s (2026-12-25: a compound question was cut off after 6.3 s of model time because slow intake had used the share): a turn
+ * routed that late still leaves the Answerer 30 s, above its 25.5 s floor, and the Verifier its full guarantee. */
 export const CORRECTNESS_POOL = Object.freeze({
-  routingMs, handoffMs, groundingMs, computeMs: 93_000, finalizationMs: 12_000, deliveryMs,
+  routingMs: 24_000, handoffMs, groundingMs, computeMs: 93_000, finalizationMs: 12_000, deliveryMs,
   answerCapMs: 40_000, verifierGuaranteeMs: verifierMs,
 });
 if (CORRECTNESS_POOL.computeMs + CORRECTNESS_POOL.finalizationMs + CORRECTNESS_POOL.deliveryMs !== CORRECTNESS_FIRST.windowMs)
@@ -56,7 +58,7 @@ export function correctnessPolicy(t: { acceptedAt: number; expiresAt: number; pu
   return w && t.acceptedAt >= w.fromMs && (w.untilMs === null || t.acceptedAt < w.untilMs) ? 'pool' : 'v1';
 }
 export const correctnessComputeMs = (policy: CorrectnessPolicy) => policy === 'pool' ? CORRECTNESS_POOL.computeMs : CORRECTNESS_FIRST.computeMs;
-/** Consumers that only see a compute span (routing) recognize either 120 s policy; both share the same 18 s routing allotment. */
+/** Consumers that only see a compute span (routing) recognize either 120 s policy, each with its own routing allotment. */
 export function correctnessSpan(computeSpanMs: number): CorrectnessPolicy | undefined {
   return computeSpanMs === CORRECTNESS_FIRST.computeMs ? 'v1' : computeSpanMs === CORRECTNESS_POOL.computeMs ? 'pool' : undefined;
 }
