@@ -254,6 +254,7 @@ import {
 import { BOOKING_DATE_LOCALES } from "./src/ai/booking-date-presentation";
 import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
 import { approvesProposedMove, declinesPendingChange } from "./src/ai/reschedule-consent";
+import { approvesPendingCancellation } from "./src/ai/cancellation-consent";
 import { withoutKeptAppointments } from "./src/ai/kept-appointment";
 import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, namesSeveralWeekdays, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, conflictsWithConfirmation, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
@@ -5886,7 +5887,7 @@ async function deterministicAppointmentReply(owner: AppointmentStateOwner, pendi
       return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
         order: ['booking'], reason: 'completed_reschedule_reply' };
   }
-  if (!active || !(confirm || isCancellationRejection(text) || isCancellationReasonReply(active, text))) return null;
+  if (!active || !(confirmsPendingCancellation(text) || isCancellationRejection(text) || isCancellationReasonReply(active, text))) return null;
   // This only hands the literal message to the engine. A delivered, current
   // confirmation receipt and fresh ownership/policy checks still own mutation.
   return { lane: 'booking', knowledge: 'deny', preserveBookingState: true,
@@ -9126,6 +9127,11 @@ function isCancellationConfirmation(text?: string): boolean {
   return /^(?:yes(?: please)?|ja(?: tack| bitte)?|si|sí|bale|baleh|بله|نعم|bekrafta|avboka|avboka den|confirm|cancel it|taeed|تایید|تأیید|لغو کن)$/u.test(raw);
 }
 
+/** Only for a cancellation that is waiting for its answer: there the customer may also agree in a whole sentence. */
+function confirmsPendingCancellation(text?: string): boolean {
+  return isCancellationConfirmation(text) || (!isCancellationRejection(text) && approvesPendingCancellation(String(text || "")));
+}
+
 function isCompletedCancellationStatusQuestion(text?: string): boolean {
   const raw = normalizeConfirmationReply(text);
   if (!raw) return false;
@@ -9417,7 +9423,7 @@ function isInvalidCancellationReason(text?: string): boolean {
     .trim();
 
   if (!raw || raw.length < 3) return true;
-  if (isCancellationConfirmation(raw) || isCancellationRejection(raw)) return true;
+  if (confirmsPendingCancellation(raw) || isCancellationRejection(raw)) return true;
 
   // Generic confirmations or repeated cancellation commands are not actual reasons.
   return /^(?:ok|okej|okay|yes|yeah|yep|sure|confirm|ja|ja tack|bale|baleh|are|taeed|تایید|تأیید|بله|آره|باشه|حتما|نعم|si|sí|vale|avboka|avboka den|cancel|cancel it|cancel konam|cancelesh kon|laghv|laghv kon|لغو|لغو کن|کنسل|کنسل کن)$/iu.test(raw);
@@ -23287,7 +23293,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     selectAppointmentFromText(text, awaitedAppointmentList.appointments));
   const belongsToAppointment = answersAwaitedList || appointmentRoute?.reason === "completed_cancellation_reply" ||
     appointmentRoute?.reason === "completed_reschedule_reply" ||
-    (ownedCancellation && (isCancellationConfirmation(text) || isCancellationRejection(text) || isCancellationReasonReply(ownedCancellation, text))) ||
+    (ownedCancellation && (confirmsPendingCancellation(text) || isCancellationRejection(text) || isCancellationReasonReply(ownedCancellation, text))) ||
     (ownedReschedule && (appointmentRoute?.lane === "booking" || rescheduleReply));
   const completedBookingStatusContext = !pending && !belongsToAppointment
     ? getRecentCompletedBooking(sessionId)
@@ -24769,7 +24775,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         await sendCurrentCancellationConfirmation(priorityCancellation);
         return true;
       }
-      if (isCancellationConfirmation(text)) {
+      if (confirmsPendingCancellation(text)) {
         return completeCancellation({
           ...priorityCancellation,
           language: lockedLanguage
