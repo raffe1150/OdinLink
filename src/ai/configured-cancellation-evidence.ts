@@ -40,6 +40,11 @@ function canonicalSettings(businessId: number, config: unknown) {
   return { raw, captured: captureCancellationSettings(raw) };
 }
 
+/** Owner rule (2026-12-25): the dashboard deadline only bounds the optional late fee. With chat cancellation on and that fee
+ * explicitly off, cancelling is free until the appointment starts. Requires both settings to be explicitly present and valid. */
+export const FREE_CANCELLATION_STATEMENT =
+  'Customers can cancel their appointment through chat at any time before it starts. No advance notice is required and there is no cancellation fee.';
+
 /** Backend evidence adapter only; never action authority or a customer reply.
  * Stable tenant/source identity, content-addressed revision (including presence
  * and inactive raw settings), and allowlisted exact citable statements. */
@@ -74,10 +79,13 @@ export function cancellationPolicySnapshot(businessId: number, config: unknown) 
   const settings = canonicalSettings(businessId, config);
   if (!settings) return null;
   const evidence = configuredCancellationEvidence(businessId, settings.raw);
-  const statements: readonly string[] = evidence ? JSON.parse(evidence.text).statements : [];
+  const body = evidence ? JSON.parse(evidence.text) : null;
+  const freeAnytime = body?.facts.automaticCancellationEnabled === true && body.facts.lateFeeEnabled === false;
+  const statements: readonly string[] = [...(body?.statements ?? []), ...(freeAnytime ? [FREE_CANCELLATION_STATEMENT] : [])];
   return {
     businessId, statements,
-    revision: evidence?.version ?? createHash('sha256').update(JSON.stringify([1, settings.captured])).digest('hex'),
+    // The added rule is part of the pinned authority, so an answer stored before it existed is not current any more.
+    revision: freeAnytime ? createHash('sha256').update(JSON.stringify([2, evidence!.version, statements])).digest('hex') : evidence?.version ?? createHash('sha256').update(JSON.stringify([1, settings.captured])).digest('hex'),
   };
 }
 export type CancellationPolicySnapshot = NonNullable<ReturnType<typeof cancellationPolicySnapshot>>;

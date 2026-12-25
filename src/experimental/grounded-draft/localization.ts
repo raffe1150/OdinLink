@@ -51,6 +51,18 @@ export function disclosure(kind: 'unverified' | 'conflict' | 'absent', labels: r
   return c[kind](named);
 }
 
+/** Does this sentence itself say that something cannot be confirmed or is not known? Used only to avoid saying it a second time, on
+ * sentences the auditor already approved for that need. An unrecognized wording keeps the fixed notice. */
+const statesLimitation: Record<Language, RegExp> = {
+  en: /\b(?:can['’]?t|cannot|can not|(?:am|['’]m|are|['’]re) (?:not able|unable) to|couldn['’]?t) (?:\w+ )?(?:confirm|verify|say)\b|\b(?:don['’]?t|do not) (?:\w+ )?have (?:\w+ ){0,3}(?:information|details)\b/iu,
+  sv: /\bkan (?:\p{L}+ ){0,3}inte (?:\p{L}+ ){0,2}(?:bekräfta|verifiera|säga)\b|\bhar (?:\p{L}+ ){0,2}(?:ingen|inte någon) (?:\p{L}+ ){0,2}(?:information|uppgift)|\bhar inga (?:\p{L}+ ){0,2}uppgifter/iu,
+  de: /\bkann\b[^.!?]*\bnicht (?:\p{L}+ ){0,2}(?:bestätigen|sagen)\b|\b(?:habe|liegen)\b[^.!?]*\bkeine (?:\p{L}+ ){0,2}(?:Informationen|Angaben)\b/iu,
+  es: /\bno (?:te |le )?(?:puedo|podemos) (?:confirmar|verificar|asegurar)|\bno (?:tengo|tenemos|dispongo de|disponemos de) (?:\p{L}+ ){0,2}(?:información|datos)/iu,
+  fa: /نمی[\u200c ]?(?:توانم|توانیم|تونم|تونیم)[^.!؟]*(?:تأیید|تایید|تائید)|(?:تأیید|تایید|تائید)[^.!؟]*نمی[\u200c ]?(?:توانم|توانیم|کنم)|(?:اطلاعات|اطلاعاتی|اطلاعی)[^.!؟]*(?:ندارم|نداریم)/u,
+  ar: /(?:لا (?:يمكنني|يمكننا|أستطيع|نستطيع)|لا يمكن) (?:تأكيد|التأكد|أن أؤكد)|(?:لا تتوفر|لا توجد|ليس)(?: لدي| لدينا)? (?:\p{L}+ )?(?:معلومات|تفاصيل)/u,
+};
+export const disclosesLimitation = (text: string, language: Language): boolean => statesLimitation[language].test(text.normalize('NFC'));
+
 const configuredLabels: Record<Language, readonly [price: string, duration: string, minutes: string]> = {
   en: ['Price', 'Duration', 'min'],
   sv: ['Pris', 'Tidsåtgång', 'min'],

@@ -14,7 +14,7 @@
  * Every unresolved need is named in a disclosure. Partial publication is its own outcome and never counts as complete success.
  */
 import { assemble } from './contracts';
-import { disclosure } from './localization';
+import { disclosesLimitation, disclosure } from './localization';
 import type { AuditWire, AuthorityPack, Calculation, NeedResolution, Outcome, Sentence } from './types';
 
 export type Decision = Readonly<{ outcome: Outcome; text: string | null; needs: readonly NeedResolution[]; published: readonly Sentence[];
@@ -69,10 +69,10 @@ export function decide(sentences: readonly Sentence[], gateOk: ReadonlySet<numbe
     !(hostAsksToGoOn && x.social && /[?؟]\s*$/u.test(x.text)));
 
   // A need the sources only partly answer is complete only with a statement of what is missing; add the fixed notice when no
-  // published limitation sentence (no references) covers it.
+  // published sentence covering it states the limitation, either on its own (no references) or next to the supported fact.
   const publishedPartial = audit.needs.filter(a => res.get(a.id) === 'published' && a.availability === 'partial');
   const partialWithoutLimitation = publishedPartial.filter(a =>
-    !a.coveredBy.some(i => { const s = byIndex.get(i)!; return !s.social && !s.refs.length; }));
+    !a.coveredBy.some(i => { const s = byIndex.get(i)!; return !s.social && (!s.refs.length || disclosesLimitation(s.text, pack.language)); }));
   const labels = (pred: (r: R) => boolean) => audit.needs.filter(a => pred(res.get(a.id)!)).map(a => a.label);
   const unverified = labels(r => r === 'withheld_unverified' || r === 'withheld_dependency');
   const conflicts = labels(r => r === 'withheld_conflict');
