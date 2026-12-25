@@ -681,28 +681,27 @@ for (const row of ROWS) {
 for (const row of ROWS) for (const channel of incidentChannels)
   test('durable partial publication ' + channel + '/' + row.language + ' preserves uncertainty through Tier B', async t => {
     tierB(t, '3', { ODINLINK_KNOWLEDGE_NATURAL_COMPOSER: 'active' });
-    const variant = { durable: { priorAttempts: 1 }, composer: composerMock(row, 'faithful') };
+    const variant = { durable: {}, composer: composerMock(row, 'faithful') };
     const partial = await run(t, channel, row, 'partial', 1, variant);
     assert.deepEqual(partial.errors, []);
     assert.equal(partial.task?.result?.completeRequiredFacts, false);
     assert.equal(partial.task?.result?.protocol, 'evidence-first-partial-v1');
-    assert.equal(partial.task?.modelAttempts, 5);
+    assert.equal(partial.task?.modelAttempts, 4);
     assert.equal(partial.composer[0]?.publication, 'published_validated');
     assert.ok(partial.replies[0]?.includes(limitation(row, row.bring)));
     assert.ok(partial.replies[0]?.includes(REPHRASED_CONFIRMATION[row.language]));
     assert.deepEqual(partial.budgetLog.map(x => x.op), ['reserve', 'settle', 'reserve', 'settle']);
   });
 
-test('durable canonical fallback when prior fences leave one Tier B attempt', async t => {
-  const row = ROWS.find(r => r.language === 'en')!;
+test('a worker that takes over after an uncertain paid attempt never repeats it, in any language or channel', async t => {
   tierB(t, '3', { ODINLINK_KNOWLEDGE_NATURAL_COMPOSER: 'active' });
-  const r = await run(t, 'telegram', row, 'partial', 1, { durable: { priorAttempts: 2 } });
-  assert.deepEqual(r.errors, []);
-  assert.equal(r.task?.modelAttempts, 4);
-  assert.equal(r.task?.result?.completeRequiredFacts, false);
-  assert.equal(r.composer[0]?.reason, 'ATTEMPT_BUDGET');
-  assert.deepEqual(r.replies, [partialAnswer(row)]);
-  assert.deepEqual(r.budgetLog, []);
+  for (const row of ROWS) for (const channel of incidentChannels) for (const priorAttempts of [1, 2]) {
+    const r = await run(t, channel, row, 'partial', 1, { durable: { priorAttempts } });
+    assert.deepEqual([r.errors, r.stages, r.composer, r.budgetLog], [[], [], [], []], `${channel}/${row.language}`);
+    assert.equal(r.task?.modelAttempts, priorAttempts, 'no further paid attempt');
+    assert.deepEqual(r.task?.result, safeUnavailableKnowledge(row.language));
+    assert.deepEqual(r.replies, [safeUnavailableKnowledge(row.language).text]);
+  }
 });
 
 test('durable pre-verification financial denial publishes the fixed unavailable result', async t => {

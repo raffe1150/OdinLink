@@ -55,6 +55,8 @@ for(const row of cases)test(`passive policy classifier ${row.language}`,()=>{
   assert.equal(p.kind,'single',text);assert.equal(p.clauses[0].text,text);
  }
 });
+/** A verifier may only cover a question with the facts that were found for that question. */
+const unitsOf=(d:any,facetId:string)=>d.units.filter((u:any)=>u.facetIds.includes(facetId)).map((u:any)=>u.id);
 incidentFlags();Object.assign(process.env,{OPENAI_API_KEY:'synthetic-offline',ODINLINK_KNOWLEDGE_MODEL_PROFILE:'off',
  ODINLINK_KNOWLEDGE_TIMING_POLICY:'accuracy-first-v1',ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS:'3',
  ODINLINK_KNOWLEDGE_EXTRACTION_PROTOCOL:'v2',ODINLINK_KNOWLEDGE_VERIFIER_PROTOCOL:'source-exhaustive-v2'});
@@ -87,6 +89,8 @@ for(const row of cases)for(const channel of incidentChannels)for(const overlap o
     assert.equal(d.question,normalizeConversationText(row.question),'Entire compound question survives existing punctuation normalization');
     if(row.language==='sv')assert.equal(d.question,row.question,'Exact production question remains byte-identical');
     if(instruction.includes('retrieval query planner'))return{text:JSON.stringify({canonicalMeaning:d.question,queries:[d.question],queryLanguages:{},requestKind:'BUSINESS_INFORMATION',referenceResolution:'NOT_REQUIRED',requestedFacets:[{subject:'visitor policy',attribute:d.question,questionType:'description',obligations:[{description:d.question,questionType:'description'}]}]}),functionCalls:[]};
+    // Two questions, two parts: the verified facts of both are only put in order here, never rewritten.
+    if(instruction.includes('VERIFIED-UNIT PRESENTATION')){stages.push('composition');return{text:JSON.stringify({unitIds:d.units.map((u:any)=>u.id),prefix:'none',addition:false}),functionCalls:[]};}
     assert.ok(d.evidence.every((e:any)=>e.businessId===3));assert.equal(new Set(d.evidence.map((e:any)=>e.sourceGroup||e.sourceId)).size,2);
     if(instruction.includes('UNIT EXTRACTION')){
      stages.push('extraction');
@@ -95,12 +99,12 @@ for(const row of cases)for(const channel of incidentChannels)for(const overlap o
      return{text:JSON.stringify({oversized:false,units:row.facts.map((text,i)=>{
       const e=d.evidence.find((e:any)=>quotes[i].test(e.text));assert.ok(e,String(quotes[i]));
       const refs=[{evidenceId:e.id,exactQuote:e.text.match(quotes[i])[0]},{evidenceId:qualification.id,exactQuote:qualification.text.match(/Observera: All information[^]+?verkliga kundvillkor\./u)[0]}];
-      return{facetIds:['f1'],subject:'documented visitor policy',predicate:'states',value:text,text,modality:i===0?'recommended':'descriptive',negation:i===2||i===4,scope:'fictional test visit information',qualifiers:[],language:row.language,evidenceRefs:refs};
+      return{facetIds:[d.facets[d.facets.length>1&&i>2?1:0].id],subject:'documented visitor policy',predicate:'states',value:text,text,modality:i===0?'recommended':'descriptive',negation:i===2||i===4,scope:'fictional test visit information',qualifiers:[],language:row.language,evidenceRefs:refs};
      })}),functionCalls:[]};
     }
     assert.match(instruction,/BATCH ENTAILMENT/);stages.push('verification');assert.equal(d.units.length,5,JSON.stringify(events));
     return{text:JSON.stringify({decisions:d.units.map((u:any)=>({unitId:u.id,facetIds:u.facetIds,relation:'ENTAILED',meaningPreserved:true,modalityPreserved:true,qualifiersPreserved:true,relevant:true,languageCorrect:true,negativeAbsence:false,explicitAbsenceEvidence:false})),
-     coverage:d.facets.map((f:any)=>({facetId:f.id,requestAligned:true,materialFactsComplete:true,incompletenessReason:'NONE',materialUnitIds:d.units.map((u:any)=>u.id),obligations:f.obligations.map((o:any)=>({obligationId:o.id,status:'COVERED',unitIds:d.units.map((u:any)=>u.id)}))})),
+     coverage:d.facets.map((f:any)=>({facetId:f.id,requestAligned:true,materialFactsComplete:true,incompletenessReason:'NONE',materialUnitIds:unitsOf(d,f.id),obligations:f.obligations.map((o:any)=>({obligationId:o.id,status:'COVERED',unitIds:unitsOf(d,f.id)}))})),
      sourceCoverage:{protocol:'source-exhaustive-v2',requestAligned:true,availableMaterialFactsComplete:true,conditionsPreserved:true,conflictsAbsent:true,evidenceIdsReviewed:d.evidence.map((e:any)=>e.id),acceptedUnitIdsReviewed:d.units.map((u:any)=>u.id),obligations:d.facets.flatMap((f:any)=>f.obligations.map((o:any)=>({facetId:f.id,obligationId:o.id,state:'COMPLETE'})))}}),functionCalls:[]};
    }catch(error){scriptError=error;throw error;}}});
   assert.equal(b.inspectNativeKnowledgeAdmissionForTest(channel,row.question,incidentConfig),true);
@@ -111,7 +115,7 @@ for(const row of cases)for(const channel of incidentChannels)for(const overlap o
   }else await incidentInbound(b,channel,row.question);
   assert.equal(scriptError,undefined);assert.equal(actions,0);assert.ok(reads>0);
   if(overlap){assert.ok(replies.length>=1&&replies.length<=2);assert.equal(stages.filter(s=>s==='extraction').length,2);}
-  else {assert.equal(replies.length,1);assert.deepEqual(stages,['extraction','verification'],JSON.stringify({replies,events}));}
+  else {assert.equal(replies.length,1);assert.deepEqual(stages,row.language==='sv'?['extraction','verification']:['extraction','verification','composition'],JSON.stringify({replies,events}));}
   for(const reply of replies)for(const text of row.facts)assert.ok(reply.includes(text),JSON.stringify({reply,events}));
   assert.equal(events.filter(e=>e.stage==='publication').at(-1)?.route,'verified_manifest');
   const id=incidentSession(b,channel,'46700000001');assert.equal(b.pendingStateSnapshot(id),null);assert.equal(b.cancellationState(id),null);

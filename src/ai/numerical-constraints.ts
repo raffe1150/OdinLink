@@ -54,9 +54,9 @@ const quantityLed = new Set(['تصل إلى', 'تصل الى', 'يصل إلى', 
 const rulePattern = (phrase: string) => quantityLed.has(phrase)
   ? new RegExp(`${boundary(phrase).source}(?=\\s*(?:(?:حوالي|حوالى|نحو|قرابة)\\s+)?[0-9])`, 'gu') : boundary(phrase);
 const unitGroups: Array<[number, string[]]> = [
-  [60, ['minute', 'minutes', 'minuter', 'minut', 'minuten', 'minuto', 'minutos', 'دقیقه', 'دقيقة', 'دقائق']],
-  [3600, ['hour', 'hours', 'timme', 'timmar', 'stunde', 'stunden', 'hora', 'horas', 'ساعت', 'ساعة', 'ساعات']],
-  [86400, ['day', 'days', 'dag', 'dagar', 'tag', 'tage', 'tagen', 'día', 'días', 'روز', 'يوم', 'يوما', 'أيام']],
+  [60, ['minute', 'minutes', 'minuter', 'minut', 'minuters', 'minuten', 'minuto', 'minutos', 'دقیقه', 'دقيقة', 'دقائق']],
+  [3600, ['hour', 'hours', 'timme', 'timmar', 'timmars', 'stunde', 'stunden', 'hora', 'horas', 'ساعت', 'ساعة', 'ساعات']],
+  [86400, ['day', 'days', 'dag', 'dagar', 'dagars', 'tag', 'tage', 'tagen', 'día', 'días', 'روز', 'يوم', 'يوما', 'أيام']],
 ];
 const units: Record<string, number> = Object.fromEntries(unitGroups.flatMap(([factor, names]) => names.map(name => [name, factor])));
 
@@ -93,6 +93,14 @@ function writtenQuantities(text: string): string {
       `${proclitic ? proclitic + ' ' : ''}${numberWords[word.replace(/\s+/gu, ' ')]}${space}${unit}`)
     .replace(arabicDual, (_m, proclitic: string | undefined, dual: string) => `${proclitic ? proclitic + ' ' : ''}2 ${arabicDualUnit[dual]}`);
 }
+
+/** A compared quantity written as one adjective ("more than 15-minute delay", "mehr als 15-minütige Verspätung") is the same quantity as
+ * "15 minutes". Only directly after a known comparison, and only in the parser's copy: value, bound, anchor and source checks are unchanged. */
+const comparisonPhrases = rules.flatMap(([, phrases]) => phrases).sort((a, b) => b.length - a.length).map(escapeRegex).join('|');
+const compoundQuantity = new RegExp(`(?<=(?<![\\p{L}\\p{N}])(?:${comparisonPhrases})\\s+)([0-9]+)-(?:(minute|hour|day)|(minütig|stündig|tägig)(?:e[rnms]?)?)(?![\\p{L}\\p{N}-])`, 'gu');
+const compoundUnit: Record<string, string> = { minütig: 'minuten', stündig: 'stunden', tägig: 'tage' };
+const compoundQuantities = (text: string) => text.replace(compoundQuantity,
+  (_m, amount: string, english: string | undefined, german: string | undefined) => `${amount} ${english ?? compoundUnit[german!]}`);
 
 /** Typography around a standalone numeric temporal literal is not a changed
  * policy quantity. Remove only matched quote pairs immediately before a known
@@ -188,7 +196,7 @@ function parse(input: string, diagnoseBound = false): { constraints: Constraint[
   }
   // German source attribution ("according to the test terms") is not an
   // after-event anchor. Quantified temporal uses of nach remain untouched.
-  const text = travelDistance(spatialConnectives(quotedTemporalNumbers(writtenQuantities(canonical(input))))).replace(/\bnach\s+(?:(?:den|dem|diesen|unseren|fiktiven|vorliegenden|genannten)\s+){0,3}(?:testbedingungen|angaben|informationen|dokumenten|dokument)\b/gu, 'laut Quelle');
+  const text = travelDistance(spatialConnectives(quotedTemporalNumbers(compoundQuantities(writtenQuantities(canonical(input)))))).replace(/\bnach\s+(?:(?:den|dem|diesen|unseren|fiktiven|vorliegenden|genannten)\s+){0,3}(?:testbedingungen|angaben|informationen|dokumenten|dokument)\b/gu, 'laut Quelle');
   const constraints: Constraint[] = [];
   const quantities = [...text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}])([0-9]+(?:[.,][0-9]+)?)\\s+(${Object.keys(units).join('|')})(?![\\p{L}\\p{N}])`, 'gu'))];
   for (const quantity of quantities) {

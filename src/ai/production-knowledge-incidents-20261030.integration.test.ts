@@ -126,6 +126,7 @@ const novemberQuestions = [
   ['Según la información ficticia de prueba, la visita no se cancela automáticamente; el personal debe evaluar primero la situación.',/Detta innebär[^]+?bedöma situationen\./u,'descriptive']]},
 ] as const;
 
+const unitsOf=(d:any,facetId:string)=>d.units.filter((u:any)=>d.facets.length===1||u.facetIds.includes(facetId)).map((u:any)=>u.id);
 // Scripted native-handler regressions, not historical model judgments or live success.
 for(const entry of novemberQuestions)for(const channel of entry.language==='es'?incidentChannels:[entry.channel])
 for(const fault of entry.language==='es'?['none','quoted-threshold','quoted-threshold-16','quoted-threshold-inclusive','quoted-threshold-invalid-citation','quoted-threshold-rejected','quoted-threshold-incomplete','private-flag-only','conditional-completion','conditional-completion-rejected','conditional-completion-incomplete','corrected-antecedent','missing-antecedent','numeric-negation','rejected','threshold-16','inclusive-15','automatic-cancellation','invalid-quote','wrong-valid-span','missing-condition','missing-qualification','omitted-fact','incomplete-source-review','wrong-language-label','wrong-language-text']:['none','rejected'])
@@ -169,13 +170,14 @@ test(`November 6 original ${channel}/${entry.language}: ${fault}`,async t=>{
     const d=JSON.parse(r.messages[0].content),instruction=r.systemInstruction;
     assert.equal(d.question.replace(/؟/gu,'?').replace(/‌/gu,' '),spec.question.replace(/؟/gu,'?').replace(/‌/gu,' '));
     if(instruction.includes('retrieval query planner'))return{functionCalls:[],text:JSON.stringify({canonicalMeaning:d.question,queries:[d.question],queryLanguages:{},requestKind:'BUSINESS_INFORMATION',referenceResolution:'NOT_REQUIRED',requestedFacets:[{subject:'visitor policy',attribute:d.question,questionType:'description',obligations:[{description:d.question,questionType:'description'}]}]})};
+    if(instruction.includes('VERIFIED-UNIT PRESENTATION')){stages.push('composition');return{functionCalls:[],text:JSON.stringify({unitIds:d.units.map((u:any)=>u.id),prefix:'none',addition:false})};}
     if(instruction.includes('UNIT EXTRACTION')){
      assert.match(instruction,/Citation completeness:/u);assert.match(instruction,/cite both spans/u);assert.match(instruction,/Customer quantities describe the requested scenario/u);
      stages.push('extraction');assert.ok(d.evidence.length>0 && d.evidence.length<=6);assert.equal(new Set(d.evidence.map((e:any)=>e.sourceGroup||e.sourceId)).size,2);
      assert.ok(d.evidence.every((e:any)=>e.businessId===77));
-     const units=spec.facts.map(([text,quote,modality])=>{
+     const units=spec.facts.map(([text,quote,modality],index)=>{
       const e=d.evidence.find((e:any)=>quote.test(e.text));assert.ok(e,String(quote));
-      return{facetIds:['f1'],subject:'documented visitor policy',predicate:'states',value:text,text,modality,
+      return{facetIds:[(d.facets[index]??d.facets[0]).id],subject:'documented visitor policy',predicate:'states',value:text,text,modality,
        negation:false,scope:'documented visit process; PDF facts are fictional test information',qualifiers:[],language:spec.language,
        evidenceRefs:[{evidenceId:e.id,...(instruction.includes('literal-evidence-v1')?{}:{exactQuote:e.text.match(quote)[0]})}]};
      });
@@ -234,8 +236,8 @@ test(`November 6 original ${channel}/${entry.language}: ${fault}`,async t=>{
       meaningPreserved:!semanticFailure,modalityPreserved:fault!=='missing-condition',qualifiersPreserved:!semanticFailure,relevant:true,languageCorrect:fault!=='wrong-language-text',
       negativeAbsence:false,explicitAbsenceEvidence:false})),
      coverage:d.facets.map((f:any)=>({facetId:f.id,requestAligned:true,materialFactsComplete:!incomplete,
-      incompletenessReason:incomplete?'MISSING_RELEVANT_FACT':'NONE',materialUnitIds:incomplete?[]:d.units.map((u:any)=>u.id),
-      obligations:f.obligations.map((o:any)=>({obligationId:o.id,status:incomplete?'UNRESOLVED':'COVERED',unitIds:incomplete?[]:d.units.map((u:any)=>u.id)}))})),
+      incompletenessReason:incomplete?'MISSING_RELEVANT_FACT':'NONE',materialUnitIds:incomplete?[]:unitsOf(d,f.id),
+      obligations:f.obligations.map((o:any)=>({obligationId:o.id,status:incomplete?'UNRESOLVED':'COVERED',unitIds:incomplete?[]:unitsOf(d,f.id)}))})),
      sourceCoverage:{protocol:'source-exhaustive-v2',requestAligned:true,availableMaterialFactsComplete:!incomplete,
       conditionsPreserved:!incomplete,conflictsAbsent:!semanticFailure,evidenceIdsReviewed:d.evidence.slice(fault==='incomplete-source-review'?1:0).map((e:any)=>e.id),
       acceptedUnitIdsReviewed:d.units.map((u:any)=>u.id),
@@ -246,7 +248,9 @@ test(`November 6 original ${channel}/${entry.language}: ${fault}`,async t=>{
     cancelAppointment:forbidden,updateAppointment:forbidden},recordAppointment:forbidden,cancelAppointmentRow:forbidden});
   assert.equal(b.inspectNativeKnowledgeAdmissionForTest(spec.channel,spec.question,incidentConfig),true);
   await incidentInbound(b,spec.channel,spec.question);
-  assert.equal(scriptError,undefined);assert.equal(actions,0);assert.equal(replies.length,1);assert.deepEqual(stages,['extraction','verification']);
+  assert.equal(scriptError,undefined);assert.equal(actions,0);assert.equal(replies.length,1);
+  // A proposal the host itself already rejects ends the turn before a paid verification: it could not be published anyway.
+  assert.deepEqual(stages,parseLoss?['extraction']:spec.language==='fa'&&positive?['extraction','verification','composition']:['extraction','verification']);
   assert.ok(completeCorpusReads>0,'canonical completion was exercised');
   if(!positive){
    assert.notEqual(events.filter(e=>e.stage==='publication').at(-1)?.route,'verified_manifest');
