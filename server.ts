@@ -131,7 +131,7 @@ import {
   type BookingValidationReason,
 } from './src/ai/grounded-booking-composition';
 import type { UnifiedAiGenerationRequest, UnifiedAiGenerationResponse, UnifiedAiStructuredOutputRequest } from './src/ai/providers/provider';
-import { containsWebOperationSuccess } from "./src/ai/web-response-integrity";
+import { containsAppointmentChangeClaim, containsWebOperationSuccess } from "./src/ai/web-response-integrity";
 import { calendarReadFailureCode, CalendarReadError, requireCalendarEvents } from "./src/calendar/read-contract";
 import { sendWhatsAppAppointmentTemplate } from "./src/runtime/whatsapp-reminder-template";
 import {
@@ -6135,7 +6135,7 @@ function managedReplyGate(channel: 'telegram' | 'whatsapp' | 'messenger' | 'inst
     };
     if (exactReply !== undefined) {
       if (gate.mode !== exactReply.kind || target.text !== exactReply.text) return 'unsafe_final_text';
-    } else if (gate.mode === 'reply' ? !assessGeneralReply(target.text, language).ok || containsUnverifiedBookingSuccessClaim(target.text)
+    } else if (gate.mode === 'reply' ? !assessGeneralReply(target.text, language).ok || containsUnverifiedBookingSuccessClaim(target.text) || containsAppointmentChangeClaim(target.text)
         : !MANAGED_RECOVERY_TEXTS.has(target.text)) return 'unsafe_final_text';
     await priority1hTestDependencies?.managedConversationBeforeFinalAuthority?.();
     const [final, factsCurrent] = await Promise.all([authority(), exactReply?.kind === 'catalog' ? exactReply.current() : true]);
@@ -6325,7 +6325,7 @@ async function runManagedGeneralConversation(sessionId: string, options: any, se
     throw fail(error instanceof ConversationStageError ? error : new ConversationStageError('PROVIDER_FAILURE', 'provider_error'));
   } finally { clearTimeout(timer); }
   const assessed = assessGeneralReply(output?.reply, language);
-  const safe = assessed.ok && !containsUnverifiedBookingSuccessClaim(assessed.text);
+  const safe = assessed.ok && !containsUnverifiedBookingSuccessClaim(assessed.text) && !containsAppointmentChangeClaim(assessed.text);
   // C4: a sentence that restates a recent assistant sentence of this conversation is removed when other content remains (deterministic,
   // language-independent; never empties a reply). Removal only shortens an already-safe reply, which the final gate re-checks.
   const repetition = conduct && safe ? withoutRepeatedSentences((assessed as { text: string }).text, history) : { text: '', removed: 0 };
@@ -7424,7 +7424,14 @@ async function generateSecureConversationContent(sessionId: string, options: any
     return generateNativeKnowledgeContent(sessionId,options,support,state);
   }
   if (state?.budget instanceof DurableKnowledgeBudget && state.budget.publicationV2) return { text: '', functionCalls: [] };
-  return generateContentWithFallback(null, { ...options, tools });
+  const generated = await generateContentWithFallback(null, { ...options, tools });
+  // A turn read as general conversation runs no appointment operation: the same rule as the managed stage above, for every adapter.
+  const generalRoute = semanticRouteScope.getStore();
+  if (generalRoute?.decision?.lane === 'general' && !generated?.functionCalls?.length && containsAppointmentChangeClaim(String(generated?.text ?? ''))) {
+    console.warn('[BookingIntegrity]', { operation: 'general_conversation_reply', verifiedSuccessPresent: false, successClaimBlocked: true });
+    return { ...generated, text: GENERAL_CLARIFICATION[supportedLanguage(options.context?.language || getStoredFlowLanguage(sessionId) || generalRoute.currentLanguage)] };
+  }
+  return generated;
 }
 
 /** Shadow mode only. Detached from every live-turn scope: it receives frozen
@@ -14957,9 +14964,18 @@ function extractAwaitingServiceLabel(text: string): string | null {
   const label = text.trim().replace(/[.!?؟]+$/u, '').trim();
   if (label.length > 80 || !/^[\p{L}\p{M}][\p{L}\p{M}'’\-]*(?:\s+[\p{L}\p{M}][\p{L}\p{M}'’\-]*){0,3}$/u.test(label)) return null;
   if (isGreetingOnlyText(label) || isThanksOnlyText(label) || isAffirmativeBookingText(label) || isAmbiguousShortReply(label) ||
-      isServiceGuidanceRequest(label) || isDateOnlyServiceExtraction(label) || extractNameOnly(label, false) || extractPhoneOnly(label)) return null;
+      isServiceGuidanceRequest(label) || isDateOnlyServiceExtraction(label) ||
+      pointsAtKnownTime(label.replace(/^(?:(?:ja|japp|absolut|yes|sure|okay|ok)\s+)?(?:boka|reservera|book|reserve|schedule)\s+/iu, "")) || extractNameOnly(label, false) || extractPhoneOnly(label)) return null;
   if (/^(?:appointment|booking|time|slot|service|tid|bokning|tjänst|termin|cita|reserva|servicio|وقت|نوبت|رزرو|سرویس|خدمت|موعد|حجز|خدمة)$/iu.test(label)) return null;
   return label;
+}
+
+/** "Book it for me", "boka den tiden åt mig", "book me in": the whole captured phrase only points at the customer or at a time already
+ * talked about, so it names no service. Closed grammar over the full phrase; any other word keeps it a requested service. */
+function pointsAtKnownTime(phrase: string): boolean {
+  const words = phrase.toLowerCase().normalize("NFKC").replace(/[.!?,;:]+/gu, " ").replace(/\s+/gu, " ").trim();
+  return /^(?:(?:me|us)(?: in)?|(?:it|one|(?:that|this|the)(?: (?:one|time|slot))?)(?: in)?)(?: for (?:me|us))?(?: (?:then|please|now))?$/u.test(words) ||
+    /^(?:in )?(?:mig|oss|(?:den|det|denna|detta)(?: (?:där|här))?(?: tid(?:en)?)?|tiden)(?: (?:åt|till|för) (?:mig|oss))?(?: (?:då|tack|nu))?$/u.test(words);
 }
 
 function extractConcreteRequestedService(text?: string): string | null {
@@ -15111,7 +15127,7 @@ function extractConcreteRequestedService(text?: string): string | null {
       .toLowerCase()
       .replace(/[.!?,;:]+$/gu, "")
       .trim();
-    if (/^(?:one|it|that|this)(?:\s+for\s+me)?$/u.test(normalizedCandidate)) continue;
+    if (pointsAtKnownTime(normalizedCandidate)) continue;
     if (/^(?:appointment|booking|time|slot|tid|bokning|termin|cita|reserva|service|tjänst|وقت|نوبت|رزرو|قرار|سرویس|خدمت|موعد|حجز|خدمة)$/iu.test(extracted)) continue;
     const genericEnglishBookingWithContinuation = extracted.match(
       /^(?:appointment|booking|reservation|time|slot)\s+(.+)$/iu
@@ -15130,6 +15146,7 @@ function extractConcreteRequestedService(text?: string): string | null {
       const serviceOnly = englishServiceWithDateTail[1].trim();
       if (
         serviceOnly &&
+        !pointsAtKnownTime(serviceOnly) &&
         !/^(?:appointment|booking|reservation|time|slot|service)$/iu.test(serviceOnly)
       ) {
         return serviceOnly;
@@ -15151,6 +15168,7 @@ function extractConcreteRequestedService(text?: string): string | null {
     // Strip only a date-only tail, preserving service qualifiers such as "för företag".
     const swedishServiceWithDateTail = extracted.match(/^(.+?)\s+((?:till|på|för)\s+.+)$/iu);
     if (swedishServiceWithDateTail && isSwedishDateOnlyContinuation(swedishServiceWithDateTail[2])) {
+      if (pointsAtKnownTime(swedishServiceWithDateTail[1])) continue;
       return swedishServiceWithDateTail[1].trim();
     }
 

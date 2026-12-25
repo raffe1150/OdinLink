@@ -13,7 +13,7 @@ const businessConfig = {
   timezone: "Europe/Stockholm",
   calendarProvider: "custom",
   defaultBookingService: "Konsultation",
-  services: ["Konsultation"],
+  services: [{ id: "konsultation", name: "Konsultation", durationMinutes: 60 }],
   serviceDurations: { Konsultation: 60 },
 };
 

@@ -29,7 +29,7 @@ const general = (language = 'en'): Script => m => base(m, 'general_conversation'
 const knowledge = (language = 'en'): Script => m => ({ ...base(m, 'business_information', language), asksInformation: true });
 const newBooking = (language = 'en'): Script => m => ({ ...base(m, 'new_booking', language), requestsMutation: true, bookingRequest: { serviceMention: '', affirmative: true } });
 const continuation: Script = m => ({ ...base(m, 'booking_continuation', 'en'), continuesActiveBooking: true });
-const operation = (intent: 'cancellation' | 'reschedule'): Script => m => ({ ...base(m, intent, 'en'), requestsMutation: true });
+const operation = (intent: 'cancellation' | 'reschedule'): Script => m => ({ ...base(m, intent, 'en'), requestsMutation: true, bookingRequest: { serviceMention: '', affirmative: true } });
 const mixed = (info: string, booking: string): Script => m => ({ ...base(m, 'mixed', 'en'), secondaryIntents: ['business_information', 'new_booking'],
   requestsMutation: true, asksInformation: true, bookingRequest: { serviceMention: '', affirmative: true },
   mixedParts: { informationSpan: info, bookingSpan: booking, informationQuestion: info },
@@ -153,20 +153,28 @@ test('4/12 + 5/12. genuine short continuations still advance, after unrelated co
   }
 });
 
-test('6/12. explicit booking, cancellation and rescheduling keep deterministic authority (also when mislabelled general)', async () => {
+test('6/12. explicit booking, cancellation and rescheduling keep deterministic authority; a general label starts no appointment change', async () => {
   for (const script of [newBooking(), general()]) {
     const c = conversation();
     const r = await c.say('I want to book a Strategy Session tomorrow', script);
     assert.equal(r.kind, 'handled', 'explicit booking request reaches the Booking Engine');
     assert.ok(r.pending, 'booking state opened by the explicit request');
   }
-  for (const [text, script] of [['I want to cancel my appointment', operation('cancellation')], ['I want to cancel my appointment', general()],
-    ['Can I reschedule my appointment to Friday?', operation('reschedule')], ['Can I reschedule my appointment to Friday?', general()]] as Array<[string, Script]>) {
+  for (const [text, script] of [['I want to cancel my appointment', operation('cancellation')],
+    ['Can I reschedule my appointment to Friday?', operation('reschedule')]] as Array<[string, Script]>) {
     const c = conversation();
     const before = mutationCount();
     const r = await c.say(text, script);
     assert.equal(r.kind, 'handled', `operation wording keeps the Booking Engine: ${text}`);
     assert.equal(mutationCount(), before, 'no mutation without the existing confirmations');
+  }
+  // Wording alone cannot tell "cancel it" from "I may have to cancel later" (six-language cases in cancellation-confirmation-native), so the
+  // router's reading decides. A wrong general label must cost nothing: no change starts and the reply may not claim one.
+  for (const text of ['I want to cancel my appointment', 'Can I reschedule my appointment to Friday?']) {
+    const c = conversation();
+    const before = mutationCount();
+    const r = await c.say(text, general());
+    assert.equal(r.kind, 'continue_conversation', text); assert.deepEqual(r.replies, []); assert.equal(mutationCount(), before);
   }
 });
 

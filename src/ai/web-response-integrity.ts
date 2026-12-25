@@ -49,6 +49,23 @@ export function containsWebOperationSuccess(text: string): boolean {
   });
 }
 
+/** Free conversation never executes a change, so a statement that an appointment was cancelled or moved is false there. Questions, offers to
+ * help and "not cancelled yet" are not such statements. Presence only vetoes the text; it never grants or performs anything. */
+export function containsAppointmentChangeClaim(text: string): boolean {
+  const statements = String(text || '').normalize('NFKC').match(/[^.!?\n؟。]+[.!?\n؟。]*/gu) ?? [];
+  return statements.some(original => {
+    if (/[?؟]\s*$/u.test(original)) return false;
+    const sentence = withoutTemporalBookingAttribute(assertedOperationProse(original));
+    return /\b(?:appointment|booking|reservation|time|slot)\b.{0,50}\b(?:cancelled|canceled|rescheduled|moved)\b|\b(?:cancelled|canceled|rescheduled)\b.{0,50}\b(?:appointment|booking|reservation)\b/iu.test(sentence) ||
+      /\bI(?:['’]ve| have)?\s+(?:now\s+|just\s+|successfully\s+)?(?:cancelled|canceled|rescheduled|moved)\b/iu.test(sentence) ||
+      /\b(?:bokning(?:en)?|tid(?:en)?)\b.{0,35}\b(?:avbokad|ombokad|flyttad)\b|\bjag\s+har\s+(?:nu\s+|precis\s+)?(?:avbokat|ombokat|flyttat)\b/iu.test(sentence) ||
+      /\b(?:termin|buchung)\b.{0,35}\b(?:storniert|verschoben|umgebucht|abgesagt)\b|\bich\s+habe\b.{0,40}\b(?:storniert|verschoben|umgebucht|abgesagt)\b/iu.test(sentence) ||
+      /\b(?:cita|reserva)\b.{0,35}\b(?:cancelada|reprogramada|cambiada)\b|\b(?:he|hemos)\s+(?:cancelado|reprogramado|cambiado)\b/iu.test(sentence) ||
+      /(?:رزرو|وقت|نوبت).{0,30}(?:لغو\s+(?:شد|شده)|تغییر\s+کرد|جابه[\s‌]*جا\s+شد)|(?:لغو|کنسل|جابه[\s‌]*جا)(?:ش|شون|شان|\s+را)?\s+کردم/u.test(sentence) ||
+      /(?<![\p{L}\p{N}])(?:و|ف)?تم\s+(?:إلغاء|الغاء|تغيير|تعديل|نقل)|موعدك.{0,20}(?:ملغي|ملغى|معدل)|(?<![\p{L}\p{N}])(?:ألغيت|الغيت)(?:ه|ها|\s+(?:لك\s+)?(?:الموعد|موعدك|الحجز|حجزك))/u.test(sentence);
+  });
+}
+
 export function webUnverifiedOperationReply(language: string): string {
   const replies: Record<string,string> = {
     en: 'I cannot verify a booking change here. Please contact the business to confirm your request.',

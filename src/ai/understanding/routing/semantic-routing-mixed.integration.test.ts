@@ -110,9 +110,11 @@ test('semantic booking: a named configured service is used; a named unconfigured
   assert.match(other.sent[0], /hot stone massage/u); assert.match(other.sent[0], UNSUPPORTED, 'catalog authority unchanged');
   assert.equal(named.actions + other.actions, 0);
 });
-test('semantic booking OFF: legacy behaviour unchanged for the same phrasings', async t => {
+test('semantic booking OFF: "book me in" names no service there either, a real service name still does', async t => {
   const en = await run(t, 'telegram', 'en', 'off', UNSPLIT.en[2]);
-  assert.match(en.sent[0], UNSUPPORTED, 'existing OFF behaviour (documented gap) is not altered by this change');
+  assert.doesNotMatch(en.sent[0], UNSUPPORTED, 'the pointing words are not offered back as an unknown service'); assert.match(en.sent[0], /\d{1,2}:\d{2}/u);
+  const other = await run(t, 'telegram', 'en', 'off', 'I want to book a hot stone massage on Monday morning');
+  assert.match(other.sent[0], UNSUPPORTED, 'catalog authority unchanged'); assert.equal(en.actions + other.actions, 0);
 });
 
 // ---------------------------------------------------------------- consent, delivery and continuation (P0)

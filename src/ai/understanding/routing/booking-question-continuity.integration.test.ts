@@ -285,3 +285,29 @@ test('the closing question names the kept time in every language and claims no b
   assert.equal(new Set(texts).size, 6);
   for (const text of texts) { assert.match(text, /14:15.*[?؟]$/u); assert.doesNotMatch(text, /booked|confirmed|bokad|bekräftad|gebucht|bestätigt|reservad|confirmad|رزرو شد|تأیید شد|تم الحجز|مؤكد/iu); }
 });
+
+// "Is 14:15 free?" answered with "yes, book it for me": the words point at the time just shown and never name a service.
+const BOOK_IT: Record<string, string[]> = {
+  sv: ['Ja, boka den åt mig', 'Ja tack, boka in mig då', 'Boka den tiden'], en: ['Yes, book it for me', 'Yes please, book me in', 'Reserve that one for me'],
+  de: ['Ja, buchen Sie ihn für mich'], es: ['Sí, resérvala para mí'], fa: ['آره، برام رزروش کن'], ar: ['نعم، احجزه لي'],
+};
+const one = { offeredSlots: [`(ISO: ${chosen})`], readOnlyExactAvailabilityInquiry: true, requestedTime: '14:15',
+  ownedOfferedSlots: undefined as unknown };
+for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as const) for (const [language, phrases] of Object.entries(BOOK_IT)) {
+  test(`${channel}/${language}: "book it for me" after asking about one free time goes on with that time`, async t => {
+    for (const words of phrases) {
+      const user = R, session = incidentSession(b, channel, R);
+      const r = await play(t, channel, language, [[words, CONTINUE]], { ...one, ownedOfferedSlots: [{ businessId: '77', platform: channel, userId: user, sessionId: session,
+        start: chosen, end: plus(chosen), durationMinutes: 60, service: 'Golden video', serviceId: 'golden', generatedAt: Date.now() }] });
+      assert.equal(Date.parse(r.states[0]?.dateTime), Date.parse(chosen), `${words}: ${r.states[0]?.status} ${r.perTurn[0].join(' ')}`);
+      assert.equal(r.states[0].service, 'Golden video', words); assert.equal(r.actions, 0, words);
+    }
+  });
+  test(`${channel}/${language}: "book it for me" with no service chosen is never repeated as an unknown service`, async t => {
+    for (const words of phrases) {
+      const r = await play(t, channel, language, [[words, CONTINUE]], { status: 'awaiting_service', expectedInput: 'service', service: 'Bokning', serviceId: null,
+        serviceResolution: 'unresolved', offeredSlots: [], ownedOfferedSlots: [], durationMinutes: null });
+      assert.ok(!r.states[0]?.requestedService, `${words}: ${r.states[0]?.requestedService} / ${r.perTurn[0].join(' ')}`); assert.equal(r.actions, 0, words);
+    }
+  });
+}
