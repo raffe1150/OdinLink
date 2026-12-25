@@ -255,6 +255,7 @@ import { BOOKING_DATE_LOCALES } from "./src/ai/booking-date-presentation";
 import { answeredHalfDay, clockQuestion, clockText, clockTurnScope, customerWords, readSpokenClock, type AmbiguousClock, type ClockEvidence, type ClockTurn } from "./src/ai/spoken-clock";
 import { approvesProposedMove, declinesPendingChange } from "./src/ai/reschedule-consent";
 import { approvesPendingCancellation } from "./src/ai/cancellation-consent";
+import { namedDaypart, nothingFreeInDaypart, type Daypart } from "./src/ai/named-daypart";
 import { withoutKeptAppointments } from "./src/ai/kept-appointment";
 import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, namesSeveralWeekdays, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, conflictsWithConfirmation, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
@@ -9849,11 +9850,7 @@ function isLaterRescheduleRequest(text?: string): boolean {
 }
 
 function inferRequestedDaypart(text?: string): "morning" | "afternoon" | "evening" | null {
-  const raw = String(text || "").trim().toLowerCase();
-  if (/\b(morning|förmiddag|formiddag|vormittag|morgen|sobh)\b/i.test(raw) || classifySpanishManana(raw).morningDaypart || /(?:صبح|الصباح)/u.test(raw)) return "morning";
-  if (/\b(afternoon|eftermiddag|nachmittag|tarde|bad az zohr|badezohr)\b/i.test(raw) || /(?:بعد\s*از\s*ظهر|بعد\s*الظهر)/u.test(raw)) return "afternoon";
-  if (/\b(evening|kväll|kvall|abend|noche|asr|shab)\b/i.test(raw) || /(?:عصر|شب|المساء)/u.test(raw)) return "evening";
-  return null;
+  return namedDaypart(text);
 }
 
 function getDaypartSlotOptions(daypart?: "morning" | "afternoon" | "evening" | null): SlotSearchOptions {
@@ -26720,7 +26717,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       )
     );
 
-    const availabilityNormalizedRequest: NormalizedBookingRequest =
+    let availabilityNormalizedRequest: NormalizedBookingRequest =
       pendingSelectionRejected || clearStaleNormalizedAvailabilityTime
         ? {
             ...authoritativeNormalizedRequest,
@@ -27017,7 +27014,7 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
       )
     ) {
       const priorConstraintType = previousAvailabilityConstraint?.kind || "none";
-      const constraint = latestAvailabilityConstraint;
+      let constraint = latestAvailabilityConstraint;
       const fingerprintService = pending?.serviceResolution === "authoritative" && pending?.service
         ? String(pending.service)
         : resolveConfiguredBookingService(
@@ -27271,6 +27268,36 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
           alternativeCount: canonicalOffers.ownedSlots.length,
           fallbackUsed: canonicalOffers.ownedSlots.length > 0
         });
+      }
+
+      // Nothing free in the wished part of an open day: say so and offer the rest of that day. The offers are then bound to the whole day, so
+      // the customer can actually choose one of them.
+      let fullDaypart: Daypart | null = null;
+      if (
+        searchIsWithinConfiguredWindow &&
+        canonicalOffers.displaySlots.length === 0 &&
+        constraint.kind === "daypart" && constraint.daypart &&
+        constraint.startDate === constraint.endDate
+      ) {
+        const wholeDay: CanonicalAvailabilityConstraint = { ...constraint, kind: "whole_day", daypart: undefined, minTime: undefined, maxTime: undefined };
+        const restOfDay = await createCanonicalOfferedSlots({
+          adapter,
+          owner: currentBookingSlotOwner,
+          businessConfig,
+          startDate: wholeDay.startDate,
+          endDate: wholeDay.endDate,
+          service: inferredService,
+          durationMinutes,
+          options: availabilityConstraintSlotOptions(wholeDay),
+          normalizedConstraint: undefined,
+          now: params.now,
+        });
+        if (restOfDay.displaySlots.length > 0) {
+          fullDaypart = constraint.daypart;
+          canonicalOffers = restOfDay;
+          constraint = wholeDay;
+          availabilityNormalizedRequest = { ...availabilityNormalizedRequest, timeConstraint: { kind: "none", confidence: "high" } };
+        }
       }
 
       const slots = canonicalOffers.displaySlots;
@@ -27652,6 +27679,11 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
         availabilityLanguage: storedAvailability?.language || null,
         presentationLanguage: lockedLanguage,
       });
+      if (fullDaypart) {
+        // Stated by the server, so the customer is never offered another part of the day without being told why.
+        await replyAndRecord(`${nothingFreeInDaypart(fullDaypart, lockedLanguage)} ${formatSwedishTimeSlots(slots, undefined, lockedLanguage, deterministicToneConfig)}`, lockedLanguage);
+        return true;
+      }
       await replyAndRecord(
         outsideOriginalRange
           ? formatRangeAvailabilityReply(

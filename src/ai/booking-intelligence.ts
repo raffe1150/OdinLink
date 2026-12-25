@@ -1,3 +1,4 @@
+import { readDayparts } from './named-daypart';
 import { clockText } from './spoken-clock';
 import { hasBookingInterruption, isBookingResumeRequest, withoutNegatedBookingClauses } from './booking-interruption';
 import { businessInformationTopics, isBusinessInformationQuestion, isExplicitArabicBookingCreationRequest, reportedCancellationPolicyPremise } from './business-information';
@@ -696,21 +697,24 @@ export function parseTimeConstraint(input: string): NormalizedTimeConstraint | u
     };
   }
 
+  // One shared reading decides which part is wished for; the older word lists below only keep deciding when this parser claims it.
+  const named = readDayparts(text);
+  if (named.wished.length !== 1) return undefined;
+  const daypart = named.wished[0];
   const daypartText = raw.replace(/\bi\s+morgon\b/giu, ' ');
-  if (/\b(?:morning|morgon(?:en)?)\b/iu.test(daypartText) || /صبح/u.test(raw) ||
-    (broadensAvailability && (/\b(?:förmiddag|formiddag|vormittag|sobh)\b/iu.test(daypartText) || classifySpanishManana(raw).morningDaypart || /الصباح/u.test(raw)))) {
+  if (daypart === 'morning' && (broadensAvailability || /\b(?:morning|morgon(?:en)?)\b/iu.test(daypartText) || /صبح/u.test(raw))) {
     return { kind: 'morning', startMinutes: 9 * 60, endMinutes: 12 * 60, startInclusive: true, endInclusive: false, confidence: 'high' };
   }
 
-  if (broadensAvailability && (/\b(?:nachmittag|bad az zohr|badezohr)\b/iu.test(raw) || /بعد\s*الظهر/u.test(normalizeConversationText(text)))) {
+  if (daypart === 'afternoon' && broadensAvailability && !/\b(?:afternoon|eftermiddag(?:en)?|tarde)\b/iu.test(raw)) {
     return { kind: 'afternoon', startMinutes: 12 * 60, endMinutes: 18 * 60, startInclusive: true, endInclusive: false, confidence: 'high' };
   }
 
-  if (/\b(?:afternoon|eftermiddag(?:en)?|tarde)\b/iu.test(raw) || /بعدازظهر/u.test(raw)) {
+  if (daypart === 'afternoon' && (/\b(?:afternoon|eftermiddag(?:en)?|tarde)\b/iu.test(raw) || /بعدازظهر/u.test(raw))) {
     return { kind: 'afternoon', startMinutes: 12 * 60, endMinutes: 17 * 60, startInclusive: true, endInclusive: false, confidence: 'high' };
   }
 
-  if (/\b(?:evening|kväll(?:en)?|abend|noche)\b/iu.test(raw) || /(?:عصر|مساء|المساء)/u.test(raw)) {
+  if (daypart === 'evening' && (broadensAvailability || /\b(?:evening|kväll(?:en)?|abend|noche)\b/iu.test(raw) || /(?:عصر|مساء|المساء)/u.test(raw))) {
     return { kind: 'evening', startMinutes: 17 * 60, endMinutes: 21 * 60, startInclusive: true, endInclusive: false, confidence: 'high' };
   }
 
