@@ -8,19 +8,25 @@ import { clockText } from './spoken-clock';
  * conversation was offered, and a match is only kept and asked about - it is never consent and never books.
  */
 const words = (text: string) => new Set(text.trim().split(/\s+/u));
-const CHOICE = words(`works work good great fine perfect ideal suits suit fits fit take nice lovely better best prefer excellent like want
-  passar passa bra perfekt utmarkt funkar fungerar tar ta valjer toppen jattebra fint hellre helst battre bast vill
-  passt passen gut super prima klingt nehme nehm nehmen wunderbar lieber besser optimal geht klappt toll wahle will mochte mocht hervorragend
-  bien va viene perfecto perfecta genial estupendo prefiero quiero quedo elijo escojo mejor excelente suena encaja sirve funciona
-  خوبه خوب عالیه عالی مناسبه مناسب میخوام میخام خوام میخواهم خواهم بهتره بهتر انتخاب اوکیه
-  مناسبه جید جیده ممتاز ممتازه رایع رایعه یناسبنی تناسبنی ساخذ اخذ اختار ساختار افضل ارید اود`);
+const CHOICE = words(`works work good great fine perfect ideal suits suit fits fit take nice lovely better best prefer excellent like want choose chosen pick brilliant amazing perfectly
+  passar passa bra perfekt utmarkt funkar fungerar tar ta valjer toppen jattebra fint hellre helst battre bast vill valt sager foredrar idealiskt idealisk
+  passt passen gut super prima klingt nehme nehm nehmen wunderbar lieber besser optimal geht klappt toll wahle will mochte mocht hervorragend gewahlt bevorzuge entscheide ordnung recht sagt
+  bien va viene perfecto perfecta genial estupendo prefiero quiero quedo elijo escojo mejor excelente suena encaja sirve funciona perfectas perfectos ideales geniales
+  conviene convienen encajan suenan sirven funcionan perfectamente apunto gustaria cojo tomo elegiria escogeria elegido escogido
+  خوبه خوب عالیه عالی مناسبه مناسب میخوام میخام خوام میخواهم خواهم بهتره بهتر انتخاب اوکیه ترجیح ایده ایدهاله برمی برمیدارم خوره میخوره راحته راحت حله
+  مناسبه جید جیده ممتاز ممتازه رایع رایعه یناسبنی تناسبنی ساخذ اخذ اختار ساختار افضل ارید اود
+  مثالی مثالیه اخترت خلینا کویس کویسه یناسبنا تناسبنا ملایم ملایمه حلو حلوه بدی ناخذ نختار`);
 const FILLER = words(`i ll d m would be is s it that this the for me us my at o clock on time slot one please yes yeah yep ok okay sounds sound very really well so then
   with just to go let have thanks thank you hi hello pretty absolutely definitely sure think looks look seems and but great
   jag det den de denna tiden tid kl klockan mig oss ar vore skulle vara ha mycket valdigt later ja japp tack garna da sa pa blir och men hej
   ich wir das der die dem um uhr ist ware wurde mir uns fur sehr gern gerne bitte danke dann also am termin zeit hort sich an ganz und es klar hallo mich hatte aber
-  las la a los el me nos mi para de hora seria muy si por favor gracias con pues entonces que esta vale claro creo hola y estaria quedaria cita parece pero
+  las la a los el me nos mi para de hora seria muy si por favor gracias con pues entonces que esta vale claro creo hola y estaria quedaria cita parece parecen son serian estarian pero
   ساعت من برای برام را رو این اون همین همون همان است هست بله اره خیلی می با پس لطفا ممنون مرسی وقت زمان به نظرم نظر واسه واسم باشه اوکی سلام روز کاملا میکنم کنم و ولی اما
   الساعه ساعه لی لنا هذا هذه الموعد موعد الوقت نعم جدا فضلک شکرا یبدو هو هی فی علی بالنسبه اذن انا ان یکون سیکون یوم مرحبا عند تماما حسنا تمام لکن`);
+/** Known only beside a word of choice: "me vienen genial" and "ich habe 11:00 gewählt" choose, "ich habe um 11:00 Termin" does not. */
+const HELPER = words(`ve habe zu in har vi van vienen quedan کردم میشه بهم دارم دم میدم اله ال منه`);
+/** "He" is Spanish only beside these; "he works at 11:00" is about someone else. */
+const CHOSEN = words(`elegido escogido`);
 const DAY = words(`monday tuesday wednesday thursday friday saturday sunday mandag tisdag onsdag torsdag fredag lordag sondag
   montag dienstag mittwoch donnerstag freitag samstag sonnabend sonntag lunes martes miercoles jueves viernes sabado domingo
   شنبه یکشنبه یک دوشنبه دو سه چهارشنبه چهار پنجشنبه پنج جمعه الاثنین الثلاثاء الاربعاء الخمیس الجمعه السبت الاحد`);
@@ -66,10 +72,11 @@ export function timeChoiceBesideQuestion(message: string): string | null {
     if (!times.length || times.length > (dated ? 2 : 1)) return false;
     if (clocks.size && !/\d[:.]\d/u.test(clause.text)) return false;
     const spoken = tokensOf(clause.text.replace(TIME, ' ')).filter(token => !(dated && /^(?:[12]?\d|3[01])$/u.test(token)));
-    if (!spoken.every(known)) return false;
+    const chooses = spoken.some(token => CHOICE.has(token));
+    if (!spoken.every(token => known(token) || chooses && HELPER.has(token) || token === 'he' && spoken.some(other => CHOSEN.has(other)))) return false;
     const first = clause.tokens.find(token => !LEAD.has(token));
     if (clause.asks || first !== undefined && ASKS.has(first)) return false;
-    if (spoken.some(token => CHOICE.has(token))) return true;
+    if (chooses) return true;
     // Only the time itself: an answer to "which time?", so it comes first and ends there.
     return clause.end !== '' && clause.end !== '\u0001' && clauses.slice(0, i).every(earlier => earlier.tokens.every(token => FILLER.has(token)));
   });

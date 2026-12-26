@@ -96,21 +96,22 @@ test('7D one deadline across admission, routing, execution, recovery and finaliz
   assert.equal(correctnessSpan(90_000), undefined);
 });
 
-test('7D allocation table: answer min(40 s, C − 6 − 3 − 30 − S); verifier = everything left minus grounding; existing dispatch floor', () => {
+test('7D allocation table: answer min(40 s, C − 6 − 3 − 30 − S); verifier = everything left minus grounding; answer floor 15 s, verifier floor 25 s', () => {
   const answerAt = (startS: number) => correctnessAllowance('answer', 93_000 - startS, 'pool');
   assert.equal(answerAt(16_800), 37_200); // 712980d7 / 8160e29b shape
   assert.equal(answerAt(15_000), 39_000);
   assert.equal(answerAt(18_000), 36_000);
   assert.equal(answerAt(12_000), 40_000); // capped: the extra 2 s stay with the verifier
-  assert.equal(answerAt(28_500), 25_500); // the existing floor (25 s dispatch + 0.5 s settlement)
-  assert.equal(answerAt(28_501), null);   // refused before attempt, hold or dispatch
+  assert.equal(answerAt(28_402), 25_598); // 2026-12-26: this slow turn was admitted and then refused 0.3 s later
+  assert.equal(answerAt(38_500), 15_500); // the answer floor (15 s dispatch + 0.5 s settlement)
+  assert.equal(answerAt(38_501), null);   // refused before attempt, hold or dispatch
   // the verifier: no ceiling. 712980d7 (verifier prepared at 37.4 s after a slower answer) would receive 49.6 s.
   assert.equal(correctnessAllowance('verifier', 93_000 - 37_417, 'pool'), 49_583);
   assert.equal(correctnessAllowance('verifier', 93_000 - 54_000, 'pool'), 33_000, 'after a full 37.2 s answer + handoff');
   assert.equal(correctnessAllowance('verifier', 31_500, 'pool'), 25_500);
   assert.equal(correctnessAllowance('verifier', 31_499, 'pool'), null);
   // The guarantee: an answer stage that uses its whole allowance ends at or before C − 6 − 3 − 30 for every start.
-  for (let s = 0; s <= 28_500; s += 500) {
+  for (let s = 0; s <= 38_500; s += 500) {
     const a = answerAt(s);
     if (a !== null) assert.ok(93_000 - (s + a) - 6_000 - 3_000 >= 30_000, `start ${s}`);
   }

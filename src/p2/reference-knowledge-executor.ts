@@ -4,7 +4,7 @@ import type { CatalogService } from '../experimental/grounded-draft/types';
 import { runGroundedDraft } from '../experimental/grounded-draft/pipeline';
 import { groundedMixedPublication, groundedCatalogPublication, mixedConfiguredFactScope } from './grounded-draft-publication';
 import { configuredServiceEvidence } from '../ai/configured-service-evidence';
-import { CORRECTNESS_FIRST, CORRECTNESS_POOL, correctnessAllowance, correctnessPolicy, correctnessTask } from './correctness-first';
+import { CORRECTNESS_FIRST, CORRECTNESS_POOL, correctnessAllowance, correctnessDispatchFloorMs, correctnessPolicy, correctnessTask } from './correctness-first';
 import { APIConnectionTimeoutError } from 'openai';
 import { ReferenceStageTimeout } from '../experimental/knowledge-reference/timeouts';
 /**
@@ -294,11 +294,12 @@ export function moneyBoundProvider(input: Readonly<{ task: KnowledgeTask; owner:
       input.observe?.({ stage: request.role, phase, durationMs: now() - since, outcome });
     // Charge preflight against the same stage and leave settlement headroom.
     const strict = correctnessTask(task);
+    const dispatchFloorMs = correctnessDispatchFloorMs(request.role === 'answer' ? 'answer' : 'verifier', correctnessPolicy(task) ?? 'v1');
     const transportDeadline = deadlineAt - (strict ? CORRECTNESS_FIRST.settlementMarginMs : 0);
     const checkDeadline = (beforeDispatch = true) => {
       signal.throwIfAborted();
       referenceTransportTimeout(deadlineAt, now);
-      if (strict && beforeDispatch && transportDeadline - now() < CORRECTNESS_FIRST.dispatchFloorMs)
+      if (strict && beforeDispatch && transportDeadline - now() < dispatchFloorMs)
         throw new Error('reference_stage_headroom');
     };
     const checkOwnership = async (check: 'before_attempt' | 'before_dispatch' | 'after_settlement') => {

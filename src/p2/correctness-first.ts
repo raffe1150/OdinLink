@@ -23,10 +23,12 @@ export function correctnessTask(t: { acceptedAt: number; expiresAt: number; publ
  * 5.8 s) and the unchanged 15 s delivery slice. Inside compute, the Answerer may use up to 40 s but never the Verifier's 30 s
  * guarantee; the Verifier receives everything left at its start (no 30 s cap). Grounding and handoff are unchanged. Routing may end at 24 s
  * instead of 18 s (2026-12-25: a compound question was cut off after 6.3 s of model time because slow intake had used the share): a turn
- * routed that late still leaves the Answerer 30 s, above its 25.5 s floor, and the Verifier its full guarantee. */
+ * routed that late still leaves the Answerer 30 s, and the Verifier its full guarantee. The Answerer is dispatched with 15 s or more left
+ * (2026-12-26: a turn slowed by its database reads had 24.8 s left and was refused at 25 s without asking the model; measured answers
+ * take 3-8 s of model time). The Verifier keeps the 25 s floor. */
 export const CORRECTNESS_POOL = Object.freeze({
   routingMs: 24_000, handoffMs, groundingMs, computeMs: 93_000, finalizationMs: 12_000, deliveryMs,
-  answerCapMs: 40_000, verifierGuaranteeMs: verifierMs,
+  answerCapMs: 40_000, answerFloorMs: 15_000, verifierGuaranteeMs: verifierMs,
 });
 if (CORRECTNESS_POOL.computeMs + CORRECTNESS_POOL.finalizationMs + CORRECTNESS_POOL.deliveryMs !== CORRECTNESS_FIRST.windowMs)
   throw new Error('correctness_pool_window');
@@ -63,6 +65,10 @@ export function correctnessSpan(computeSpanMs: number): CorrectnessPolicy | unde
   return computeSpanMs === CORRECTNESS_FIRST.computeMs ? 'v1' : computeSpanMs === CORRECTNESS_POOL.computeMs ? 'pool' : undefined;
 }
 
+/** The least model time a stage may be dispatched with. Admission and the check right before dispatch use this same value. */
+export const correctnessDispatchFloorMs = (role: 'answer' | 'verifier', policy: CorrectnessPolicy) =>
+  policy === 'pool' && role === 'answer' ? CORRECTNESS_POOL.answerFloorMs : CORRECTNESS_FIRST.dispatchFloorMs;
+
 /** All work from stage preparation through settlement shares a single absolute deadline.
  * A late answer may shrink, but never borrow the independent verifier's full allocation. */
 export function correctnessAllowance(role: 'answer' | 'verifier', remainingMs: number, policy: CorrectnessPolicy = 'v1'): number | null {
@@ -72,7 +78,7 @@ export function correctnessAllowance(role: 'answer' | 'verifier', remainingMs: n
     // The Answerer never reaches into the Verifier's guarantee; the Verifier is sized from what is actually left (no ceiling).
     const ms = Math.floor(role === 'answer' ? Math.min(p.answerCapMs, remainingMs - p.groundingMs - p.handoffMs - p.verifierGuaranteeMs)
       : remainingMs - p.groundingMs);
-    return Number.isFinite(remainingMs) && ms >= b.dispatchFloorMs + b.settlementMarginMs ? ms : null;
+    return Number.isFinite(remainingMs) && ms >= correctnessDispatchFloorMs(role, policy) + b.settlementMarginMs ? ms : null;
   }
   const available = remainingMs - b.groundingMs - (role === 'answer' ? b.handoffMs + b.verifierMs : 0);
   const ms = Math.floor(Math.min(role === 'answer' ? b.answerMs : b.verifierMs, available));

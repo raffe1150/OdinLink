@@ -1124,6 +1124,18 @@ test('7D the answer can never take the verifier guarantee: an answer that uses i
   }
 });
 
+test('incident 2026-12-26: a turn that reaches the answer stage late still asks the model, and the verifier keeps its guarantee', async () => {
+  for (const start of [28_100, 34_000]) {
+    const r = await poolTurn({ pool: true, start, answer: 8_000 });
+    assert.ok(r.result.admitted && r.result.result, `start ${start}: published`);
+    assert.deepEqual(r.dispatches.map(d => d.role), ['answer', 'verifier']);
+    assert.ok(r.dispatches[0].timeoutMs >= 15_000 && r.dispatches[1].timeoutMs >= 29_000, JSON.stringify(r.dispatches));
+  }
+  const slow = await poolTurn({ pool: true, start: 34_000, answer: 60_000 });
+  assert.ok(93_000 - 6_000 - 3_000 - (slow.dispatches[0].deadlineAt + 500) >= 30_000);
+  assert.deepEqual(slow.result, { admitted: true, result: null });
+});
+
 test('7D incident 712980d7: a 23.4 s verifier passes either way; a cap-length 32 s verifier only fits the pool', async () => {
   for (const verifier of [23_404, 32_000]) {
     const v1 = await poolTurn({ pool: false, answer: 18_000, verifier });
@@ -1140,7 +1152,7 @@ test('7D incident 712980d7: a 23.4 s verifier passes either way; a cap-length 32
 });
 
 test('7D a late start is refused before any attempt or hold when the pool cannot give the answer its floor and the verifier 30 s', async () => {
-  const late = await poolTurn({ pool: true, start: 28_600, answer: 5_000 });
+  const late = await poolTurn({ pool: true, start: 38_600, answer: 5_000 });
   assert.deepEqual(late.result, { admitted: true, result: null });
   assert.deepEqual(late.dispatches, []);
   assert.ok(!late.money.some(e => e === 'attempt' || e.startsWith('reserve')));
