@@ -257,6 +257,7 @@ import { approvesProposedMove, declinesPendingChange } from "./src/ai/reschedule
 import { approvesPendingCancellation } from "./src/ai/cancellation-consent";
 import { namedDaypart, nothingFreeInDaypart, type Daypart } from "./src/ai/named-daypart";
 import { withoutKeptAppointments } from "./src/ai/kept-appointment";
+import { timeChoiceBesideQuestion } from "./src/ai/time-choice-beside-question";
 import { applyNormalizedRequestToPending, asksForAvailability, availabilityFieldsFromConstraint, detectArabicScriptLanguageEvidence, detectNormalizedIntent, buildSlotFingerprintSource, classifySpanishManana, formatPersianSpokenPhone, getBookingDateConflict, getBookingWeekdayReference, namesSeveralWeekdays, hasBookingCorrectionCue, getDateInTimeZone, getZonedSlotParts, isCurrentConversationTurn, isNewBookingOperationChoice, isReadOnlyAvailabilityInquiry, isServiceGuidanceRequest, isWholeDayAvailabilityRequest, normalizeConversationText, parseBookingDate, resolveYearlessDate, parseNamedBookingDateRange, parseRelativeBookingWeekRange, parseTimeConstraint, preparePersianTextForTts, registerConversationTurn, resolveRelativeBookingDateSemantic, slotMinutesSatisfyConstraint, toPersistedBookingRequest, zonedLocalIso, type NormalizedBookingRequest, type NormalizedTimeConstraint } from "./src/ai/booking-intelligence";
 import { beginBookingFinalization, getBookingInvariantFailures, getBookingPhase, conflictsWithConfirmation, getMissingBookingContact, isPositiveBookingConfirmation, recoverBookingFinalization, recoverBookingTransaction, type BookingFailureStage } from "./src/ai/booking-state-machine";
 import { enumerateCandidateMinutes, isBlockingCalendarEvent, isCanonicalSlotFree } from "./src/ai/canonical-availability";
@@ -21636,12 +21637,20 @@ async function handleUnifiedBookingEngineTurn(params: UnifiedBookingEngineParams
     }
     // Preserve the pending booking on a split turn and preserve a service-choice goal created by this turn.
     // Other information turns retain the existing explicit-resume behavior.
-    if (!semanticInformationClause(text) && !retainedServiceGoal) await pausePendingContinuation();
-    // The other half of a split turn chose one of the offered times: keep that choice while the question is answered. It is validated again
-    // and shown for confirmation when the booking goes on.
+    // The turn also chose one of the offered times: keep that choice while the question is answered. It is validated again and shown for
+    // confirmation when the booking goes on. A turn read as a question only ("11:00 sounds good! Before I commit, what does it cost?") is
+    // checked by its own words, because holding back the final consent does not take the choice back.
     const splitTurn = semanticInformationClause(text) ? semanticRouteScope.getStore()!.decision! : null;
-    const chosenOffer = splitTurn?.booking?.affirmative ? offeredTimeChoice(splitTurn.parts!.bookingSpan, pending) : null;
+    const besideQuestion = splitTurn ? null : timeChoiceBesideQuestion(text);
+    const chosenOffer = splitTurn ? splitTurn.booking?.affirmative ? offeredTimeChoice(splitTurn.parts!.bookingSpan, pending) : null
+      : besideQuestion ? offeredTimeChoice(besideQuestion, pending) : null;
+    if (!splitTurn && !retainedServiceGoal && !chosenOffer) await pausePendingContinuation();
     if (chosenOffer) {
+      // A booking that waited only for an earlier answer goes on with this choice; one the customer stopped still needs their own request.
+      if (pending.pausedForInformation === true && !pending.stoppedByCustomer) {
+        delete pending.continuationPaused;
+        delete pending.pausedForInformation;
+      }
       pending.chosenOfferedStart = chosenOffer.start;
       await savePendingBooking(sessionId, platformName, pending);
     }

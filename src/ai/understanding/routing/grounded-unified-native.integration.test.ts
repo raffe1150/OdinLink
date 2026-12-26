@@ -222,6 +222,12 @@ const midBooking: Example = {
   documents: 'Hiss finns på innergårdens högra sida.',
   reply: 'Ja, hissen finns på innergårdens högra sida. ⟦N1|E1⟧ Vill du gå vidare med bokningen? ⟦-⟧', needs: [answer(1, 'hiss', ['E1'])],
 };
+// The live German turn of 2026-12-26: the time is chosen, the final word is held back, and the router reads the turn as a question only.
+const holdsBack: Example = {
+  language: 'de', midBooking: true, question: '14:15 Uhr klingt gut! Bevor ich fest zusage: Gibt es einen Aufzug zur Rezeption?',
+  documents: 'Hiss finns på innergårdens högra sida.',
+  reply: 'Ja, der Aufzug befindet sich auf der rechten Seite des Innenhofs. ⟦N1|E1⟧', needs: [answer(1, 'Aufzug', ['E1'])],
+};
 
 function routing(example: Example) {
   const hasBooking = !!(example.bookingOnly || example.bookingSpan);
@@ -347,7 +353,7 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     recordAppointment: forbidden, cancelAppointmentRow: forbidden, updateAppointmentRow: forbidden,
   } as never);
 
-  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments, lateArrival, midBooking,
+  for (example of [...(channel === 'telegram' ? examples : [repairExample, repairBudget]), ...namesFromDocuments, lateArrival, midBooking, holdsBack,
     channel === 'telegram' ? combined('Video Consultation', 300, 60, 'SEK') : combined('Workshop Tune', 1250.5, 45, 'EUR')]) {
     const priorTimingPolicy = process.env.ODINLINK_KNOWLEDGE_TIMING_POLICY;
     const priorTimingTenants = process.env.ODINLINK_KNOWLEDGE_TIMING_TENANT_IDS;
@@ -506,7 +512,9 @@ for (const channel of ['telegram', 'whatsapp'] as const) test(`${channel} native
     assert.deepEqual(stages, ['compose', 'audit']);
     assert.equal(forbiddenCalls, 0);
     if (example.midBooking) {
-      assert.match(published, /^Ja, hissen finns på innergårdens högra sida\.\n\nDu valde .+ kl\. 14:15\. Vill du gå vidare med bokningen\?$/u);
+      assert.match(published, example.language === 'de'
+        ? /^Ja, der Aufzug befindet sich auf der rechten Seite des Innenhofs\.\n\nSie haben .+ um 14:15 Uhr gewählt\. Möchten Sie mit der Buchung fortfahren\?$/u
+        : /^Ja, hissen finns på innergårdens högra sida\.\n\nDu valde .+ kl\. 14:15\. Vill du gå vidare med bokningen\?$/u);
       const live = boundary.pendingStateSnapshot(session);
       boundary.seedPending(session, { ...live, chosenOfferedStart: undefined } as never);
       assert.equal(boundary.keptTimeFollowUp(task), null, 'the closing question follows the live booking state');

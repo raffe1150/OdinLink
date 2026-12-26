@@ -311,3 +311,45 @@ for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as cons
     }
   });
 }
+
+/** Live German turn of 2026-12-26: the customer picks a time, holds back the final word and asks. The router reads the turn as a question only. */
+const HOLDS_BACK: Record<string, string> = {
+  sv: '14:15 passar bra! Innan jag bestämmer mig: finns det hiss till receptionen?', en: '14:15 sounds good! Before I commit: is there a lift to the reception?',
+  de: '14:15 Uhr klingt gut! Bevor ich fest zusage: Gibt es einen Aufzug zur Rezeption?', es: '¡Las 14:15 me va bien! Antes de confirmar: ¿hay ascensor hasta la recepción?',
+  fa: 'ساعت ۱۴:۱۵ خوبه! قبل از اینکه قطعی کنم: تا پذیرش آسانسور هست؟', ar: 'الساعة 14:15 مناسبة لي! قبل أن أؤكد: هل يوجد مصعد إلى الاستقبال؟',
+};
+const REFUSED: Record<string, string> = {
+  sv: '14:15 passar inte. Finns det hiss till receptionen?', en: "14:15 doesn't work. Is there a lift to the reception?", de: '14:15 passt mir nicht. Gibt es einen Aufzug zur Rezeption?',
+  es: 'Las 14:15 no me va bien. ¿Hay ascensor hasta la recepción?', fa: 'ساعت ۱۴:۱۵ نمی‌تونم. تا پذیرش آسانسور هست؟', ar: '14:15 لا يناسبني. هل يوجد مصعد إلى الاستقبال؟',
+};
+for (const channel of ['telegram', 'whatsapp', 'instagram', 'messenger'] as const) for (const [language, [, info, yes]] of Object.entries(languages)) {
+  const text = HOLDS_BACK[language];
+  for (const confirmation of ['none', 'rejected']) test(`${channel}/${language}: a time chosen in a turn read as a question only (${confirmation}) is kept, and only shown after "yes"`, async t => {
+    const r = await play(t, channel, language, [[text, { ...QUESTION(text), confirmation }], [yes, CONTINUE]]);
+    assert.equal(r.states[0].chosenOfferedStart && Date.parse(r.states[0].chosenOfferedStart), Date.parse(chosen));
+    assert.equal(r.states[0].dateTime ?? null, null, 'nothing is selected or confirmed'); assert.ok(!r.states[0].continuationPaused); assert.ok(r.perTurn[0].length, 'the question is answered');
+    assert.equal(r.states[1].status, 'awaiting_confirmation', r.perTurn[1].join(' ')); assert.equal(Date.parse(r.states[1].dateTime), Date.parse(chosen));
+    assert.match(r.perTurn[1].join(' '), /14:15|١٤:١٥|۱۴:۱۵/u); assert.equal(r.actions, 0);
+  });
+  test(`${channel}/${language}: a choice after an earlier question is kept too`, async t => {
+    const r = await play(t, channel, language, [[info, QUESTION(info)], [text, QUESTION(text)], [yes, CONTINUE]]);
+    assert.equal(r.states[0].continuationPaused, true); assert.ok(!r.states[1].continuationPaused);
+    assert.equal(Date.parse(r.states[2].dateTime), Date.parse(chosen)); assert.equal(r.states[2].status, 'awaiting_confirmation'); assert.equal(r.actions, 0);
+  });
+  test(`${channel}/${language}: a refused time or a time that was not offered is not kept`, async t => {
+    for (const words of [REFUSED[language], text.replace(/14:15|۱۴:۱۵/u, '16:45')]) {
+      const r = await play(t, channel, language, [[words, QUESTION(words)]]);
+      assert.ok(!r.states[0].chosenOfferedStart, words); assert.equal(r.states[0].dateTime ?? null, null); assert.equal(r.actions, 0);
+    }
+  });
+}
+for (const channel of ['telegram', 'whatsapp'] as const) {
+  test(`${channel}: a time chosen beside a question but taken meanwhile is never confirmed`, async t => {
+    const r = await play(t, channel, 'de', [[HOLDS_BACK.de, QUESTION(HOLDS_BACK.de)], [languages.de[2], CONTINUE]], {}, false);
+    assert.equal(r.states[1].dateTime ?? null, null); assert.equal(r.actions, 0);
+  });
+  test(`${channel}: a choice beside a question does not bring back a booking the customer stopped`, async t => {
+    const r = await play(t, channel, 'de', [['Ich möchte gerade nichts buchen.', { primary: 'general_conversation', affirmative: false }], [HOLDS_BACK.de, QUESTION(HOLDS_BACK.de)]]);
+    assert.equal(r.states[1].dateTime ?? null, null); assert.equal(r.actions, 0);
+  });
+}
