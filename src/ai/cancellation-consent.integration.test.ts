@@ -96,6 +96,16 @@ const W: Record<string, { cancel: string; pick: string; reason: string; yes: str
     yes: ['نعم، ألغِ الموعد من فضلك', 'نعم، تفضل بالإلغاء', 'نعم، ألغه', 'نعم أريد إلغاء موعدي', 'نعم، قم بإلغائه'],
     not: ['نعم، لكن لا تلغه', 'نعم، لا تلغ الموعد', 'نعم، ألغ موعد الاثنين', 'نعم إذا كان مجانيًا', 'نعم، موعدي', 'نعم، أكد موعدي', 'نعم، ألغ الموعدين', 'نعم، غيّره', 'حسنًا', 'نعم، هل توجد رسوم؟'] },
 };
+/** 2026-12-26: "Danke dir!" after a clear yes made the bot ask again. Courtesy never decides anything, in either direction. */
+const POLITE: Record<string, { yes: string[]; not: string[] }> = {
+  en: { yes: ["Yes please cancel it, thank you so much!", "Yes, cancel it. Thanks a lot for your help!", "Sorry, yes, cancel it please. Have a nice day!"], not: ["Thank you so much!", "Sorry", "No, thank you so much", "Thanks a lot, but keep it", "Yes, thanks, but cancel Monday"] },
+  sv: { yes: ["Ja tack, avboka den. Tack så mycket!", "Ja, avboka den tack. Tack för hjälpen!", "Ja, avboka tiden. Förlåt för besväret, ha en bra dag!"], not: ["Tack så mycket!", "Nej tack", "Tack för hjälpen, men behåll den", "Förlåt"] },
+  de: { yes: ["Ja, bitte storniere den Termin. Danke dir!", "Ja, bitte. Vielen Dank!", "Ja, danke schön", "Ja, bitte absagen. Tut mir leid, schönen Tag noch!", "Ja, stornieren Sie ihn bitte. Danke Ihnen für die Hilfe"], not: ["Danke dir!", "Vielen Dank", "Nein, danke dir", "Danke dir, aber ich komme doch", "Ja, danke, aber nur den am Montag", "Tut mir leid"] },
+  es: { yes: ["Sí, cancélala. ¡Muchas gracias!", "Sí, por favor cancela la cita. Perdón por las molestias"], not: ["¡Muchas gracias!", "No, muchas gracias", "Muchas gracias, pero la mantengo", "Lo siento"] },
+  fa: { yes: ["بله لغوش کن، خیلی ممنون", "بله لطفا لغو کنید، دستتون درد نکنه", "ببخشید، بله لغوش کنید. روز خوش"], not: ["خیلی ممنون", "نه خیلی ممنون", "خیلی ممنون ولی نگهش دار", "ببخشید"] },
+  ar: { yes: ["نعم، ألغِ الموعد. شكرا جزيلا", "نعم من فضلك ألغه، شكرًا لك", "نعم، ألغه. آسف على الإزعاج"], not: ["شكرا جزيلا", "لا، شكرا لك", "شكرا لك، لكن احتفظ به", "آسف"] },
+};
+for (const [language, more] of Object.entries(POLITE)) { W[language].yes.push(...more.yes); W[language].not.push(...more.not); }
 const TWO = ['2026-12-28T14:15', '2026-12-29T11:30'];
 async function asked(t: TestContext, language: string, channel: IncidentChannel) {
   const f = fixture(t, language, { starts: TWO, channel }), w = W[language];
