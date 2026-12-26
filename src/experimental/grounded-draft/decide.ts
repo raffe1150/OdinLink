@@ -15,10 +15,32 @@
  */
 import { assemble } from './contracts';
 import { disclosesLimitation, disclosure } from './localization';
+import type { GateFailure } from './gate';
 import type { AuditWire, AuthorityPack, Calculation, NeedResolution, Outcome, Sentence } from './types';
 
 export type Decision = Readonly<{ outcome: Outcome; text: string | null; needs: readonly NeedResolution[]; published: readonly Sentence[];
   requiresSnapshot: boolean; misleading: boolean }>;
+
+/**
+ * "Both take equally long" next to "A takes 60 minutes. B takes 60 minutes.": the gate refuses the summary because it repeats no value, and
+ * the correct values used to be withheld with it. Such a sentence is left out of the audited needs it only summarises, so the rest is judged
+ * on its own. The refused sentence itself is still never published.
+ *
+ * It must fail for nothing else, rest on configured rows only and be approved by the auditor, and for each of its rows another verified
+ * sentence of the SAME complete need must state that one value. Otherwise the need stays withheld as before.
+ */
+export function withoutRedundantSummaries(sentences: readonly Sentence[], failures: readonly GateFailure[], verified: ReadonlySet<number>, audit: AuditWire): AuditWire {
+  const approved = (x: Sentence) => audit.sentenceVerdicts[x.index - 1] === 'O';
+  const redundant = new Set(sentences.filter(x => {
+    const own = failures.filter(f => f.sentence === x.index);
+    const covered = audit.needs.filter(need => need.coveredBy.includes(x.index));
+    return own.length > 0 && own.every(f => f.code === 'CONFIGURED_VALUE_NOT_STATED') && !x.social && approved(x) &&
+      x.refs.every(ref => ref.startsWith('S')) && covered.length > 0 &&
+      covered.every(need => need.availability === 'available' && need.verdict === 'complete' && x.refs.every(ref => sentences.some(other =>
+        other.refs.length === 1 && other.refs[0] === ref && verified.has(other.index) && approved(other) && need.coveredBy.includes(other.index))));
+  }).map(x => x.index));
+  return redundant.size ? { ...audit, needs: audit.needs.map(need => ({ ...need, coveredBy: need.coveredBy.filter(i => !redundant.has(i)) })) } : audit;
+}
 
 export function decide(sentences: readonly Sentence[], gateOk: ReadonlySet<number>, audit: AuditWire, calculations: readonly Calculation[],
   pack: AuthorityPack, hostAsksToGoOn = false): Decision {

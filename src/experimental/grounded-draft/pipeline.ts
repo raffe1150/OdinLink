@@ -16,7 +16,7 @@ import { AUDIT_SCHEMA, AUDIT_SCHEMA_NAME, CALCULATION_SLOT, COMPOSE_SCHEMA, COMP
 import { buildPack } from './pack';
 import { configuredValueStated, gateSentences } from './gate';
 import { reviewAudit } from './audit';
-import { decide, type Decision } from './decide';
+import { decide, withoutRedundantSummaries, type Decision } from './decide';
 import { AUDIT_INSTRUCTIONS, COMPOSE_INSTRUCTIONS, REPAIR_INSTRUCTIONS, auditInput, composeInput, repairInput } from './prompts';
 import type { AuthorityPack, ConfiguredRow, DecisionCode, Diagnostic, GroundedInput, GroundedProvider, GroundedResult, RevalidateSources, StageRequest,
   StageTrace, Sentence, Calculation, AuditWire } from './types';
@@ -243,7 +243,8 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       if (!audit.needs.some(need => need.availability === 'available' && need.verdict === 'complete' &&
         need.coveredBy.includes(index) && refs.every(ref => need.material.includes(ref)))) verified.delete(index);
     }
-    const decision = decide(sentences, verified, audit, [...wire.calculations], pack, options.hostAsksToGoOn === true);
+    const judged = withoutRedundantSummaries(sentences, gate.failures, verified, audit);
+    const decision = decide(sentences, verified, judged, [...wire.calculations], pack, options.hostAsksToGoOn === true);
     if (audit.misleadingAsWhole || decision.needs.some(need => need.resolution.startsWith('withheld')))
       diagnostics.push({ stage: 'audit', code: 'AUDIT_REVIEW', sentences: audit.sentenceVerdicts, calculations: audit.calculationVerdicts,
         cited: sentences.map(sentence => sentence.refs), problems: audit.problems.map(({ sentence, type }) => ({ sentence, type })),
@@ -258,7 +259,7 @@ export async function runGroundedDraft(input: GroundedInput, options: GroundedOp
       }
     }
     const codes: DecisionCode[] = decision.misleading ? ['MISLEADING_AS_WHOLE'] : decision.outcome === 'fallback' ? ['NOTHING_VERIFIED'] : [];
-    return { decision, audit, codes, ...base, calculations: wire.calculations.filter(c => !gate.failures.some(f => f.code === 'CALC_INVALID' && f.detail === c.id)),
+    return { decision, audit: judged, codes, ...base, calculations: wire.calculations.filter(c => !gate.failures.some(f => f.code === 'CALC_INVALID' && f.detail === c.id)),
       problems: audit.problems, missing: audit.needs.flatMap(n => n.missing) };
   };
 
